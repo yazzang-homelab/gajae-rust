@@ -1,0 +1,43 @@
+이 저장소는 gajae-code(https://github.com/Yeachan-Heo/gajae-code, MIT)를 Rust로 다시 구현한 것이다.
+clean-room이 아니라 원본 소스를 읽고 옮긴 직접 이식이며, 프롬프트 원문·오류 문구·알고리즘(예: hashline 해시와 bigram 표)을
+원본에서 그대로 가져온 부분이 있다. 기준 원본 커밋: b4127889c4a849133f868cbf8f4d5a65126baec4.
+원본 일부는 oh-my-pi(MIT)에서 가져온 코드다(원본 파일 머리말의 "Vendored from oh-my-pi" 표기 참조).
+parity/out/ 에는 원본 바이너리가 보낸 요청 본문(원본 시스템 프롬프트·도구 설명 포함)이 대조 근거로 들어 있다.
+
+아래는 원본의 라이선스 전문이다.
+
+MIT License
+
+Copyright (c) 2025-2026 Yeachan-Heo and Gajae Code Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+gjcn/crates/gjc-mobile 은 gajae-mobile(https://github.com/yazzang-homelab/gajae-mobile, AGPL-3.0)의 브리지(bridge/)를
+읽고 옮긴 것이다. 기준 원본 커밋: 3f85b7287478f86c0f531f33e3472a99785b011a. 이 크레이트만 AGPL-3.0을 따른다(Cargo.toml의 license).
+gjcn/crates/gjc-mobile/fixtures/e2ee-vector.json 은 원본의 fixtures/e2ee-vector.json 을 그대로 가져온 시험 벡터다.
+
+---
+
+gjcn/vendor/ 의 4개 크레이트(pi-shell, pi-vfs, brush-core-vendored, brush-builtins-vendored)는 gajae-code `b412788`의
+`crates/<같은 이름>`을 소스 그대로 가져온 것이다(MIT, oh-my-pi `a85bd522` 계보, brush는 https://github.com/reubeno/brush MIT).
+고친 것은 둘이다. Cargo.toml은 pi-shell·pi-vfs의 `.workspace = true` 의존을 원본 [workspace.dependencies] 판으로 풀었다.
+pi-shell `src/process.rs`의 Linux `processes_in_group`·`processes_in_session`은 `getpgid`·`getsid`로 먼저 걸러 맞는 pid만 신원을 고정한다(속도; 표시는 `gjcn:` 주석).
+각 크레이트의 LICENSE를 함께 둔다. bash 도구의 내장 셸이다.

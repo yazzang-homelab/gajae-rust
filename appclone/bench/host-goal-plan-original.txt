@@ -1,0 +1,104 @@
+== 목표가 없을 때
+control turn.prompt {"text": "처음 인사", "clientRef": "plain-1"}
+  → (0.1초) 22:20:49 71ms ok {"accepted":true,"commandId":"392af063-93b4-41b4-9643-779deb1da979","turnId":"753fa93c-9197-448f-ab67-bc2f24e2f038","clientRef":"plain-1"}
+  목표 없는 턴: 도구 12개(goal 도구 있음)
+query goal.get
+  → (0.0초) 22:20:55 1ms err operation_not_session_owned: goal.get is not installed for this session.
+control mode.goal.operate {"op": "get"}
+  → (0.0초) 22:20:55 0ms ok null
+control mode.goal.operate {"op": "pause"}
+  → (0.0초) 22:20:55 1ms ok null
+control mode.goal.operate {"op": "drop"}
+  → (0.0초) 22:20:55 0ms ok null
+== 잘못된 입력
+control mode.goal.operate {"op": "set", "objective": "x"}
+  → (0.0초) 22:20:55 0ms ok null
+control mode.goal.operate {"op": "create"}
+  → (0.0초) 22:20:55 0ms err invalid_input: objective is required when op=create
+control mode.goal.operate {"op": "create", "objective": "   "}
+  → (0.0초) 22:20:55 0ms err invalid_input: objective is required when op=create
+control mode.goal.operate {"objective": "op 없음"}
+  → (0.0초) 22:20:55 0ms ok null
+== 목표를 만든다
+control mode.goal.operate {"op": "create", "objective": "README에 한 줄 더하기"}
+  → (0.0초) 22:20:55 5ms ok {"enabled":true,"mode":"active","goal":{"id":"15c9fe85a1bb2451","objective":"README에 한 줄 더하기","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403255942,"updatedAt":1794403255942,"provenance":{"source":"user"}}}
+  만든 뒤 6초 동안 모델에 간 요청 0개
+query goal.get
+  → (0.0초) 22:21:01 0ms err operation_not_session_owned: goal.get is not installed for this session.
+query session.last_assistant
+  → (0.0초) 22:21:01 12ms ok ["받은 글: 처음 인사"]
+  화면 끝:
+
+== 목표가 있는 채로 턴을 돌린다
+control turn.prompt {"text": "안녕하세요", "clientRef": "goal-turn-1"}
+  → (0.0초) 22:21:01 15ms ok {"accepted":true,"commandId":"587cd473-f541-46e3-a402-b89ca808c140","turnId":"54bb3660-add4-4d2e-9f47-f350dfcd7c3d","clientRef":"goal-turn-1"}
+  12초 동안 모델에 간 요청 266개
+    마지막 역할 user, 도구 12개(goal 도구 있음), 사람 글 끝 '안녕하세요', 끝 메시지들 [['user', 'keep working.\n\nIf the work is unfinished, leave the goal active.\n</goal_context>'], ['user', ' infer more about the user than the displayed context states.\n</system-reminder>'], ['user', '안녕하세요']]
+    마지막 역할 user, 도구 12개(goal 도구 있음), 사람 글 끝 'or you) resume via `goal({op:"resume"})`.\n</system-reminder>', 끝 메시지들 [['user', '안녕하세요'], ['assistant', '받은 글: 안녕하세요'], ['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>']]
+    마지막 역할 user, 도구 12개(goal 도구 있음), 사람 글 끝 'or you) resume via `goal({op:"resume"})`.\n</system-reminder>', 끝 메시지들 [['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>'], ['assistant', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>'], ['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>']]
+    마지막 역할 user, 도구 12개(goal 도구 있음), 사람 글 끝 'or you) resume via `goal({op:"resume"})`.\n</system-reminder>', 끝 메시지들 [['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>'], ['assistant', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>'], ['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>']]
+    마지막 역할 user, 도구 12개(goal 도구 있음), 사람 글 끝 'or you) resume via `goal({op:"resume"})`.\n</system-reminder>', 끝 메시지들 [['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>'], ['assistant', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>'], ['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>']]
+    마지막 역할 user, 도구 12개(goal 도구 있음), 사람 글 끝 'or you) resume via `goal({op:"resume"})`.\n</system-reminder>', 끝 메시지들 [['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>'], ['assistant', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>'], ['user', 'cks the work, they (or you) resume via `goal({op:"resume"})`.\n</system-reminder>']]
+control mode.goal.operate {"op": "get"}
+  → (0.6초) 22:21:14 635ms ok {"enabled":true,"mode":"active","goal":{"id":"15c9fe85a1bb2451","objective":"README에 한 줄 더하기","status":"active","tokensUsed":0,"timeUsedSeconds":18,"createdAt":1794403255942,"updatedAt":1794403274614,"provenance":{"source":"user"}}}
+query session.last_assistant
+  → (0.1초) 22:21:14 104ms ok ["받은 글: thout falsely completing or dropping the objective. State the human blocker, pause, then stop. When the user later unblocks the work, they (or you) resume via `goal({op:\"resume\"})`.\n</system-reminder>"]
+== 목표가 있는데 또 만든다
+control mode.goal.operate {"op": "create", "objective": "다른 목표"}
+  → (0.0초) 22:21:14 21ms err invalid_input: cannot create a new goal because this session already has a goal
+== 멈춘다 / 본다 / 잇는다
+control mode.goal.operate {"op": "pause"}
+  → (0.0초) 22:21:14 45ms ok {"enabled":false,"mode":"active","goal":{"id":"15c9fe85a1bb2451","objective":"README에 한 줄 더하기","status":"paused","tokensUsed":0,"timeUsedSeconds":18,"createdAt":1794403255942,"updatedAt":1794403274803,"provenance":{"source":"user"}}}
+query goal.get
+  → (0.0초) 22:21:14 19ms err operation_not_session_owned: goal.get is not installed for this session.
+control mode.goal.operate {"op": "pause"}
+  → (0.0초) 22:21:14 23ms err invalid_input: cannot pause a goal that is not active (current status: paused)
+control mode.goal.operate {"op": "resume"}
+  → (0.0초) 22:21:14 8ms ok {"enabled":true,"mode":"active","goal":{"id":"15c9fe85a1bb2451","objective":"README에 한 줄 더하기","status":"active","tokensUsed":0,"timeUsedSeconds":18,"createdAt":1794403255942,"updatedAt":1794403274866,"provenance":{"source":"user"}}}
+  이은 뒤 5초 동안 모델에 간 요청 0개
+query goal.get
+  → (0.0초) 22:21:19 2ms err operation_not_session_owned: goal.get is not installed for this session.
+== 버린다
+control mode.goal.operate {"op": "drop"}
+  → (0.0초) 22:21:19 11ms ok {"id":"15c9fe85a1bb2451","objective":"README에 한 줄 더하기","status":"dropped","tokensUsed":0,"timeUsedSeconds":23,"createdAt":1794403255942,"updatedAt":1794403279889,"provenance":{"source":"user"}}
+query goal.get
+  → (0.0초) 22:21:19 18ms err operation_not_session_owned: goal.get is not installed for this session.
+control mode.goal.operate {"op": "resume"}
+  → (0.0초) 22:21:19 0ms err invalid_input: No paused goal.
+== 끝냄(complete): 목표가 없을 때
+control mode.goal.operate {"op": "complete"}
+  → (0.0초) 22:21:19 3ms err invalid_input: cannot complete goal because no goal is active
+== 계획 모드
+control mode.plan.set {"on": true}
+  → (0.0초) 22:21:19 15ms ok {"enabled":true,"planFilePath":"local://PLAN.md","workflow":"parallel","reentry":false}
+  화면 끝:
+
+control mode.plan.set {"on": true}
+  → (0.0초) 22:21:20 1ms ok {"enabled":true,"planFilePath":"local://PLAN.md","workflow":"parallel","reentry":false}
+control mode.plan.set {"on": false}
+  → (0.0초) 22:21:20 17ms ok null
+  화면 끝:
+
+control mode.plan.set {"on": "yes"}
+  → (0.0초) 22:21:21 3ms err invalid_input: mode.plan.set requires a boolean on value.
+control mode.plan.set {}
+  → (0.0초) 22:21:21 2ms err invalid_input: mode.plan.set requires a boolean on value.
+== 턴 도중(도구가 도는 동안)의 목표 조작
+control turn.prompt {"text": "말하고실행: sleep 8", "clientRef": "busy-goal-1"}
+  → (0.1초) 22:21:22 78ms ok {"accepted":true,"commandId":"f24a6bc9-3f6a-4528-8420-bc784c622df7","turnId":"2176d819-7576-4610-ab52-1d3e82db85a3","clientRef":"busy-goal-1"}
+control mode.goal.operate {"op": "get"}
+  → (0.0초) 22:21:25 0ms ok null
+control mode.goal.operate {"op": "create", "objective": "턴 도중에 정한 목표"}
+  → (0.0초) 22:21:25 5ms ok {"enabled":true,"mode":"active","goal":{"id":"15c9fea2117b2452","objective":"턴 도중에 정한 목표","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403285061,"updatedAt":1794403285061,"provenance":{"source":"user"}}}
+control mode.goal.operate {"op": "pause"}
+  → (0.0초) 22:21:25 13ms ok {"enabled":false,"mode":"active","goal":{"id":"15c9fea2117b2452","objective":"턴 도중에 정한 목표","status":"paused","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403285061,"updatedAt":1794403285077,"provenance":{"source":"user"}}}
+control mode.goal.operate {"op": "resume"}
+  → (0.0초) 22:21:25 13ms ok {"enabled":true,"mode":"active","goal":{"id":"15c9fea2117b2452","objective":"턴 도중에 정한 목표","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403285061,"updatedAt":1794403285091,"provenance":{"source":"user"}}}
+control mode.goal.operate {"op": "pause"}
+  → (0.0초) 22:21:25 15ms ok {"enabled":false,"mode":"active","goal":{"id":"15c9fea2117b2452","objective":"턴 도중에 정한 목표","status":"paused","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403285061,"updatedAt":1794403285109,"provenance":{"source":"user"}}}
+  (턴이 끝난 뒤)
+  멈춘 목표로 4초 동안 모델에 간 요청 0개
+control mode.goal.operate {"op": "get"}
+  → (0.0초) 22:21:38 0ms ok {"enabled":false,"mode":"active","goal":{"id":"15c9fea2117b2452","objective":"턴 도중에 정한 목표","status":"paused","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403285061,"updatedAt":1794403285109,"provenance":{"source":"user"}}}
+control mode.goal.operate {"op": "drop"}
+  → (0.0초) 22:21:38 5ms ok {"id":"15c9fea2117b2452","objective":"턴 도중에 정한 목표","status":"dropped","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403285061,"updatedAt":1794403298130,"provenance":{"source":"user"}}

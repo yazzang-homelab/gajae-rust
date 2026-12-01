@@ -1,0 +1,32 @@
+# 뒤로 넘긴 명령이 끝났다는 알림 글로 호스트가 모델을 부를 때의 이벤트(원본 gjc 0.20.0 TUI, pve3, 2026-11-11 23:45, parity/notice_ring_probe.py)
+# 모의 프로바이더가 알림 글에 대한 답을 6초 늦춘다. 식별자는 <uuid>로 가림.
+== +0.0초 턴을 넣고 3초 뒤 글을 넣는다(명령이 뒤로 넘어간다)
+control turn.prompt {"text": "실행: sleep 8"}
+  → 23:45:16 72ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+control turn.steer {"text": "끼어든 글"}
+  → 23:45:19 27ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  +3.6초 seq=1 session_ready
+  +3.6초 seq=2 turn_start
+  +3.6초 seq=3 agent_start
+  +3.6초 seq=4 bash_folded
+  +3.6초 seq=5 turn_end
+  +3.6초 seq=6 turn_start
+  +3.6초 seq=7 turn_end
+  +3.6초 seq=8 agent_end
+  +3.6초 모델 요청 도착: 마지막 역할 user, 사람 글 끝 '실행: sleep 8'
+  +3.6초 모델 요청 도착: 마지막 역할 user, 사람 글 끝 '끼어든 글'
+  +5.1초 isStreaming=false
+  +7.1초 isStreaming=false
+  +9.2초 isStreaming=false
+  +10.2초 seq=9 turn_start
+  +10.2초 모델 요청 도착: 마지막 역할 user, 사람 글 끝 'pply to later commands.\n</system-notice>'
+  +11.2초 isStreaming=true
+  +13.2초 isStreaming=true
+  +15.2초 isStreaming=true
+  +16.2초 seq=10 turn_end
+  +17.2초 isStreaming=false
+  +19.2초 isStreaming=false
+  +21.2초 isStreaming=false
+  +23.3초 isStreaming=false
+  +25.3초 isStreaming=false
+  +27.3초 isStreaming=false

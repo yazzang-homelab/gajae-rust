@@ -1,0 +1,43 @@
+{
+ "type": "object",
+ "properties": {
+  "title": {
+   "type": "string",
+   "minLength": 1,
+   "maxLength": 80,
+   "description": "Chart title, e.g. 'Changed pixels by format'"
+  },
+  "rows": {
+   "minItems": 1,
+   "maxItems": 8,
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "description": "Short row label"
+     },
+     "value": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Non-negative number for this row"
+     }
+    },
+    "required": [
+     "label",
+     "value"
+    ],
+    "additionalProperties": false
+   },
+   "description": "1-8 rows to compare"
+  }
+ },
+ "required": [
+  "title",
+  "rows"
+ ],
+ "additionalProperties": false
+}

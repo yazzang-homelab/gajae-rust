@@ -1,0 +1,87 @@
+{
+ "label": "gjc 0.20.0 원본",
+ "cmd": [
+  "/root/.local/bin/gjc-real"
+ ],
+ "host": "pve3",
+ "date": "2026-11-10T20:32:04+0900",
+ "scenarios": [
+  {
+   "scenario": "S1 단일 응답",
+   "turns": 0,
+   "target_lines": 200,
+   "runs": 5,
+   "ok_runs": 5,
+   "wall_ms": 4924.5,
+   "to_first_request_ms": 4377.7,
+   "tool_roundtrip_ms": null,
+   "after_last_response_ms": 452.5,
+   "tools_sent": 12,
+   "first_request_bytes": 54510,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S2 도구 1회",
+   "turns": 1,
+   "target_lines": 200,
+   "runs": 5,
+   "ok_runs": 5,
+   "wall_ms": 4900.6,
+   "to_first_request_ms": 4348.0,
+   "tool_roundtrip_ms": 107.8,
+   "after_last_response_ms": 400.4,
+   "tools_sent": 12,
+   "first_request_bytes": 54510,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S3 도구 8회",
+   "turns": 8,
+   "target_lines": 200,
+   "runs": 5,
+   "ok_runs": 5,
+   "wall_ms": 4268.6,
+   "to_first_request_ms": 3750.1,
+   "tool_roundtrip_ms": 23.2,
+   "after_last_response_ms": 264.0,
+   "tools_sent": 12,
+   "first_request_bytes": 54510,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S4 도구 8회·큰 파일(2만 줄)",
+   "turns": 8,
+   "target_lines": 20000,
+   "runs": 5,
+   "ok_runs": 5,
+   "wall_ms": 4509.5,
+   "to_first_request_ms": 3749.3,
+   "tool_roundtrip_ms": 53.8,
+   "after_last_response_ms": 291.7,
+   "tools_sent": 12,
+   "first_request_bytes": 54510,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  }
+ ],
+ "resources_S3": {
+  "max_rss_mb": 437.3,
+  "cpu_user_s": 2.9,
+  "cpu_sys_s": 0.42
+ }
+}

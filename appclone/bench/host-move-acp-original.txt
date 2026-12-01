@@ -1,0 +1,140 @@
+== 턴 하나(터미널에서 띄운 세션, 띄운 폴더 a)
+[<HOME>-work/a] control turn.prompt {"text": "첫 글"}
+  → (0.1초) 07:58:24 73ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  gjc 프로세스 1개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/a']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-jkktktq…/c7cf326b681.jsonl 줄 9 헤더 cwd=<HOME>-work/a
+  tmux가 보는 창의 폴더=<HOME>-work/a
+== 옮기기 전
+-- 옮기기 전, 띄운 폴더: session/load cwd=<HOME>-work/a
+  initialize (1.2초) 결과 키=['_meta', 'agentCapabilities', 'agentInfo', 'authMethods', 'protocolVersion']
+  session/load (0.7초) 결과 키=['configOptions', 'modes'] · 다시 들려준 알림 {'session_info_update': 2, 'user_message_chunk': 1, 'agent_message_chunk': 1}
+  gjc 프로세스 2개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/a', 'pid#2 인자=[--mode=acp] cwd=<HOME>-work/a']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-jkktktq…/c7cf326b681.jsonl 줄 9 헤더 cwd=<HOME>-work/a
+  tmux가 보는 창의 폴더=<HOME>-work/a
+  session/prompt (0.1초) 결과 키=['stopReason'] {"stopReason": "end_turn"} · 턴 동안의 알림 {'user_message_chunk': 1, 'available_commands_update': 1, 'session_info_update': 2, 'agent_message_chunk': 1} · 답 글 "받은 글: 옮기기 전 글"
+  터미널 화면 끝:
+     받은 글: 옮기기 전 글
+     ⬢ m · 6.6% / 🗑 move-acp-probe-work/a ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ACP 프로세스 종료 코드 0
+  gjc 프로세스 1개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/a']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-jkktktq…/c7cf326b681.jsonl 줄 12 헤더 cwd=<HOME>-work/a
+  tmux가 보는 창의 폴더=<HOME>-work/a
+== SDK로 b로 옮긴 뒤(session.cwd.move)
+[<HOME>-work/a] control session.cwd.move {"path": "<HOME>-work/b"}
+  → (0.2초) 07:58:30 177ms ok {"moved":true,"cwd":"<HOME>-work/b"}
+  gjc 프로세스 1개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/a']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-6yvrojo…/c7cf326b681.jsonl 줄 12 헤더 cwd=<HOME>-work/b
+  tmux가 보는 창의 폴더=<HOME>-work/a
+-- SDK로 옮긴 뒤, 띄운 폴더: session/load cwd=<HOME>-work/a
+  initialize (1.2초) 결과 키=['_meta', 'agentCapabilities', 'agentInfo', 'authMethods', 'protocolVersion']
+  session/load (0.7초) 결과 키=['configOptions', 'modes'] · 다시 들려준 알림 {'session_info_update': 4, 'user_message_chunk': 2, 'agent_message_chunk': 2}
+  gjc 프로세스 2개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/a', 'pid#2 인자=[--mode=acp] cwd=<HOME>-work/a']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-6yvrojo…/c7cf326b681.jsonl 줄 12 헤더 cwd=<HOME>-work/b
+  tmux가 보는 창의 폴더=<HOME>-work/a
+  session/prompt (0.1초) 결과 키=['stopReason'] {"stopReason": "end_turn"} · 턴 동안의 알림 {'user_message_chunk': 1, 'available_commands_update': 1, 'session_info_update': 2} · 답 글 ""
+  터미널 화면 끝:
+     받은 글: 띄운 폴더로 넣은 글
+     ⬢ m · 6.7% / 🗑 move-acp-probe-work/a ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ACP 프로세스 종료 코드 0
+  gjc 프로세스 1개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/a']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-6yvrojo…/c7cf326b681.jsonl 줄 15 헤더 cwd=<HOME>-work/b
+  tmux가 보는 창의 폴더=<HOME>-work/a
+-- SDK로 옮긴 뒤, 옮긴 폴더: session/load cwd=<HOME>-work/b
+  initialize (1.2초) 결과 키=['_meta', 'agentCapabilities', 'agentInfo', 'authMethods', 'protocolVersion']
+  session/load (0.0초) 오류 {"code": -32603, "message": "Internal error: Broker returned conflicting session scope for <uuid>.", "data": {"code": "conflict", "details": "Broker returned conflicting session scope for <uuid>."}} · 다시 들려준 알림 {}
+  gjc 프로세스 2개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/a', 'pid#2 인자=[--mode=acp] cwd=<HOME>-work/b']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-6yvrojo…/c7cf326b681.jsonl 줄 15 헤더 cwd=<HOME>-work/b
+  tmux가 보는 창의 폴더=<HOME>-work/a
+  ACP 프로세스 종료 코드 0
+  gjc 프로세스 1개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/a']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-6yvrojo…/c7cf326b681.jsonl 줄 15 헤더 cwd=<HOME>-work/b
+  tmux가 보는 창의 폴더=<HOME>-work/a
+== 터미널에서 /move 로 c로 옮긴 뒤
+  gjc 프로세스 1개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/c']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-b4yos7n…/c7cf326b681.jsonl 줄 15 헤더 cwd=<HOME>-work/c
+  tmux가 보는 창의 폴더=<HOME>-work/c
+-- 터미널 /move 뒤, 띄운 폴더: session/load cwd=<HOME>-work/a
+  initialize (1.2초) 결과 키=['_meta', 'agentCapabilities', 'agentInfo', 'authMethods', 'protocolVersion']
+  session/load (0.7초) 결과 키=['configOptions', 'modes'] · 다시 들려준 알림 {'session_info_update': 6, 'user_message_chunk': 3, 'agent_message_chunk': 3}
+  gjc 프로세스 2개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/c', 'pid#2 인자=[--mode=acp] cwd=<HOME>-work/a']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-b4yos7n…/c7cf326b681.jsonl 줄 15 헤더 cwd=<HOME>-work/c
+  tmux가 보는 창의 폴더=<HOME>-work/c
+  session/prompt (0.1초) 결과 키=['stopReason'] {"stopReason": "end_turn"} · 턴 동안의 알림 {'user_message_chunk': 1, 'available_commands_update': 1, 'session_info_update': 2} · 답 글 ""
+  터미널 화면 끝:
+     받은 글: 띄운 폴더로 넣은 글 2
+     ⬢ m · 6.8% / 🗑 move-acp-probe-work/c ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ACP 프로세스 종료 코드 0
+  gjc 프로세스 1개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/c']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-b4yos7n…/c7cf326b681.jsonl 줄 18 헤더 cwd=<HOME>-work/c
+  tmux가 보는 창의 폴더=<HOME>-work/c
+-- 터미널 /move 뒤, 창의 폴더: session/load cwd=<HOME>-work/c
+  initialize (1.6초) 결과 키=['_meta', 'agentCapabilities', 'agentInfo', 'authMethods', 'protocolVersion']
+  session/load (0.0초) 오류 {"code": -32603, "message": "Internal error: Broker returned conflicting session scope for <uuid>.", "data": {"code": "conflict", "details": "Broker returned conflicting session scope for <uuid>."}} · 다시 들려준 알림 {}
+  gjc 프로세스 2개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/c', 'pid#2 인자=[--mode=acp] cwd=<HOME>-work/c']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-b4yos7n…/c7cf326b681.jsonl 줄 18 헤더 cwd=<HOME>-work/c
+  tmux가 보는 창의 폴더=<HOME>-work/c
+  ACP 프로세스 종료 코드 0
+  gjc 프로세스 1개: ['pid#1 인자=[--model mock/m] cwd=<HOME>-work/c']
+  <HOME>-work/a: endpoint ['<uuid>.json pid 살아 있음=True']
+  <HOME>-work/b: endpoint []
+  <HOME>-work/c: endpoint []
+  세션 파일 v2-b4yos7n…/c7cf326b681.jsonl 줄 18 헤더 cwd=<HOME>-work/c
+  tmux가 보는 창의 폴더=<HOME>-work/c
+  터미널 화면 끝:
+     띄운 폴더로 넣은 글
+     gajae
+     받은 글: 띄운 폴더로 넣은 글
+     ✔ Session moved to <HOME>-work/c
+     user
+     띄운 폴더로 넣은 글 2
+     gajae
+     받은 글: 띄운 폴더로 넣은 글 2
+     ⬢ m · 6.8% / 🗑 move-acp-probe-work/c ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -1,0 +1,14 @@
+[package]
+name = "fake-telegram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "gjc-telegram 시험용 가짜 텔레그램 Bot API: 호출을 기록하고, 주입한 소식을 getUpdates로 넘긴다."
+
+[lints]
+workspace = true
+
+[dependencies]
+gjc-bridge = { path = "../../crates/gjc-bridge" }
+sha2 = "0.10"
+serde_json = { version = "1", features = ["preserve_order"] }

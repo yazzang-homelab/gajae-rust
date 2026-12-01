@@ -1,0 +1,32 @@
+== (1) 이어가기 턴에서 목표를 끝내는 모델
+control mode.goal.operate {"op": "create", "objective": "바로끝 목표"}
+  → 살아 있는 세션이 없습니다
+control turn.prompt {"text": "바로끝 목표", "clientRef": "goal-1"}
+  → 살아 있는 세션이 없습니다
+  10초 동안의 이벤트: session_ready
+  모델에 간 요청 0개
+control mode.goal.operate {"op": "get"}
+  → 04:12:55 767ms ok null
+query session.last_assistant
+  → 04:12:56 1281ms ok [null]
+  그 뒤 4초 동안의 이벤트: (없음)
+== (2) 도구 없이 글만 답하는 모델
+control mode.goal.operate {"op": "create", "objective": "끝나지 않는 목표"}
+  → 04:13:00 7ms ok {"enabled":true,"mode":"active","goal":{"id":"15ca4f1b62d18ba7","objective":"끝나지 않는 목표","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794424380811,"updatedAt":1794424380811,"provenance":{"source":"user"}}}
+control turn.prompt {"text": "끝나지 않는 목표", "clientRef": "goal-2"}
+  → 04:13:01 655ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>","clientRef":"goal-2"}
+  10초 동안 agent_start 6개, 모델에 간 요청 6개
+  처음 이벤트 40개: turn_start turn_end agent_start×2 turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end
+  -- 멈춘다
+control mode.goal.operate {"op": "pause"}
+  → 04:13:12 1484ms ok {"enabled":false,"mode":"active","goal":{"id":"15ca4f1b62d18ba7","objective":"끝나지 않는 목표","status":"paused","tokensUsed":0,"timeUsedSeconds":11,"createdAt":1794424380811,"updatedAt":1794424392454,"provenance":{"source":"user"}}}
+  멈춘 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개, 이벤트: turn_end agent_end
+  -- 잇는다(글 없이)
+control mode.goal.operate {"op": "resume"}
+  → 04:13:18 517ms ok {"enabled":true,"mode":"active","goal":{"id":"15ca4f1b62d18ba7","objective":"끝나지 않는 목표","status":"active","tokensUsed":0,"timeUsedSeconds":11,"createdAt":1794424380811,"updatedAt":1794424397964,"provenance":{"source":"user"}}}
+  이은 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개
+  -- 버린다
+control mode.goal.operate {"op": "drop"}
+  → 04:13:25 1974ms ok {"id":"15ca4f1b62d18ba7","objective":"끝나지 않는 목표","status":"dropped","tokensUsed":0,"timeUsedSeconds":17,"createdAt":1794424380811,"updatedAt":1794424404950,"provenance":{"source":"user"}}
+  버린 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개
+== 본 이벤트 종류: agent_end agent_start session_ready turn_end turn_start

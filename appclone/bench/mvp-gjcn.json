@@ -1,0 +1,87 @@
+{
+ "label": "gjcn-mvp3",
+ "cmd": [
+  "/root/.local/bin/gjcn"
+ ],
+ "host": "pve3",
+ "date": "2026-11-23T17:32:20+0900",
+ "scenarios": [
+  {
+   "scenario": "S1 단일 응답",
+   "turns": 0,
+   "target_lines": 200,
+   "runs": 7,
+   "ok_runs": 7,
+   "wall_ms": 168.5,
+   "to_first_request_ms": 97.3,
+   "tool_roundtrip_ms": null,
+   "after_last_response_ms": 73.2,
+   "tools_sent": 12,
+   "first_request_bytes": 54490,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S2 도구 1회",
+   "turns": 1,
+   "target_lines": 200,
+   "runs": 7,
+   "ok_runs": 7,
+   "wall_ms": 173.2,
+   "to_first_request_ms": 88.1,
+   "tool_roundtrip_ms": 2.2,
+   "after_last_response_ms": 79.6,
+   "tools_sent": 12,
+   "first_request_bytes": 54490,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S3 도구 8회",
+   "turns": 8,
+   "target_lines": 200,
+   "runs": 7,
+   "ok_runs": 7,
+   "wall_ms": 368.8,
+   "to_first_request_ms": 92.7,
+   "tool_roundtrip_ms": 2.1,
+   "after_last_response_ms": 233.0,
+   "tools_sent": 12,
+   "first_request_bytes": 54490,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S4 도구 8회·큰 파일(2만 줄)",
+   "turns": 8,
+   "target_lines": 20000,
+   "runs": 7,
+   "ok_runs": 7,
+   "wall_ms": 371.1,
+   "to_first_request_ms": 101.5,
+   "tool_roundtrip_ms": 3.6,
+   "after_last_response_ms": 221.9,
+   "tools_sent": 12,
+   "first_request_bytes": 54490,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  }
+ ],
+ "resources_S3": {
+  "max_rss_mb": 44.0,
+  "cpu_user_s": 0.09,
+  "cpu_sys_s": 0.03
+ }
+}

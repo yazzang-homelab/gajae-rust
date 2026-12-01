@@ -1,0 +1,24 @@
+gjc: gjc/0.20.0, 쉬는 시간 930초, 작업 폴더 /tmp/snap-race-work-0 등(zfs)
+처음 한 번씩: 성공 42/42, diff.list_files 예: 19:55:16 86ms ok 40개 {"id":"f0.txt","path":"f0.txt","body":"diff --git a/f0.txt b/f0.txt\nindex 9ed334d..940a500 100644\
+  세션 0: 작은 조회를 0ms부터 12ms 간격으로, diff.list_files 81ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 1: 작은 조회를 5ms부터 12ms 간격으로, diff.list_files 83ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 2: 작은 조회를 10ms부터 12ms 간격으로, diff.list_files 84ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 3: 작은 조회를 15ms부터 12ms 간격으로, diff.list_files 92ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 4: 작은 조회를 20ms부터 12ms 간격으로, diff.list_files 85ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 5: 작은 조회를 25ms부터 12ms 간격으로, diff.list_files 85ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+쉬지 않고(만료된 스냅샷 없음, 비교용): 세션 6개 x 조회 7개, 다시 보낸 조회 0개, 끝내 실패 0개
+  세션 0: 작은 조회를 0ms부터 12ms 간격으로, diff.list_files 79ms. 스냅샷 파일을 잃어 다시 보낸 조회 ['runtime.jobs.list', 'session.metadata', 'usage.get'], 끝내 실패 {}
+  세션 1: 작은 조회를 5ms부터 12ms 간격으로, diff.list_files 89ms. 스냅샷 파일을 잃어 다시 보낸 조회 ['runtime.jobs.list', 'session.metadata', 'usage.get'], 끝내 실패 {}
+  세션 2: 작은 조회를 10ms부터 12ms 간격으로, diff.list_files 83ms. 스냅샷 파일을 잃어 다시 보낸 조회 ['runtime.jobs.list', 'usage.get'], 끝내 실패 {}
+  세션 3: 작은 조회를 15ms부터 12ms 간격으로, diff.list_files 85ms. 스냅샷 파일을 잃어 다시 보낸 조회 ['runtime.jobs.list', 'usage.get'], 끝내 실패 {}
+  세션 4: 작은 조회를 20ms부터 12ms 간격으로, diff.list_files 83ms. 스냅샷 파일을 잃어 다시 보낸 조회 ['Q11'], 끝내 실패 {}
+  세션 5: 작은 조회를 25ms부터 12ms 간격으로, diff.list_files 82ms. 스냅샷 파일을 잃어 다시 보낸 조회 ['Q11', 'runtime.jobs.list'], 끝내 실패 {}
+만료 뒤: 세션 6개 x 조회 7개, 다시 보낸 조회 13개, 끝내 실패 0개
+  세션 0: 작은 조회를 0ms부터 12ms 간격으로, diff.list_files 79ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 1: 작은 조회를 5ms부터 12ms 간격으로, diff.list_files 75ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 2: 작은 조회를 10ms부터 12ms 간격으로, diff.list_files 78ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 3: 작은 조회를 15ms부터 12ms 간격으로, diff.list_files 89ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 4: 작은 조회를 20ms부터 12ms 간격으로, diff.list_files 81ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+  세션 5: 작은 조회를 25ms부터 12ms 간격으로, diff.list_files 77ms. 스냅샷 파일을 잃어 다시 보낸 조회 [], 끝내 실패 {}
+바로 이어서(비교용): 세션 6개 x 조회 7개, 다시 보낸 조회 0개, 끝내 실패 0개
+완료

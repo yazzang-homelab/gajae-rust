@@ -1,0 +1,91 @@
+{
+ "type": "object",
+ "properties": {
+  "_i": {
+   "type": "string"
+  },
+  "questions": {
+   "minItems": 1,
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string",
+      "description": "question id"
+     },
+     "question": {
+      "type": "string",
+      "minLength": 1,
+      "description": "non-empty question text"
+     },
+     "options": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "label": {
+         "type": "string",
+         "description": "display label"
+        }
+       },
+       "required": [
+        "label"
+       ],
+       "additionalProperties": false
+      },
+      "description": "available options"
+     },
+     "multi": {
+      "type": "boolean",
+      "description": "allow multiple selections"
+     },
+     "recommended": {
+      "type": "number",
+      "description": "recommended option index"
+     },
+     "workflowGate": {
+      "type": "object",
+      "properties": {
+       "stage": {
+        "type": "string",
+        "enum": [
+         "deep-interview",
+         "ralplan",
+         "ultragoal"
+        ],
+        "description": "workflow gate stage"
+       },
+       "kind": {
+        "type": "string",
+        "enum": [
+         "question",
+         "approval",
+         "execution"
+        ],
+        "description": "workflow gate kind"
+       }
+      },
+      "required": [
+       "stage",
+       "kind"
+      ],
+      "additionalProperties": false,
+      "description": "optional workflow gate stage/kind override"
+     }
+    },
+    "required": [
+     "id",
+     "question",
+     "options"
+    ],
+    "additionalProperties": false
+   },
+   "description": "questions to ask"
+  }
+ },
+ "required": [
+  "questions"
+ ],
+ "additionalProperties": false
+}

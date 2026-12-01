@@ -1,0 +1,22 @@
+{
+ "type": "object",
+ "properties": {
+  "_i": {
+   "type": "string"
+  },
+  "action": {
+   "default": "execute",
+   "description": "\"execute\" runs `code` in the persistent per-session REPL and is the default. \"clear\" disposes this session's kernel; the next execute starts a fresh kernel.",
+   "type": "string",
+   "enum": [
+    "execute",
+    "clear"
+   ]
+  },
+  "code": {
+   "description": "Python source to execute when action is \"execute\" (required then, ignored for \"clear\").",
+   "type": "string"
+  }
+ },
+ "additionalProperties": false
+}

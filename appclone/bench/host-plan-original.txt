@@ -1,0 +1,219 @@
+# 계획 모드의 승인 단계가 세션 호스트에서 어떻게 보이는가 (원본 gjc 0.20.0 TUI, 모의 프로바이더, pve3, 2026-11-12 02:06)
+# 만든 것: parity/plan_probe.py /root/.local/bin/gjc-real <씨앗 HOME> <이 파일>. 식별자는 <uuid>로 가렸다.
+
+== 계획 모드를 켠다
+control mode.plan.set {"on": true}
+  → (0.0초) 02:05:56 11ms ok {"enabled":true,"planFilePath":"local://PLAN.md","workflow":"parallel","reentry":false}
+  화면 끝:
+     ⬢ m · 6.4% / 🗑 plan-probe-work ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  이벤트: session_ready
+== 계획을 쓰고 승인을 구하는 턴
+control turn.prompt {"text": "계획쓰기: 탐침 계획"}
+  → (0.1초) 02:05:56 71ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  계획 모드에서 모델이 받은 도구 12개: bash edit find goal move_session read resolve search search_tool_bm25 skill skill_discovery write
+  모델 요청: 마지막 역할 user, 도구 결과 '', 끝 글 '계획쓰기: 탐침 계획'
+  모델 요청: 마지막 역할 tool, 도구 결과 'Successfully wrote 26 bytes to /tmp/gjc-local/<uuid>/PLAN.md', 끝 글 'ly wrote 26 bytes to /tmp/gjc-local/<uuid>/PLAN.md'
+lookup ask.requests.list {}
+  → (0.0초) 02:06:02 7ms ok null
+lookup workflow.gates.list {}
+  → (0.0초) 02:06:02 4ms ok null
+lookup permission.requests.list {}
+  → (0.0초) 02:06:02 0ms ok {"sessionId":"<uuid>","enabled":false,"requests":[]}
+  상태: isStreaming=false
+  이벤트: turn_start → agent_start → turn_end → turn_start → turn_end → agent_end "outcome":{"kind":"stopped","reason":"cancelled","provenance":"client_cancel"}
+  세션 파일 끝:
+    custom_message {"customType": "plan-mode-context", "content": "<critical>\nPlan mode active. You MUST perform READ-ONLY operations only.\n\nYou NEVER:\n- Create, edit, or delete files (except plan file below)\n- Run
+    message user ['text'] {}
+    message assistant ['toolCall:write'] {"stopReason": "toolUse"}
+    message toolResult ['text'] {"toolName": "write", "details": {}, "isError": false}
+    message assistant ['toolCall:resolve'] {"stopReason": "toolUse"}
+    message toolResult ['text'] {"toolName": "resolve", "details": {"action": "apply", "reason": "The plan is ready for approval.", "sourceToolName": "plan_approval", "label": "Plan ready for approval", "extra": {"title": "probe-plan"}, "sourceResultDetails": {"planFilePath": "local://PLAN.md", "finalPlanFilePath": "local://probe-plan.md", "title": "probe-plan", "planExists": true}}, "isError": false}
+  화면 끝:
+      2│
+      3│1. 첫 단계
+      4│2. 둘째 단계
+      5│
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     Plan review
+     1 │ # 탐침 계획
+     2 │
+     3 │ 1. 첫 단계
+     4 │ 2. 둘째 단계
+     5 │
+       Approve and execute    Approve and compact context    Approve and keep context    Refine plan
+     1-5/5  s:source line  n:notes  Ctrl+G:edit  Tab:actions  PgUp/PgDn:page
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+query session.last_assistant
+  → (0.0초) 02:06:02 4ms ok [null]
+== 승인을 기다리는 동안 글을 넣는다(turn.prompt)
+control turn.prompt {"text": "기다리는 중에 넣은 글"}
+  → (0.0초) 02:06:02 15ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  모델 요청: 마지막 역할 user, 도구 결과 '', 끝 글 '기다리는 중에 넣은 글'
+  모델 요청: 마지막 역할 user, 도구 결과 '', 끝 글 'd request approval\n\nYou NEVER output plain text in this turn.\n</system-reminder>'
+  상태: isStreaming=false
+  이벤트: turn_start → agent_start → turn_end → agent_end "outcome":{"kind":"stopped","reason":"end_turn","provenance":"agent"} → agent_start → turn_start → turn_end → agent_end
+  화면 끝:
+     1 │ # 탐침 계획
+     2 │
+     3 │ 1. 첫 단계
+     4 │ 2. 둘째 단계
+     5 │
+       Approve and execute    Approve and compact context    Approve and keep context    Refine plan
+     1-5/5  s:source line  n:notes  Ctrl+G:edit  Tab:actions  PgUp/PgDn:page
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 호스트 조작으로 승인해 본다
+control workflow.plan_approve {"id": "plan", "choice": "Approve and execute"}
+  → (0.0초) 02:06:06 1ms err operation_not_session_owned: workflow.plan_approve is not installed for this session.
+control workflow.gate_answer {"id": "plan", "answer": "Approve and execute"}
+  → (0.0초) 02:06:06 0ms err operation_not_session_owned: workflow.gate_answer is not installed for this session.
+control ask.answer {"id": "plan", "answer": {"selected": ["Approve and execute"]}}
+  → (0.0초) 02:06:06 0ms err stale_request: Ask request is no longer pending in this session.
+  상태: isStreaming=false
+== 검토 창이 떠 있을 때 승인을 또 구한다
+control turn.prompt {"text": "계획쓰기: 겹친 계획"}
+  → (0.0초) 02:06:06 15ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  모델 요청: 마지막 역할 user, 도구 결과 '', 끝 글 '계획쓰기: 겹친 계획'
+  모델 요청: 마지막 역할 tool, 도구 결과 'Successfully wrote 26 bytes to /tmp/gjc-local/<uuid>/PLAN.md', 끝 글 'ly wrote 26 bytes to /tmp/gjc-local/<uuid>/PLAN.md'
+  모델 요청: 마지막 역할 tool, 도구 결과 'Plan ready for approval.', 끝 글 'Plan ready for approval.'
+  모델 요청: 마지막 역할 user, 도구 결과 '', 끝 글 'd request approval\n\nYou NEVER output plain text in this turn.\n</system-reminder>'
+  상태: isStreaming=false
+  이벤트: turn_start → agent_start → turn_end → turn_start → turn_end → turn_start → turn_end → agent_end "outcome":{"kind":"stopped","reason":"end_turn","provenance":"agent"} → turn_start → turn_end
+  세션 파일 끝:
+    message assistant ['text'] {"stopReason": "stop"}
+    message developer ['text'] {}
+    message assistant ['text'] {"stopReason": "stop"}
+  화면 끝:
+     Plan review
+     1 │ # 탐침 계획
+     2 │
+     3 │ 1. 첫 단계
+     4 │ 2. 둘째 단계
+     5 │
+       Approve and execute    Approve and compact context    Approve and keep context    Refine plan
+     1-5/5  s:source line  n:notes  Ctrl+G:edit  Tab:actions  PgUp/PgDn:page
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 터미널에서 Esc로 검토 창을 닫는다(계획 모드는 켜진 채)
+  상태: isStreaming=false
+  이벤트: (없음)
+  화면 끝:
+     4 │ 2. 둘째 단계
+     5 │
+       Approve and execute    Approve and compact context    Approve and keep context    Refine plan
+     1-5/5  s:source line  n:notes  Ctrl+G:edit  Tab:actions  PgUp/PgDn:page
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 검토 창이 없을 때 Esc를 두 번 더 누른다
+  상태: isStreaming=false
+  이벤트: (없음)
+  화면 끝:
+     </system-reminder>
+     ⬢ m · 8.1% / 🗺 Plan / 🗑 plan-probe-work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+query session.last_assistant
+  → (0.0초) 02:06:17 5ms ok ["받은 글: ion, OR\n2. Call `resolve` with `action: \"apply\"`, `reason`, and `extra: { title: \"<PLAN_TITLE>\" }` to finish planning and request approval\n\nYou NEVER output plain text in this turn.\n</system-reminder>"]
+== 닫은 뒤 승인을 또 구한다
+control turn.prompt {"text": "계획쓰기: 닫은 뒤 계획"}
+  → (0.0초) 02:06:17 25ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  모델 요청: 마지막 역할 user, 도구 결과 '', 끝 글 '계획쓰기: 닫은 뒤 계획'
+  모델 요청: 마지막 역할 tool, 도구 결과 'Successfully wrote 28 bytes to /tmp/gjc-local/<uuid>/PLAN.md', 끝 글 'ly wrote 28 bytes to /tmp/gjc-local/<uuid>/PLAN.md'
+  상태: isStreaming=false
+  이벤트: turn_start → agent_start → turn_end → turn_start → turn_end → agent_end "outcome":{"kind":"stopped","reason":"cancelled","provenance":"client_cancel"}
+  화면 끝:
+     Plan review
+     1 │ # 닫은 뒤 계획
+     2 │
+     3 │ 1. 첫 단계
+     4 │ 2. 둘째 단계
+     5 │
+       Approve and execute    Approve and compact context    Approve and keep context    Refine plan
+     1-5/5  s:source line  n:notes  Ctrl+G:edit  Tab:actions  PgUp/PgDn:page
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 이 세션이 도는 tmux 창 찾기
+  창의 첫 프로세스: gjc-real (pane_pid), 창 id 모양 %N
+  그 자식 프로세스 0개: 
+  endpoint의 pid에서 위로: gjc-real ← tmux: server; endpoint pid가 창의 첫 프로세스인가: True
+== 계획 모드를 호스트로 끈다(승인 창이 떠 있을 때)
+control mode.plan.set {"on": false}
+  → (0.0초) 02:06:23 22ms ok null
+  상태: isStreaming=false
+  화면 끝:
+     1 │ # 닫은 뒤 계획
+     2 │
+     3 │ 1. 첫 단계
+     4 │ 2. 둘째 단계
+     5 │
+       Approve and execute    Approve and compact context    Approve and keep context    Refine plan
+     1-5/5  s:source line  n:notes  Ctrl+G:edit  Tab:actions  PgUp/PgDn:page
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  이벤트: (없음)
+  세션 파일 끝:
+    message assistant ['toolCall:resolve'] {"stopReason": "toolUse"}
+    message toolResult ['text'] {"toolName": "resolve", "details": {"action": "apply", "reason": "The plan is ready for approval.", "sourceToolName": "plan_approval", "label": "Plan ready for approval", "extra": {"title": "probe-plan"}, "sourceResultDetails": {"planFilePath": "local://PLAN.md", "finalPlanFilePath": "local://probe-plan.md", "title": "probe-plan", "planExists": true}}, "isError": false}
+    mode_change {"mode": "none"}
+== 터미널에서 Esc
+  상태: isStreaming=false
+  이벤트: (없음)
+  화면 끝:
+      5│
+      ✔ Accept: Plan ready for approval
+      The plan is ready for approval.
+     Plan mode disabled.
+     ⬢ m · 7.5% / 🗑 plan-probe-work ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 다시 켜고 승인을 구한 뒤 터미널에서 승인(Tab으로 선택지로 가서 → 로 '문맥 유지'를 골라 Enter)
+control mode.plan.set {"on": true}
+  → (0.0초) 02:06:26 5ms ok {"enabled":true,"planFilePath":"local://PLAN.md","workflow":"parallel","reentry":true}
+control turn.prompt {"text": "계획쓰기: 둘째 계획"}
+  → (0.0초) 02:06:26 23ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  상태: isStreaming=false
+  화면 끝:
+      2│
+      3│1. 첫 단계
+      4│2. 둘째 단계
+      5│
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     Plan review
+     1 │ # 둘째 계획
+     2 │
+     3 │ 1. 첫 단계
+     4 │ 2. 둘째 단계
+     5 │
+       Approve and execute    Approve and compact context    Approve and keep context    Refine plan
+     1-5/5  s:source line  n:notes  Ctrl+G:edit  Tab:actions  PgUp/PgDn:page
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  이벤트: turn_start → agent_start → turn_end → turn_start → turn_end → agent_end "outcome":{"kind":"stopped","reason":"cancelled","provenance":"client_cancel"}
+  화면 끝:
+     5 │
+       Approve and execute    Approve and compact context  ▶ Approve and keep context    Refine plan
+     1-5/5  s:source line  n:notes  Ctrl+G:edit  Tab:actions  PgUp/PgDn:page
+    ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  승인 뒤 턴이 끝남: True
+  승인 뒤 모델 요청: 도구 12개, 받은 글(끝 600자) '<critical>\nPlan approved. You MUST execute it now.\n</critical>\n\nFinalized plan artifact: `local://probe-plan.md`\nContext preserved. Use conversation history when useful; the finalized plan is the source of truth if it conflicts with earlier exploration.\n\n## Plan\n\n# 둘째 계획\n\n1. 첫 단계\n2. 둘째 단계\n<instruction>\nYou MUST execute this plan step by step from `local://probe-plan.md`. You have full tool access.\nYou MUST verify each step before proceeding to the next.\n</instruction>\n\n<critical>\nYou MUST keep going until complete. This matters.\n</critical>'
+  상태: isStreaming=false
+  이벤트: turn_start → turn_end
+  세션 파일 끝:
+    header_patch {"patch": {"starred": false}}
+    header_patch {"patch": {"title": "Probe plan", "titleSource": "auto"}}
+    custom_message {"customType": "plan-mode-reference", "content": "## Existing Plan\n\nPlan file from previous session: `local://probe-plan.md`\n\n<details>\n<summary>Plan contents</summary>\n\n# 둘째 계획\n\n1. 첫 단계\n2. 
+    message developer ['text'] {}
+    message assistant ['text'] {"stopReason": "stop"}
+  화면 끝:
+     받은 글: om local://probe-plan.md. You have full tool access.
+     You MUST verify each step before proceeding to the next.
+     </instruction>
+     <critical>
+     You MUST keep going until complete. This matters.
+     </critical>
+     ⬢ m · 8.2% / 🗑 plan-probe-work ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+query session.last_assistant
+  → (0.0초) 02:06:38 5ms ok ["받은 글: om `local://probe-plan.md`. You have full tool access.\nYou MUST verify each step before proceeding to the next.\n</instruction>\n\n<critical>\nYou MUST keep going until complete. This matters.\n</critical>"]
+  작업 폴더: .gjc

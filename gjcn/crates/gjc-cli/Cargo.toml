@@ -1,0 +1,51 @@
+[package]
+name = "gjc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "헤드리스 코어 실행 파일 gjcn (print 모드 text/json, 세션 호스트 모드, --list-models)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "gjcn"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+gjc-core = { path = "../gjc-core" }
+gjc-ai = { path = "../gjc-ai" }
+gjc-agent = { path = "../gjc-agent" }
+gjc-tools = { path = "../gjc-tools" }
+gjc-mcp = { path = "../gjc-mcp" }
+gjc-session = { path = "../gjc-session" }
+gjc-tui = { path = "../gjc-tui" }
+gjc-ui = { path = "../gjc-ui" }
+gjc-sdk-state = { path = "../gjc-sdk-state" }
+gjc-sdk = { path = "../gjc-sdk" }
+gjc-broker = { path = "../gjc-broker" }
+gjc-coordinator = { path = "../gjc-coordinator" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "io-std", "io-util", "net", "time"] }
+tokio-tungstenite = "0.27"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4"] }
+futures = "0.3"
+base64 = "0.22"
+ring = "0.17"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+sha2 = "0.10"
+rand = "0.9"
+regex = "1"
+unicode-normalization = "0.1"
+fancy-regex = "0.20.2"
+libc = "0.2"
+serde_yaml_ng = "0.10"
+toml = { version = "1.1", features = ["preserve_order"] }
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "http2"] }
+vt100 = "0.16"
+
+[dev-dependencies]
+tempfile = "3"

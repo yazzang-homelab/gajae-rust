@@ -1,0 +1,148 @@
+# 권한 요청(외부 권한 채널)의 실제 모양(원본 gjc 0.20.0 TUI + 모의 프로바이더, pve3, 2026-11-12 00:29, parity/permission_probe.py). 식별자는 <uuid>로 가림.
+== 채널을 켜기 전
+lookup permission.requests.list {}
+  → (0.0초) 00:29:21 1ms ok {"sessionId":"<uuid>","enabled":false,"requests":[]}
+  상태: isStreaming=false, permissionMode=(Q03에 없음)
+control turn.prompt {"text": "실행: echo 켜기전 > before.txt"}
+  → (0.1초) 00:29:21 68ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 '(no output)'
+query session.last_assistant
+  → (0.0초) 00:29:25 3ms ok ["도구 결과를 받았습니다: (no output)"]
+  before.txt 생김
+control permission.respond {"sessionId": "x", "id": "y", "optionId": "z"}
+  → (0.0초) 00:29:25 0ms err invalid_input: Permission response belongs to another session
+== 채널을 켠다
+control permission.channel.set {"enabled": true}
+  → (0.0초) 00:29:25 2ms ok {"enabled":true}
+control permission.channel.set {"enabled": true}
+  → (0.0초) 00:29:25 3ms ok {"enabled":true}
+lookup permission.requests.list {}
+  → (0.0초) 00:29:25 0ms ok {"sessionId":"<uuid>","enabled":true,"requests":[]}
+  상태: isStreaming=false, permissionMode=(Q03에 없음)
+== 명령(bash): 한 번 허락
+control turn.prompt {"text": "실행: echo 허락됨 > allowed.txt"}
+  → (0.0초) 00:29:25 12ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 1개
+    {"id": "<uuid>", "sessionId": "<uuid>", "toolCall": {"toolCallId": "call_b1", "toolName": "bash", "title": "echo 허락됨 > allowed.txt", "kind": "execute", "status": "pending", "rawInput": {"command": "echo 허락됨 > allowed.txt", "timeout": 300}, "content": [{"type": "content", "content": {"type": "text", "text": "$ echo 허락됨 > allowed.txt"}}], "locations": []}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Always reject", "kind": "reject_always"}], "expiresAt": "2026-11-11T15:30:25.089Z"}
+  상태: isStreaming=true, permissionMode=(Q03에 없음)
+  만료까지 2026-11-11T15:30:25.089Z (지금 2026-11-11T15:29:25Z)
+control permission.respond {"sessionId": "<uuid>", "id": "<uuid>", "optionId": "allow_once"}
+  → (0.0초) 00:29:25 1ms ok {"accepted":true}
+control permission.respond {"sessionId": "<uuid>", "id": "<uuid>", "optionId": "allow_once"}
+  → (0.0초) 00:29:25 2ms err invalid_input: Permission request is stale or already answered
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 '(no output)'
+query session.last_assistant
+  → (0.0초) 00:29:26 12ms ok ["도구 결과를 받았습니다: (no output)"]
+  allowed.txt 생김
+== 명령(bash): 거절하며 한마디
+control turn.prompt {"text": "실행: echo 거절됨 > rejected.txt"}
+  → (0.0초) 00:29:26 13ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 1개
+    {"id": "<uuid>", "sessionId": "<uuid>", "toolCall": {"toolCallId": "call_b1", "toolName": "bash", "title": "echo 거절됨 > rejected.txt", "kind": "execute", "status": "pending", "rawInput": {"command": "echo 거절됨 > rejected.txt", "timeout": 300}, "content": [{"type": "content", "content": {"type": "text", "text": "$ echo 거절됨 > rejected.txt"}}], "locations": []}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Always reject", "kind": "reject_always"}], "expiresAt": "2026-11-11T15:30:26.586Z"}
+control permission.respond {"sessionId": "<uuid>", "id": "<uuid>", "optionId": "reject_once", "comment": "지금은 하지 마세요"}
+  → (0.0초) 00:29:26 8ms ok {"accepted":true}
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 'Tool call rejected by user (bash): 지금은 하지 마세요'
+query session.last_assistant
+  → (0.0초) 00:29:27 4ms ok ["도구 결과를 받았습니다: Tool call rejected by user (bash): 지금은 하지 마세요"]
+  rejected.txt 없음
+== 허락하는 선택지에 한마디(거절에만 됨)
+control turn.prompt {"text": "실행: echo 한마디"}
+  → (0.0초) 00:29:27 12ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 1개
+    {"id": "<uuid>", "sessionId": "<uuid>", "toolCall": {"toolCallId": "call_b1", "toolName": "bash", "title": "echo 한마디", "kind": "execute", "status": "pending", "rawInput": {"command": "echo 한마디", "timeout": 300}, "content": [{"type": "content", "content": {"type": "text", "text": "$ echo 한마디"}}], "locations": []}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Always reject", "kind": "reject_always"}], "expiresAt": "2026-11-11T15:30:27.618Z"}
+control permission.respond {"sessionId": "<uuid>", "id": "<uuid>", "optionId": "allow_once", "comment": "한마디"}
+  → (0.0초) 00:29:28 0ms err invalid_input: Comments are only allowed for rejecting options
+control permission.respond {"sessionId": "<uuid>", "id": "<uuid>", "optionId": "allow_once"}
+  → (0.0초) 00:29:28 0ms ok {"accepted":true}
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 '한마디\n'
+query session.last_assistant
+  → (0.0초) 00:29:29 5ms ok ["도구 결과를 받았습니다: 한마디\n"]
+== 읽기(read)도 묻는가
+control turn.prompt {"text": "그림읽기: note.txt"}
+  → (0.0초) 00:29:29 13ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 '1zp|읽을 글\n2yy|'
+query session.last_assistant
+  → (0.0초) 00:29:33 11ms ok ["도구 결과를 받았습니다: 1zp|읽을 글\n2yy|"]
+== 요청이 떠 있을 때 채널을 끈다(명령)
+control turn.prompt {"text": "실행: echo 끄는중 > off.txt"}
+  → (0.0초) 00:29:33 19ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 1개
+    {"id": "<uuid>", "sessionId": "<uuid>", "toolCall": {"toolCallId": "call_b1", "toolName": "bash", "title": "echo 끄는중 > off.txt", "kind": "execute", "status": "pending", "rawInput": {"command": "echo 끄는중 > off.txt", "timeout": 300}, "content": [{"type": "content", "content": {"type": "text", "text": "$ echo 끄는중 > off.txt"}}], "locations": []}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Always reject", "kind": "reject_always"}], "expiresAt": "2026-11-11T15:30:33.196Z"}
+control permission.channel.set {"enabled": false}
+  → (0.0초) 00:29:33 8ms ok {"enabled":false}
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 'Permission request cancelled'
+query session.last_assistant
+  → (0.0초) 00:29:34 4ms ok ["도구 결과를 받았습니다: Permission request cancelled"]
+  off.txt 없음
+control permission.channel.set {"enabled": true}
+  → (0.0초) 00:29:34 1ms ok {"enabled":true}
+== 아무도 답하지 않는다(만료 60초)
+control turn.prompt {"text": "실행: echo 만료 > expired.txt"}
+  → (0.0초) 00:29:34 13ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 1개
+    {"id": "<uuid>", "sessionId": "<uuid>", "toolCall": {"toolCallId": "call_b1", "toolName": "bash", "title": "echo 만료 > expired.txt", "kind": "execute", "status": "pending", "rawInput": {"command": "echo 만료 > expired.txt", "timeout": 300}, "content": [{"type": "content", "content": {"type": "text", "text": "$ echo 만료 > expired.txt"}}], "locations": []}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Always reject", "kind": "reject_always"}], "expiresAt": "2026-11-11T15:30:34.186Z"}
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 'Permission request cancelled'
+query session.last_assistant
+  → (0.0초) 00:30:34 14ms ok ["도구 결과를 받았습니다: Permission request cancelled"]
+  턴이 끝날 때까지 61초, expired.txt 없음
+== 늘 허락(allow_always) 뒤에 같은 도구
+control turn.prompt {"text": "실행: echo 늘허락1"}
+  → (0.0초) 00:30:34 16ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 1개
+    {"id": "<uuid>", "sessionId": "<uuid>", "toolCall": {"toolCallId": "call_b1", "toolName": "bash", "title": "echo 늘허락1", "kind": "execute", "status": "pending", "rawInput": {"command": "echo 늘허락1", "timeout": 300}, "content": [{"type": "content", "content": {"type": "text", "text": "$ echo 늘허락1"}}], "locations": []}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Always reject", "kind": "reject_always"}], "expiresAt": "2026-11-11T15:31:34.725Z"}
+control permission.respond {"sessionId": "<uuid>", "id": "<uuid>", "optionId": "allow_always"}
+  → (0.0초) 00:30:35 1ms ok {"accepted":true}
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 '늘허락1\n'
+query session.last_assistant
+  → (0.0초) 00:30:36 7ms ok ["도구 결과를 받았습니다: 늘허락1\n"]
+control turn.prompt {"text": "실행: echo 늘허락2"}
+  → (0.0초) 00:30:36 15ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 '늘허락2\n'
+query session.last_assistant
+  → (0.0초) 00:30:40 12ms ok ["도구 결과를 받았습니다: 늘허락2\n"]
+== 요청이 떠 있을 때 채널을 끈다
+control turn.prompt {"text": "그림읽기: note.txt"}
+  → (0.0초) 00:30:40 18ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+control permission.channel.set {"enabled": false}
+  → (0.0초) 00:30:44 1ms ok {"enabled":false}
+lookup permission.requests.list {}
+  → (0.0초) 00:30:44 0ms ok {"sessionId":"<uuid>","enabled":false,"requests":[]}
+  상태: isStreaming=false, permissionMode=(Q03에 없음)
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 '1zp|읽을 글\n2yy|'
+query session.last_assistant
+  → (0.0초) 00:30:44 4ms ok ["도구 결과를 받았습니다: 1zp|읽을 글\n2yy|"]
+== 끈 뒤의 명령
+control turn.prompt {"text": "실행: echo 끈뒤 > after.txt"}
+  → (0.0초) 00:30:44 20ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+  상태: isStreaming=false, permissionMode=(Q03에 없음)
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 'Tool call rejected because no permission provider is connected (bash)'
+query session.last_assistant
+  → (0.0초) 00:30:48 11ms ok ["도구 결과를 받았습니다: Tool call rejected because no permission provider is connected (bash)"]
+  after.txt 없음
+control permission_mode.set {"mode": "allow"}
+  → (0.0초) 00:30:48 0ms ok {"changed":true,"mode":"allow"}
+control turn.prompt {"text": "실행: echo 다시허용 > again.txt"}
+  → (0.0초) 00:30:48 18ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 '(no output)'
+query session.last_assistant
+  → (0.0초) 00:30:51 10ms ok ["도구 결과를 받았습니다: (no output)"]
+  again.txt 생김
+== 본 이벤트 종류: agent_end agent_start session_ready turn_end turn_start

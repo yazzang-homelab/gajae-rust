@@ -1,0 +1,24 @@
+[package]
+name = "gjc-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP 클라이언트(원본 packages/coding-agent/src/runtime-mcp 대응): 설정 읽기, stdio·HTTP 전송, 프로토콜, 도구 다리, 관리자"
+
+[lints]
+workspace = true
+
+[dependencies]
+gjc-core = { path = "../gjc-core" }
+gjc-tools = { path = "../gjc-tools" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "http2"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "process", "time", "sync", "net"] }
+tokio-util = "0.7"
+futures = "0.3"
+base64 = "0.22"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

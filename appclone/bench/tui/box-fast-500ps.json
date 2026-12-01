@@ -1,0 +1,383 @@
+{
+  "tool": "tuibench 0.1.0",
+  "binary": {
+    "path": "/data/workspace/gjc-0.20.0",
+    "size_bytes": 163566792
+  },
+  "args": [],
+  "terminal": {
+    "rows": 50,
+    "cols": 160
+  },
+  "runs": 5,
+  "summary_median": {
+    "startup.first_byte_ms": 26.1,
+    "startup.first_frame_ms": 1372.7,
+    "startup.settled_ms": 5359.2,
+    "startup.cpu_s": 2.58,
+    "startup.rss_mb": 420.0,
+    "keys_idle.median_ms": 2.5,
+    "keys_idle.p95_ms": 2.9,
+    "streaming.enter_to_request_ms": 97.4,
+    "streaming.enter_to_first_token_painted_ms": 108.8,
+    "streaming.delta_to_paint.median_ms": 47.6,
+    "streaming.delta_to_paint.p95_ms": 88.2,
+    "streaming.delta_to_paint.max_ms": 107.6,
+    "streaming.fps": 43.0,
+    "streaming.cpu_pct_of_one_core": 51.0,
+    "keys_while_streaming.median_ms": 1.8,
+    "exit.ms": 563.0
+  },
+  "per_run": [
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 24.8,
+        "first_frame_ms": 1321.1,
+        "settled_ms": 5306.7,
+        "bytes": 603568,
+        "frames": 92,
+        "cpu_s": 2.42,
+        "rss_mb": 420.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and com…\n❯ Analyze supported local evidence\n    GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and…\n  Which GJC workflow do you want help with?\n  I'm experienced with GJC\n  Later\n↑/↓ select · Enter choose · Esc cancel\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+      },
+      "dialogs_closed_in_measured_run": 1,
+      "screen_before_typing": "╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.5,
+        "p95_ms": 3.1,
+        "max_ms": 3.6
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 100.2,
+        "enter_to_first_token_painted_ms": 109.8,
+        "deltas": 2000,
+        "delta_gap_ms": 2,
+        "stream_s": 4.0,
+        "completed": true,
+        "delta_to_paint": {
+          "samples": 2000,
+          "misses": 0,
+          "median_ms": 47.9,
+          "p95_ms": 89.1,
+          "max_ms": 108.1
+        },
+        "frames": 163,
+        "fps": 40.8,
+        "pty_bytes": 681599,
+        "bytes_per_frame": 4181,
+        "cpu_s": 2.02,
+        "cpu_pct_of_one_core": 51.0,
+        "rss_mb": 484.0,
+        "screen_tail": " r1w1980. r1w1981. r1w1982. r1w1983. r1w1984. r1w1985. r1w1986. r1w1987. r1w1988. r1w1989. r1w1990. r1w1991.\n r1w1992. r1w1993. r1w1994. r1w1995. r1w1996. r1w1997. r1w1998. r1w1999.\n ⬢ m · 8.8% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 1.8,
+        "p95_ms": 2.2,
+        "max_ms": 2.2
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 1.8,
+        "p95_ms": 10.4,
+        "max_ms": 19.1
+      },
+      "exit": {
+        "ms": 563.0,
+        "forced_kill": false
+      },
+      "total_rss_mb": 484.0
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 27.0,
+        "first_frame_ms": 1391.6,
+        "settled_ms": 5376.7,
+        "bytes": 598680,
+        "frames": 92,
+        "cpu_s": 2.68,
+        "rss_mb": 415.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and com…\n❯ Analyze supported local evidence\n    GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and…\n  Which GJC workflow do you want help with?\n  I'm experienced with GJC\n  Later\n↑/↓ select · Enter choose · Esc cancel\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+      },
+      "dialogs_closed_in_measured_run": 1,
+      "screen_before_typing": "╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.5,
+        "p95_ms": 2.9,
+        "max_ms": 3.3
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 99.7,
+        "enter_to_first_token_painted_ms": 108.8,
+        "deltas": 2000,
+        "delta_gap_ms": 2,
+        "stream_s": 4.0,
+        "completed": true,
+        "delta_to_paint": {
+          "samples": 2000,
+          "misses": 0,
+          "median_ms": 47.6,
+          "p95_ms": 88.2,
+          "max_ms": 105.8
+        },
+        "frames": 172,
+        "fps": 43.0,
+        "pty_bytes": 702610,
+        "bytes_per_frame": 4084,
+        "cpu_s": 2.06,
+        "cpu_pct_of_one_core": 52.0,
+        "rss_mb": 463.0,
+        "screen_tail": " r1w1980. r1w1981. r1w1982. r1w1983. r1w1984. r1w1985. r1w1986. r1w1987. r1w1988. r1w1989. r1w1990. r1w1991.\n r1w1992. r1w1993. r1w1994. r1w1995. r1w1996. r1w1997. r1w1998. r1w1999.\n ⬢ m · 8.8% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.1,
+        "p95_ms": 2.5,
+        "max_ms": 2.5
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.2,
+        "p95_ms": 14.5,
+        "max_ms": 21.5
+      },
+      "exit": {
+        "ms": 567.6,
+        "forced_kill": false
+      },
+      "total_rss_mb": 477.0
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 26.1,
+        "first_frame_ms": 1372.7,
+        "settled_ms": 5359.2,
+        "bytes": 599045,
+        "frames": 93,
+        "cpu_s": 2.61,
+        "rss_mb": 418.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and com…\n❯ Analyze supported local evidence\n    GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and…\n  Which GJC workflow do you want help with?\n  I'm experienced with GJC\n  Later\n↑/↓ select · Enter choose · Esc cancel\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+      },
+      "dialogs_closed_in_measured_run": 1,
+      "screen_before_typing": "╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.4,
+        "p95_ms": 2.6,
+        "max_ms": 2.8
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 93.9,
+        "enter_to_first_token_painted_ms": 103.2,
+        "deltas": 2000,
+        "delta_gap_ms": 2,
+        "stream_s": 4.0,
+        "completed": true,
+        "delta_to_paint": {
+          "samples": 2000,
+          "misses": 0,
+          "median_ms": 47.5,
+          "p95_ms": 88.0,
+          "max_ms": 107.8
+        },
+        "frames": 171,
+        "fps": 42.8,
+        "pty_bytes": 692536,
+        "bytes_per_frame": 4049,
+        "cpu_s": 1.95,
+        "cpu_pct_of_one_core": 49.0,
+        "rss_mb": 480.0,
+        "screen_tail": " r1w1980. r1w1981. r1w1982. r1w1983. r1w1984. r1w1985. r1w1986. r1w1987. r1w1988. r1w1989. r1w1990. r1w1991.\n r1w1992. r1w1993. r1w1994. r1w1995. r1w1996. r1w1997. r1w1998. r1w1999.\n ⬢ m · 8.8% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 1.9,
+        "p95_ms": 2.5,
+        "max_ms": 2.5
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 1.8,
+        "p95_ms": 13.8,
+        "max_ms": 14.3
+      },
+      "exit": {
+        "ms": 556.4,
+        "forced_kill": false
+      },
+      "total_rss_mb": 480.0
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 26.0,
+        "first_frame_ms": 1354.3,
+        "settled_ms": 5338.0,
+        "bytes": 598697,
+        "frames": 92,
+        "cpu_s": 2.55,
+        "rss_mb": 424.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and com…\n❯ Analyze supported local evidence\n    GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and…\n  Which GJC workflow do you want help with?\n  I'm experienced with GJC\n  Later\n↑/↓ select · Enter choose · Esc cancel\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+      },
+      "dialogs_closed_in_measured_run": 1,
+      "screen_before_typing": "╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.5,
+        "p95_ms": 3.0,
+        "max_ms": 3.3
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 97.4,
+        "enter_to_first_token_painted_ms": 109.3,
+        "deltas": 2000,
+        "delta_gap_ms": 2,
+        "stream_s": 4.0,
+        "completed": true,
+        "delta_to_paint": {
+          "samples": 2000,
+          "misses": 0,
+          "median_ms": 46.5,
+          "p95_ms": 86.5,
+          "max_ms": 101.8
+        },
+        "frames": 185,
+        "fps": 46.3,
+        "pty_bytes": 699515,
+        "bytes_per_frame": 3781,
+        "cpu_s": 1.96,
+        "cpu_pct_of_one_core": 49.0,
+        "rss_mb": 488.0,
+        "screen_tail": " r1w1980. r1w1981. r1w1982. r1w1983. r1w1984. r1w1985. r1w1986. r1w1987. r1w1988. r1w1989. r1w1990. r1w1991.\n r1w1992. r1w1993. r1w1994. r1w1995. r1w1996. r1w1997. r1w1998. r1w1999.\n ⬢ m · 8.8% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 1.8,
+        "p95_ms": 2.0,
+        "max_ms": 2.0
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 1.7,
+        "p95_ms": 2.2,
+        "max_ms": 2.3
+      },
+      "exit": {
+        "ms": 558.9,
+        "forced_kill": false
+      },
+      "total_rss_mb": 488.0
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 27.0,
+        "first_frame_ms": 1376.2,
+        "settled_ms": 5361.6,
+        "bytes": 598710,
+        "frames": 92,
+        "cpu_s": 2.58,
+        "rss_mb": 420.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and com…\n❯ Analyze supported local evidence\n    GJC checks Codex, Claude, OpenCode, OMP, and OMO directory metadata. Supported session content is analyzed only after Analyze; only the derived profile and…\n  Which GJC workflow do you want help with?\n  I'm experienced with GJC\n  Later\n↑/↓ select · Enter choose · Esc cancel\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+      },
+      "dialogs_closed_in_measured_run": 1,
+      "screen_before_typing": "╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.6,
+        "p95_ms": 2.9,
+        "max_ms": 2.9
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 96.2,
+        "enter_to_first_token_painted_ms": 107.3,
+        "deltas": 2000,
+        "delta_gap_ms": 2,
+        "stream_s": 4.0,
+        "completed": true,
+        "delta_to_paint": {
+          "samples": 2000,
+          "misses": 0,
+          "median_ms": 47.6,
+          "p95_ms": 89.9,
+          "max_ms": 107.6
+        },
+        "frames": 172,
+        "fps": 43.0,
+        "pty_bytes": 692632,
+        "bytes_per_frame": 4026,
+        "cpu_s": 2.03,
+        "cpu_pct_of_one_core": 51.0,
+        "rss_mb": 473.0,
+        "screen_tail": " r1w1980. r1w1981. r1w1982. r1w1983. r1w1984. r1w1985. r1w1986. r1w1987. r1w1988. r1w1989. r1w1990. r1w1991.\n r1w1992. r1w1993. r1w1994. r1w1995. r1w1996. r1w1997. r1w1998. r1w1999.\n ⬢ m · 8.8% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 1.9,
+        "p95_ms": 2.1,
+        "max_ms": 2.1
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.0,
+        "p95_ms": 11.6,
+        "max_ms": 21.6
+      },
+      "exit": {
+        "ms": 567.8,
+        "forced_kill": false
+      },
+      "total_rss_mb": 473.0
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+[package]
+name = "gjc-hot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+description = "바이트 스캔 핫패스(기본 순수 Rust, 선택 기능 zig)"
+
+[lints]
+workspace = true
+
+[dependencies]
+memchr = "2"
+
+[features]
+# Zig 구현 사용. 빌드에 zig(ZIG 환경변수 또는 PATH)가 필요하다.
+zig = []
+
+[[example]]
+name = "bench"
+required-features = ["zig"]

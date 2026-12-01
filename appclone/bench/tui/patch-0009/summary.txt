@@ -1,0 +1,14 @@
+p8-n4 run0 done=True cpu=76.0 med=46.7 p95=603.5 maxgap=1097.1 gaps=1:[1097] keysS_max=3.3 startup=1615.1
+p8-n4 run1 done=True cpu=73.0 med=46.1 p95=497.7 maxgap=577.1 gaps=2:[439, 577] keysS_max=5.0 startup=1542.9
+p8-n4 run2 done=True cpu=78.0 med=46.4 p95=577.4 maxgap=1041.6 gaps=1:[1042] keysS_max=5.8 startup=1585.5
+p8p9-n4 run0 done=True cpu=70.0 med=44.7 p95=185.0 maxgap=436.3 gaps=1:[436] keysS_max=3.7 startup=1459.8
+p8p9-n4 run1 done=True cpu=70.0 med=45.1 p95=177.7 maxgap=442.6 gaps=1:[443] keysS_max=4.0 startup=1577.7
+p8p9-n4 run2 done=True cpu=67.0 med=44.9 p95=169.8 maxgap=588.5 gaps=1:[588] keysS_max=3.2 startup=1575.9
+p9-n4 run0 done=True cpu=74.0 med=47.0 p95=643.6 maxgap=1133.7 gaps=1:[1134] keysS_max=2.6 startup=1772.9
+p9-n4 run1 done=True cpu=82.0 med=47.1 p95=736.2 maxgap=1199.7 gaps=1:[1200] keysS_max=3.2 startup=1831.4
+p8-n8 run0 done=True cpu=109.0 med=50.8 p95=1373.8 maxgap=1696.6 gaps=1:[1697] keysS_max=6.7 startup=1555.4
+p8-n8 run1 done=True cpu=105.0 med=51.4 p95=1360.9 maxgap=1815.7 gaps=1:[1816] keysS_max=17.7 startup=1568.7
+p8-n8 run2 done=True cpu=98.0 med=50.7 p95=1328.2 maxgap=1490.9 gaps=2:[226, 1491] keysS_max=8.8 startup=1517.6
+p8p9-n8 run0 done=True cpu=91.0 med=47.6 p95=828.8 maxgap=1303.4 gaps=1:[1303] keysS_max=4.4 startup=1467.3
+p8p9-n8 run1 done=True cpu=101.0 med=47.5 p95=821.0 maxgap=1292.3 gaps=1:[1292] keysS_max=23.9 startup=1473.7
+p8p9-n8 run2 done=True cpu=103.0 med=47.4 p95=851.9 maxgap=1364.3 gaps=1:[1364] keysS_max=11.0 startup=1655.7

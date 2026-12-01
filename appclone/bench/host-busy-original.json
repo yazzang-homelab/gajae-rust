@@ -1,0 +1,113 @@
+{
+ "gjc": "/root/.local/bin/gjc-real",
+ "idle_before": {
+  "Q14 조회": {
+   "at": "11:26:07",
+   "ms": 11,
+   "ok": true,
+   "detail": "1개 {\"sessionId\":\"01a1c86d-3c16-7402-b22f-9344c40c6c78\",\"cwd\":\"/tmp/hb-probe-work\",\"kind\":\"main\"}"
+  },
+  "Q10 조회": {
+   "at": "11:26:08",
+   "ms": 495,
+   "ok": true,
+   "detail": "4832개 {\"provider\":\"alibaba-token-plan\",\"id\":\"MiniMax-M2.5\",\"name\":\"MiniMax-M2.5\",\"contextWindow\":196608,\"maxTokens\":3276"
+  },
+  "model.set": {
+   "at": "11:26:08",
+   "ms": 18,
+   "ok": true,
+   "detail": "{\"changed\":true}"
+  }
+ },
+ "sleep": {
+  "command": "sleep 20",
+  "rows": {
+   "Q14 조회": {
+    "at": "11:26:11",
+    "ms": 417,
+    "ok": true,
+    "detail": "1개 {\"sessionId\":\"01a1c86d-3c16-7402-b22f-9344c40c6c78\",\"cwd\":\"/tmp/hb-probe-work\",\"kind\":\"main\"}"
+   },
+   "Q10 조회": {
+    "at": "11:26:11",
+    "ms": 487,
+    "ok": true,
+    "detail": "4832개 {\"provider\":\"alibaba-token-plan\",\"id\":\"MiniMax-M2.5\",\"name\":\"MiniMax-M2.5\",\"contextWindow\":196608,\"maxTokens\":3276"
+   },
+   "model.set": {
+    "at": "11:26:29",
+    "ms": 18095,
+    "ok": true,
+    "detail": "{\"changed\":true}"
+   },
+   "thinking.set": {
+    "at": "11:26:11",
+    "ms": 33,
+    "ok": true,
+    "detail": "{\"changed\":true}"
+   },
+   "turn.prompt": {
+    "at": "11:26:29",
+    "ms": 18110,
+    "ok": true,
+    "detail": "{\"accepted\":true,\"commandId\":\"8bd21cb4-322a-46cb-9fa3-15e313d35c4d\",\"turnId\":\"d69d4c8d-dc91-4354-8309-8dbaa96821b0\"}"
+   }
+  }
+ },
+ "strings": {
+  "command": "strings -n 6 /root/.local/bin/gjc-real | grep -o -E '.{0,200}model\\.set.{0,300}' | grep -i -E 'persist|default|session' | head -6",
+  "rows": {
+   "Q14 조회": {
+    "at": "11:28:03",
+    "ms": 436,
+    "ok": true,
+    "detail": "1개 {\"sessionId\":\"01a1c86d-3c16-7402-b22f-9344c40c6c78\",\"cwd\":\"/tmp/hb-probe-work\",\"kind\":\"main\"}"
+   },
+   "Q10 조회": {
+    "at": "11:28:03",
+    "ms": 508,
+    "ok": true,
+    "detail": "4832개 {\"provider\":\"alibaba-token-plan\",\"id\":\"MiniMax-M2.5\",\"name\":\"MiniMax-M2.5\",\"contextWindow\":196608,\"maxTokens\":3276"
+   },
+   "model.set": {
+    "at": "11:28:32",
+    "ms": 30217,
+    "ok": false,
+    "detail": "세션이 30초 안에 답하지 않았습니다. 전달됐는지 알 수 없습니다"
+   },
+   "thinking.set": {
+    "at": "11:28:32",
+    "ms": 30216,
+    "ok": false,
+    "detail": "세션이 30초 안에 답하지 않았습니다. 전달됐는지 알 수 없습니다"
+   },
+   "turn.prompt": {
+    "at": "11:28:32",
+    "ms": 30216,
+    "ok": false,
+    "detail": "세션이 30초 안에 답하지 않았습니다. 전달됐는지 알 수 없습니다"
+   }
+  }
+ },
+ "idle_after": {
+  "Q14 조회": {
+   "at": "11:35:13",
+   "ms": 183,
+   "ok": true,
+   "detail": "1개 {\"sessionId\":\"01a1c86d-3c16-7402-b22f-9344c40c6c78\",\"cwd\":\"/tmp/hb-probe-work\",\"kind\":\"main\"}"
+  },
+  "Q10 조회": {
+   "at": "11:35:14",
+   "ms": 678,
+   "ok": true,
+   "detail": "4832개 {\"provider\":\"alibaba-token-plan\",\"id\":\"MiniMax-M2.5\",\"name\":\"MiniMax-M2.5\",\"contextWindow\":196608,\"maxTokens\":3276"
+  },
+  "model.set": {
+   "at": "11:35:14",
+   "ms": 229,
+   "ok": true,
+   "detail": "{\"changed\":true}"
+  }
+ }
+}

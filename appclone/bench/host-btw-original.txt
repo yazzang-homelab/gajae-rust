@@ -1,0 +1,43 @@
+== 한가할 때(턴을 돌리기 전)
+control btw.ask {"question": "곁질문 하나"}
+  → (0.0초) 20:54:35 24ms ok {"reply":""}
+control turn.prompt {"text": "안녕하세요", "clientRef": "first-1"}
+  → (0.1초) 20:54:35 70ms ok {"accepted":true,"commandId":"2f75c905-fdc3-467f-8838-d2eb771e19a9","turnId":"1c36696d-f0ae-429c-b292-5d7b91d3e86d","clientRef":"first-1"}
+== 턴 하나 뒤
+control btw.ask {"question": "방금 무슨 말을 했나요"}
+  → (0.0초) 20:54:41 3ms ok {"reply":"받은 글: 방금 무슨 말을 했나요"}
+  모델에 간 요청: 마지막 역할 user, 도구 0개, 사람 글 끝 '방금 무슨 말을 했나요'
+control btw.ask {"question": "이어서 묻기", "exchanges": [{"question": "앞 질문", "reply": "앞 답"}]}
+  → (0.0초) 20:54:41 2ms ok {"reply":"받은 글: 이어서 묻기"}
+query session.last_assistant
+  → (0.0초) 20:54:41 8ms ok ["받은 글: 안녕하세요"]
+== 잘못된 입력
+control btw.ask {"question": "  "}
+  → (0.0초) 20:54:41 0ms err invalid_input: btw.ask requires a nonempty question.
+control btw.ask {"question": "x", "text": "y"}
+  → (0.0초) 20:54:41 0ms err invalid_input: Unknown btw.ask input field: text
+control btw.ask {"question": "x", "exchanges": [{"question": "q"}]}
+  → (0.0초) 20:54:41 0ms err invalid_input: btw.ask exchanges[0].reply must be a string.
+== 턴 도중(도구가 도는 동안)
+control turn.prompt {"text": "말하고실행: sleep 8", "clientRef": "busy-1"}
+  → (0.0초) 20:54:41 13ms ok {"accepted":true,"commandId":"1964ae3b-76c7-4575-99c6-42d456be142c","turnId":"395df973-f6f4-4bbf-8bef-3b674ae0fafc","clientRef":"busy-1"}
+control btw.ask {"question": "지금 무엇을 하고 있나요"}
+  → (0.0초) 20:54:44 4ms ok {"reply":"받은 글: 지금 무엇을 하고 있나요"}
+query session.last_assistant
+  → (0.0초) 20:54:44 6ms ok ["먼저 명령을 돌려 보겠습니다."]
+== 턴이 끝난 뒤: 곁질문이 기록에 남았는지
+query session.last_assistant
+  → (0.0초) 20:54:52 7ms ok ["도구 결과를 받았습니다: (no output)"]
+query session.stats
+  → (0.0초) 20:54:52 4ms ok [{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"premiumRequests":0,"cost":0}]
+== 겹쳐 보내기(둘을 동시에)
+control btw.ask {"question": "겹친 질문 0"}
+  → (0.0초) 20:54:52 1ms err busy: A /btw question is already running. Wait for it to finish.
+control btw.ask {"question": "겹친 질문 1"}
+  → (0.0초) 20:54:52 2ms ok {"reply":""}
+== 덧붙임
+- 원본 gjc 0.20.0(`/root/.local/bin/gjc-real`), 모의 프로바이더 `bench/discord_ask_mock.py`, 2026-11-11 pve3.
+- "곁질문 하나"와 "겹친 질문 1"의 답이 빈 글인 것은 모의 프로바이더 때문이다: 글에 "질문"이 있으면 도구 호출만 돌려준다.
+  곁질문은 도구 없이 가고(도구 0개), 모델이 도구만 부르려 하면 글이 없으므로 `reply`가 빈 글이 된다.
+- 겹쳐 보낸 둘 가운데 하나는 `busy`로 거절됐다.
+- 턴 도중의 곁질문 뒤에도 `session.last_assistant`는 본 턴의 글 그대로다(곁질문은 기록에 남지 않는다).

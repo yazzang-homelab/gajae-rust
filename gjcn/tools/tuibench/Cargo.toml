@@ -1,0 +1,12 @@
+[package]
+name = "tuibench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "터미널 에뮬레이터를 끼운 TUI 구간 측정기(시작, 입력→표시, 델타→표시, 프레임, CPU·RSS)"
+
+[dependencies]
+portable-pty = "0.9"
+vt100 = "0.16"
+serde_json = { version = "1", features = ["preserve_order"] }
+gjc-sdk = { path = "../../crates/gjc-sdk" }

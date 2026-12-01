@@ -1,0 +1,29 @@
+{
+ "host": "pve3 (Xeon E-2124G)",
+ "date": "2026-11-10",
+ "target": "gjc 0.20.0 실제 바이너리(래퍼 제외)",
+ "binary": "/root/.local/bin/gjc-real",
+ "results": [
+  {
+   "cmd": "gjc --version",
+   "median_ms": 59.6,
+   "min_ms": 40.6,
+   "max_rss_mb": 33.6,
+   "exit": 0
+  },
+  {
+   "cmd": "gjc --help",
+   "median_ms": 51.3,
+   "min_ms": 42.3,
+   "max_rss_mb": 34.2,
+   "exit": 0
+  },
+  {
+   "cmd": "gjc --list-models",
+   "median_ms": 6369.5,
+   "min_ms": 6344.1,
+   "max_rss_mb": 508.4,
+   "exit": 0
+  }
+ ]
+}

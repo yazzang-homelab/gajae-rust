@@ -1,0 +1,5 @@
+함수                   Zig MiB/s  Rust MiB/s  Zig/Rust
+count_newlines           12850       11225      1.14
+newline_offsets           3778        4385      0.86
+find(miss)                9603        5637      1.70
+sse_event_end             6503        6741      0.96

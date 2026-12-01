@@ -1,0 +1,19 @@
+[package]
+name = "gjc-telegram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "gjc 세션과 텔레그램 개인 대화를 잇는 add-on. 원본 gjc를 고치지 않고 세션 호스트에 클라이언트로 붙는다."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "gjc-telegram"
+path = "src/main.rs"
+
+[dependencies]
+gjc-bridge = { path = "../gjc-bridge" }
+gjc-session = { path = "../gjc-session" }
+serde_json = { version = "1", features = ["preserve_order"] }
+ureq = { version = "2", features = ["json"] }

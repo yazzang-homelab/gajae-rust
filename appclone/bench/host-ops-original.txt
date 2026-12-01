@@ -1,0 +1,72 @@
+== 턴을 돌리기 전
+query usage.get
+  → 18:57:32 14ms ok [{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "premiumRequests": 0, "cost": 0}]
+query session.stats
+  → 18:57:32 8ms ok [{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "premiumRequests": 0, "cost": 0}]
+query todo.list
+  → 18:57:32 5ms ok []
+query diff.list_files
+  → 18:57:32 6ms ok [{"id": "main.txt", "path": "main.txt", "body": "diff --git a/main.txt b/main.txt\nindex 2f8de84..624aa90 100644\n--- a/main.txt\n+++ b/main.txt\n@@ -1,7 +1,7 @@\n 0번째 줄\n 1번째 줄\n 2번째 줄\n-3번째 줄\n+고친 줄\n 4번째 줄\n 5번째 줄\n 6번째 줄\n@@ -28,3 +28,4 @@\n 27번째 줄\n 28번째 줄\n 29번째 줄\n+덧붙인 줄\n"}, {"id": "old.txt", "path": "old.txt", "body": "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\nindex 844b1aa..0000000\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-지울 파일\n"}]
+query queue.messages.list
+  → 18:57:32 3ms ok []
+query runtime.jobs.list
+  → 18:57:32 3ms ok [{"running": [], "recent": [], "delivery": {"queued": 0, "delivering": false, "pendingJobIds": [], "deadLettered": 0}}]
+query session.metadata
+  → 18:57:32 2ms ok [{"sessionId": "01a1ca0a-7613-7796-8618-b8f53bce4d01", "cwd": "/tmp/ops-probe-work", "kind": "main"}]
+control turn.prompt {"text": "안녕하세요", "clientRef": "first-1"}
+  → 18:57:32 67ms ok {"accepted": true, "commandId": "13460113-8087-47b2-840f-c9eb54d70a9a", "turnId": "b4f35990-3364-40e4-96d9-570cc3adc641", "clientRef": "first-1"}
+== 턴 하나 뒤
+모델에 준 도구 이름(첫 요청, todo_write는 기본 도구에 없다): ['read', 'bash', 'edit', 'find', 'search', 'search_tool_bm25', 'skill_discovery', 'write', 'skill', 'goal', 'move_session', 'resolve']
+query usage.get
+  → 18:57:38 11ms ok [{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "premiumRequests": 0, "cost": 0}]
+query session.stats
+  → 18:57:38 9ms ok [{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "premiumRequests": 0, "cost": 0}]
+query todo.list
+  → 18:57:38 3ms ok []
+query diff.list_files
+  → 18:57:38 8ms ok [{"id": "main.txt", "path": "main.txt", "body": "diff --git a/main.txt b/main.txt\nindex 2f8de84..624aa90 100644\n--- a/main.txt\n+++ b/main.txt\n@@ -1,7 +1,7 @@\n 0번째 줄\n 1번째 줄\n 2번째 줄\n-3번째 줄\n+고친 줄\n 4번째 줄\n 5번째 줄\n 6번째 줄\n@@ -28,3 +28,4 @@\n 27번째 줄\n 28번째 줄\n 29번째 줄\n+덧붙인 줄\n"}, {"id": "old.txt", "path": "old.txt", "body": "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\nindex 844b1aa..0000000\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-지울 파일\n"}]
+lookup diff.list_hunks {"fileId": "main.txt"}
+  → 18:57:38 5ms ok null
+lookup diff.list_hunks {"fileId": "old.txt"}
+  → 18:57:38 5ms ok null
+== 턴 도중(도구가 도는 동안)
+query session.last_assistant
+  → 18:57:38 3ms ok ["받은 글: 안녕하세요"]
+control turn.prompt {"text": "말하고실행: sleep 8", "clientRef": "busy-1"}
+  → 18:57:38 12ms ok {"accepted": true, "commandId": "87b394cc-9c4b-4c28-bdd5-725d73e8205c", "turnId": "bc189682-c263-4ad9-9b1b-a99a2495fe23", "clientRef": "busy-1"}
+control todo.replace {"items": [{"name": "하나", "tasks": [{"content": "지금 하는 일", "status": "in_progress"}]}]}
+  → 18:57:41 2ms ok {"replaced": [{"name": "하나", "tasks": [{"content": "지금 하는 일", "status": "in_progress"}]}]}
+query session.last_assistant
+  → 18:57:41 8ms ok ["먼저 명령을 돌려 보겠습니다."]
+query todo.list
+  → 18:57:41 7ms ok [{"name": "하나", "tasks": [{"content": "지금 하는 일", "status": "in_progress"}]}]
+query context.get
+  → 18:57:41 5ms ok [{"usage": {"tokens": 13276, "contextWindow": 200000, "percent": 6.638, "source": "heuristic"}, "systemPrompt": ["<16083자> <gajae-code-system-prompt>\n<identity>\nYou are GJC, the Gajae Code coding agent. You are the staff engineer trusted with load-bearing code changes, debugging unfamiliar systems, and making API decision…", "<975자> [PROJECT]\n<workstation>\n- OS: <untrusted-content>\nlinux 7.0.2-6-pve\n</untrusted-content>\n- Distro: <untrusted-content>\nLinux\n</untrusted-content>\n- Kernel: <untrusted-content>\n#1 SMP PREEMPT_DYNAMIC P…"], "isStreaming": true, "steeringQueueDepth": 0, "followupQueueDepth": 0}]
+query runtime.jobs.list
+  → 18:57:41 3ms ok [{"running": [{"id": "bg_1", "type": "bash", "status": "running", "label": "sleep 8", "startTime": 1794391058955}], "recent": [], "delivery": {"queued": 0, "delivering": false, "pendingJobIds": [], "deadLettered": 0}}]
+control todo.replace {"items": []}
+  → 18:57:41 0ms ok {"replaced": []}
+== 턴이 끝난 뒤
+query session.last_assistant
+  → 18:57:49 7ms ok ["도구 결과를 받았습니다: (no output)"]
+== 조작
+control todo.replace {"items": [{"name": "준비", "tasks": [{"content": "자료 모으기", "status": "completed"}, {"content": "환경 만들기", "status": "in_progress", "notes": ["적어 둔 것"]}]}, {"name": "구현", "tasks": [{"content": "코드 쓰기", "status": "pending"}, {"content": "안 하기로 한 것", "status": "abandoned"}]}]}
+  → 18:57:49 1ms ok {"replaced": [{"name": "준비", "tasks": [{"content": "자료 모으기", "status": "completed"}, {"content": "환경 만들기", "status": "in_progress", "notes": ["적어 둔 것"]}]}, {"name": "구현", "tasks": [{"content": "코드 쓰기", "status": "pending"}, {"content": "안 하기로 한 것", "status": "abandoned"}]}]}
+query todo.list
+  → 18:57:49 7ms ok [{"name": "준비", "tasks": [{"content": "자료 모으기", "status": "completed"}, {"content": "환경 만들기", "status": "in_progress", "notes": ["적어 둔 것"]}]}, {"name": "구현", "tasks": [{"content": "코드 쓰기", "status": "pending"}, {"content": "안 하기로 한 것", "status": "abandoned"}]}]
+control todo.replace {"items": [{"name": "x", "tasks": [{"content": "y", "status": "모름"}]}]}
+  → 18:57:49 0ms err invalid_input: todo.replace requires TodoPhase items.
+control session.rename {"name": "탐침이 붙인 이름"}
+  → 18:57:49 4ms ok {"renamed": true}
+query session.metadata
+  → 18:57:49 7ms ok [{"sessionId": "01a1ca0a-7613-7796-8618-b8f53bce4d01", "name": "탐침이 붙인 이름", "cwd": "/tmp/ops-probe-work", "kind": "main"}]
+control session.rename {"name": ""}
+  → 18:57:49 0ms ok {"renamed": false}
+control mode.plan.set {"on": true}
+  → 18:57:49 12ms ok {"enabled": true, "planFilePath": "local://PLAN.md", "workflow": "parallel", "reentry": false}
+lookup context.get {}
+  → 18:57:49 6ms ok null
+control mode.plan.set {"on": false}
+  → 18:57:49 8ms ok null
+control mode.plan.set {"on": "yes"}
+  → 18:57:49 2ms err invalid_input: mode.plan.set requires a boolean on value.

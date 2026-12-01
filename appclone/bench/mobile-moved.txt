@@ -1,0 +1,59 @@
+# parity/mobile_moved.ts rust (gjc-mobile c455374fc14dcf1e, 릴리스 0.20.0 TUI + 모의 프로바이더, pve3, 2026-11-12 09:09 끝)
+PASS 중계가 뜬다
+PASS 세션이 터미널 창으로 열린다
+PASS 옮기기 전의 턴: 끝나고 답 글이 온다
+INFO 옮기기 전 터미널에 친 턴: 화면에 답이 보임=true, 앱이 받은 것 {"session.status":2,"session_info_update":2,"agent_message_chunk":1}, 답 글 "받은 글: 먼저 터미널에 친 글"
+PASS 터미널 /move: 창의 현재 폴더가 옮긴 폴더가 되고 endpoint는 띄운 폴더에 남는다
+PASS 옮긴 뒤의 턴(중계는 그대로): 터미널의 세션이 받아 돌린다
+PASS 옮긴 뒤의 턴: 앱에 답 글이 한 번 온다
+PASS 옮긴 뒤의 둘째 턴: 그 턴의 답만 한 번 온다(앞 턴의 답이 다시 오지 않는다)
+INFO 옮긴 뒤 터미널에서 친 턴: 화면에 답이 보임=true, 앱이 받은 것 {}, 답 글 ""
+PASS 중계가 다시 뜬다
+INFO 다시 뜬 중계의 로그(다시 올리기): ["2026-11-12T00:08:59.802Z session <uuid> is hosted from <HOME>/work, not <HOME>/moved (moved session); loading it there"]
+PASS 다시 뜬 중계: 터미널의 세션을 다시 올리는 데 실패하지 않는다
+INFO session.list가 주는 그 세션의 폴더: <HOME>/moved
+PASS 다시 뜬 중계: 앱이 그 세션을 연다
+PASS 다시 연 세션: 지난 답(옮긴 뒤의 것도)이 이력으로 한 번씩 온다
+PASS 다시 연 세션의 턴: 터미널의 세션이 받아 돌린다(호스트는 하나)
+PASS 다시 연 세션의 턴: 앱에 답 글이 한 번 온다
+
+rust: 13/13 통과
+
+# parity/mobile_moved.ts orig (gjcm-bridge 0.1.3 3f85b72, 같은 조건, 09:09 끝)
+PASS 중계가 뜬다
+PASS 세션이 터미널 창으로 열린다
+PASS 옮기기 전의 턴: 끝나고 답 글이 온다
+INFO 옮기기 전 터미널에 친 턴: 화면에 답이 보임=true, 앱이 받은 것 {"session.status":2,"session_info_update":2,"agent_message_chunk":1}, 답 글 "받은 글: 먼저 터미널에 친 글"
+PASS 터미널 /move: 창의 현재 폴더가 옮긴 폴더가 되고 endpoint는 띄운 폴더에 남는다
+PASS 옮긴 뒤의 턴(중계는 그대로): 터미널의 세션이 받아 돌린다
+FAIL 옮긴 뒤의 턴: 앱에 답 글이 한 번 온다 — ""
+FAIL 옮긴 뒤의 둘째 턴: 그 턴의 답만 한 번 온다(앞 턴의 답이 다시 오지 않는다) — {"stop":"end_turn","text":"","shown":true}
+INFO 옮긴 뒤 터미널에서 친 턴: 화면에 답이 보임=true, 앱이 받은 것 {}, 답 글 ""
+PASS 중계가 다시 뜬다
+INFO 다시 뜬 중계의 로그(다시 올리기): ["2026-11-12T00:09:41.434Z reattach <uuid> failed: Internal error: Broker returned conflicting session scope for <uuid>."]
+FAIL 다시 뜬 중계: 터미널의 세션을 다시 올리는 데 실패하지 않는다 — 2026-11-12T00:09:41.434Z reattach <uuid> failed: Internal error: Broker returned conflicting session scope for <uuid>.
+INFO session.list가 주는 그 세션의 폴더: <HOME>/moved
+FAIL 다시 뜬 중계: 앱이 그 세션을 연다 — {"error":"-32603 Internal error: Broker returned conflicting session scope for <uuid>."}
+
+orig: 6/10 통과
+
+# parity/mobile_moved.ts orig, GJCM_BRIDGE_SRC=<3f85b72에 appclone/patches/gajae-mobile 0001·0002를 건 사본>/src (같은 조건, 09:18 끝)
+PASS 중계가 뜬다
+PASS 세션이 터미널 창으로 열린다
+PASS 옮기기 전의 턴: 끝나고 답 글이 온다
+INFO 옮기기 전 터미널에 친 턴: 화면에 답이 보임=true, 앱이 받은 것 {"session.status":2,"session_info_update":2,"agent_message_chunk":1}, 답 글 "받은 글: 먼저 터미널에 친 글"
+PASS 터미널 /move: 창의 현재 폴더가 옮긴 폴더가 되고 endpoint는 띄운 폴더에 남는다
+PASS 옮긴 뒤의 턴(중계는 그대로): 터미널의 세션이 받아 돌린다
+PASS 옮긴 뒤의 턴: 앱에 답 글이 한 번 온다
+PASS 옮긴 뒤의 둘째 턴: 그 턴의 답만 한 번 온다(앞 턴의 답이 다시 오지 않는다)
+INFO 옮긴 뒤 터미널에서 친 턴: 화면에 답이 보임=true, 앱이 받은 것 {}, 답 글 ""
+PASS 중계가 다시 뜬다
+INFO 다시 뜬 중계의 로그(다시 올리기): ["2026-11-12T00:18:06.689Z session <uuid> is hosted from <HOME>/work, not <HOME>/moved (moved session); loading it there"]
+PASS 다시 뜬 중계: 터미널의 세션을 다시 올리는 데 실패하지 않는다
+INFO session.list가 주는 그 세션의 폴더: <HOME>/moved
+PASS 다시 뜬 중계: 앱이 그 세션을 연다
+PASS 다시 연 세션: 지난 답(옮긴 뒤의 것도)이 이력으로 한 번씩 온다
+PASS 다시 연 세션의 턴: 터미널의 세션이 받아 돌린다(호스트는 하나)
+PASS 다시 연 세션의 턴: 앱에 답 글이 한 번 온다
+
+orig: 13/13 통과

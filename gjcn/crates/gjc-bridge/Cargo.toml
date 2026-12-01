@@ -1,0 +1,22 @@
+[package]
+name = "gjc-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "gjc 세션과 채팅 창(디스코드, 텔레그램)을 잇는 공통 코어. 전송 계층은 Chat 트레이트만 구현한다."
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+sha2 = "0.10"
+gjc-sdk = { path = "../gjc-sdk" }
+gjc-session = { path = "../gjc-session" }
+jiff = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }

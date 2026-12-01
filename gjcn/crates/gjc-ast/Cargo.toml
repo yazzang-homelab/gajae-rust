@@ -1,0 +1,42 @@
+# oh-my-pi(MIT) `crates/pi-ast`(@ a85bd5228d9f0f619deade1db78fa49420a721e1)의 언어 정의·ops를 옮긴 꾸러미.
+# 원본 배포 바이너리는 기본 언어 집합(full-langs 끔, 19개)만 넣는다(`packages/natives/scripts/embed-guard.ts`). 같은 집합만 쓴다.
+# 버전은 `upstream/Cargo.lock`에 고정된 것과 같다.
+[package]
+name = "gjc-ast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ast-grep 기반 구조 검색·치환용 언어 정의(원본 pi-ast)"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+ast-grep-core = { version = "=0.39.9", default-features = false, features = ["tree-sitter"] }
+globset = "0.4"
+gjc-unicode = { path = "../gjc-unicode" }
+ignore = "0.4"
+phf = { version = "0.14", features = ["macros"] }
+tree-sitter = "=0.25.10"
+tree-sitter-bash = "=0.25.1"
+tree-sitter-c = "=0.24.2"
+tree-sitter-c-sharp = "=0.23.5"
+tree-sitter-cpp = "=0.23.4"
+tree-sitter-css = "=0.25.0"
+tree-sitter-go = "=0.25.0"
+tree-sitter-html = "=0.23.2"
+tree-sitter-java = "=0.23.5"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-json = "=0.24.8"
+tree-sitter-md = "=0.5.3"
+tree-sitter-php = "=0.24.2"
+tree-sitter-python = "=0.25.0"
+tree-sitter-ruby = "=0.23.1"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-toml-ng = "=0.7.0"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-yaml = "=0.7.2"
+
+[dev-dependencies]
+tempfile = "3"

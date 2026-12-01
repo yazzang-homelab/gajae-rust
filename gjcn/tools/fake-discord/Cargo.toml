@@ -1,0 +1,15 @@
+[package]
+name = "fake-discord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "gjc-discord 시험용 가짜 디스코드: REST 호출을 기록하고, 주입한 게이트웨이 이벤트를 봇에게 넘긴다."
+
+[lints]
+workspace = true
+
+[dependencies]
+gjc-bridge = { path = "../../crates/gjc-bridge" }
+sha2 = "0.10"
+serde_json = { version = "1", features = ["preserve_order"] }
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }

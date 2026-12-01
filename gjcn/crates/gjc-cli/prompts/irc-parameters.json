@@ -1,0 +1,32 @@
+{
+ "type": "object",
+ "properties": {
+  "_i": {
+   "type": "string"
+  },
+  "op": {
+   "type": "string",
+   "enum": [
+    "send",
+    "list"
+   ],
+   "description": "irc operation"
+  },
+  "to": {
+   "description": "recipient agent id or \"all\"",
+   "type": "string"
+  },
+  "message": {
+   "description": "message body",
+   "type": "string"
+  },
+  "awaitReply": {
+   "description": "wait for prose reply",
+   "type": "boolean"
+  }
+ },
+ "required": [
+  "op"
+ ],
+ "additionalProperties": false
+}

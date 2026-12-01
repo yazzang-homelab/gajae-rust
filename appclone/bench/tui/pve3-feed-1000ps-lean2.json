@@ -1,0 +1,532 @@
+{
+  "tool": "tuibench 0.1.0",
+  "binary": {
+    "path": "/root/.local/bin/gjc-real",
+    "size_bytes": 163566792
+  },
+  "args": [],
+  "terminal": {
+    "rows": 50,
+    "cols": 160
+  },
+  "runs": 3,
+  "summary_median": {
+    "startup.first_byte_ms": 36.1,
+    "startup.first_frame_ms": 1994.1,
+    "startup.input_ready_ms": 1994.1,
+    "startup.settled_ms": 5971.6,
+    "startup.cpu_s": 3.15,
+    "startup.rss_mb": 423.0,
+    "keys_idle.median_ms": 2.0,
+    "keys_idle.p95_ms": 2.5,
+    "streaming.enter_to_request_ms": 563.7,
+    "streaming.enter_to_first_token_painted_ms": 581.4,
+    "streaming.delta_to_paint.median_ms": 77.3,
+    "streaming.delta_to_paint.p95_ms": 1942.2,
+    "streaming.delta_to_paint.max_ms": 2269.9,
+    "streaming.max_output_gap_ms": 2083.5,
+    "streaming.fps": 23.3,
+    "streaming.cpu_pct_of_one_core": 130.0,
+    "keys_while_streaming.median_ms": 6.3,
+    "exit.ms": 585.0
+  },
+  "per_run": [
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 36.1,
+        "first_frame_ms": 1991.5,
+        "input_ready_ms": 1991.5,
+        "settled_ms": 5970.5,
+        "bytes": 537234,
+        "frames": 92,
+        "cpu_s": 3.1,
+        "rss_mb": 419.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 tuibench-1814744-0/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 tuibench-1814744-0/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 1.9,
+        "p95_ms": 2.4,
+        "max_ms": 7.0
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 661.1,
+        "enter_to_first_token_painted_ms": 674.6,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 2418.6,
+        "output_gaps_over_200ms": [
+          {
+            "at_ms": 0.0,
+            "ms": 592.0
+          },
+          {
+            "at_ms": 4624.0,
+            "ms": 206.0
+          },
+          {
+            "at_ms": 4831.0,
+            "ms": 342.0
+          },
+          {
+            "at_ms": 5174.0,
+            "ms": 695.0
+          },
+          {
+            "at_ms": 5869.0,
+            "ms": 2419.0
+          }
+        ],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 77.3,
+          "p95_ms": 2311.8,
+          "max_ms": 2640.6
+        },
+        "frames": 140,
+        "fps": 23.3,
+        "pty_bytes": 741681,
+        "bytes_per_frame": 5297,
+        "cpu_s": 7.82,
+        "cpu_pct_of_one_core": 130.0,
+        "rss_mb": 820.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 14.1% / 🗑 tuibench-1814744-0/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.0,
+        "p95_ms": 3.6,
+        "max_ms": 3.6
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 6.3,
+        "p95_ms": 1309.7,
+        "max_ms": 1507.3
+      },
+      "exit": {
+        "ms": 585.0,
+        "forced_kill": false
+      },
+      "total_rss_mb": 820.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 0.5,
+            "error": null,
+            "frames": 9,
+            "bytes": 1573,
+            "avg_frame_bytes": 174,
+            "max_frame_bytes": 245,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"replay-1\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\",\"generation\":1794369994936,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1794369994936,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":0,\"generation\":1794369994936,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":0,\"generation\":1794369994936,\"seq\":3}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":2,\"generation\":1794369994936,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":2,\"generation\":1794369994936,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":2,\"generation\":1794369994936,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":2,\"generation\":1794369994936,\"seq\":7}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":4,\"generation\":1794369994936,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":4,\"generation\":1794369994936,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 0,
+              "misses": 6000,
+              "median_ms": null,
+              "p95_ms": null,
+              "max_ms": null
+            }
+          },
+          {
+            "connect_ms": 1.6,
+            "error": null,
+            "frames": 9,
+            "bytes": 1573,
+            "avg_frame_bytes": 174,
+            "max_frame_bytes": 245,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"replay-1\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\",\"generation\":1794369994936,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1794369994936,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":0,\"generation\":1794369994936,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":0,\"generation\":1794369994936,\"seq\":3}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":2,\"generation\":1794369994936,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":2,\"generation\":1794369994936,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":2,\"generation\":1794369994936,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":2,\"generation\":1794369994936,\"seq\":7}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":4,\"generation\":1794369994936,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8c9-3d50-75d3-a339-c906ef182b41\"},\"type\":\"event\",\"revision\":4,\"generation\":1794369994936,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 0,
+              "misses": 6000,
+              "median_ms": null,
+              "p95_ms": null,
+              "max_ms": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 35.9,
+        "first_frame_ms": 1994.1,
+        "input_ready_ms": 1994.1,
+        "settled_ms": 5974.5,
+        "bytes": 533179,
+        "frames": 92,
+        "cpu_s": 3.17,
+        "rss_mb": 433.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 tuibench-1814744-1/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 tuibench-1814744-1/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.0,
+        "p95_ms": 2.9,
+        "max_ms": 5.0
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 563.7,
+        "enter_to_first_token_painted_ms": 581.4,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 2083.5,
+        "output_gaps_over_200ms": [
+          {
+            "at_ms": 0.0,
+            "ms": 494.0
+          },
+          {
+            "at_ms": 4732.0,
+            "ms": 288.0
+          },
+          {
+            "at_ms": 5020.0,
+            "ms": 607.0
+          },
+          {
+            "at_ms": 5627.0,
+            "ms": 2083.0
+          },
+          {
+            "at_ms": 7711.0,
+            "ms": 452.0
+          }
+        ],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 77.6,
+          "p95_ms": 1942.2,
+          "max_ms": 2269.9
+        },
+        "frames": 150,
+        "fps": 25.0,
+        "pty_bytes": 752082,
+        "bytes_per_frame": 5013,
+        "cpu_s": 7.77,
+        "cpu_pct_of_one_core": 130.0,
+        "rss_mb": 711.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 14.1% / 🗑 tuibench-1814744-1/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.1,
+        "p95_ms": 16.8,
+        "max_ms": 16.8
+      },
+      "keys_while_streaming": {
+        "samples": 19,
+        "misses": 1,
+        "median_ms": 5.7,
+        "p95_ms": 865.9,
+        "max_ms": 865.9
+      },
+      "exit": {
+        "ms": 587.9,
+        "forced_kill": false
+      },
+      "total_rss_mb": 752.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 0.5,
+            "error": null,
+            "frames": 9,
+            "bytes": 1573,
+            "avg_frame_bytes": 174,
+            "max_frame_bytes": 245,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"replay-1\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\",\"generation\":1794370035255,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1794370035255,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":0,\"generation\":1794370035255,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":0,\"generation\":1794370035255,\"seq\":3}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370035255,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370035255,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370035255,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370035255,\"seq\":7}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":4,\"generation\":1794370035255,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":4,\"generation\":1794370035255,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 0,
+              "misses": 6000,
+              "median_ms": null,
+              "p95_ms": null,
+              "max_ms": null
+            }
+          },
+          {
+            "connect_ms": 1.5,
+            "error": null,
+            "frames": 9,
+            "bytes": 1573,
+            "avg_frame_bytes": 174,
+            "max_frame_bytes": 245,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"replay-1\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\",\"generation\":1794370035255,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1794370035255,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":0,\"generation\":1794370035255,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":0,\"generation\":1794370035255,\"seq\":3}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370035255,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370035255,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370035255,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370035255,\"seq\":7}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":4,\"generation\":1794370035255,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8c9-dac5-7170-aee6-7fd4688bf0f6\"},\"type\":\"event\",\"revision\":4,\"generation\":1794370035255,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 0,
+              "misses": 6000,
+              "median_ms": null,
+              "p95_ms": null,
+              "max_ms": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 36.1,
+        "first_frame_ms": 1995.6,
+        "input_ready_ms": 1995.6,
+        "settled_ms": 5971.6,
+        "bytes": 538741,
+        "frames": 94,
+        "cpu_s": 3.15,
+        "rss_mb": 423.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 tuibench-1814744-2/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 tuibench-1814744-2/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.0,
+        "p95_ms": 2.5,
+        "max_ms": 4.4
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 160.7,
+        "enter_to_first_token_painted_ms": 173.3,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 1613.8,
+        "output_gaps_over_200ms": [
+          {
+            "at_ms": 4191.0,
+            "ms": 254.0
+          },
+          {
+            "at_ms": 4445.0,
+            "ms": 452.0
+          },
+          {
+            "at_ms": 4898.0,
+            "ms": 1255.0
+          },
+          {
+            "at_ms": 6155.0,
+            "ms": 1614.0
+          }
+        ],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 77.2,
+          "p95_ms": 1722.2,
+          "max_ms": 2050.0
+        },
+        "frames": 139,
+        "fps": 23.2,
+        "pty_bytes": 748489,
+        "bytes_per_frame": 5384,
+        "cpu_s": 7.74,
+        "cpu_pct_of_one_core": 129.0,
+        "rss_mb": 646.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 14.1% / 🗑 tuibench-1814744-2/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.0,
+        "p95_ms": 3.3,
+        "max_ms": 3.3
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 9.9,
+        "p95_ms": 469.7,
+        "max_ms": 1999.1
+      },
+      "exit": {
+        "ms": 571.9,
+        "forced_kill": false
+      },
+      "total_rss_mb": 646.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 0.5,
+            "error": null,
+            "frames": 9,
+            "bytes": 1573,
+            "avg_frame_bytes": 174,
+            "max_frame_bytes": 245,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"replay-1\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\",\"generation\":1794370076797,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1794370076797,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":0,\"generation\":1794370076797,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":0,\"generation\":1794370076797,\"seq\":3}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370076797,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370076797,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370076797,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370076797,\"seq\":7}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":4,\"generation\":1794370076797,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":4,\"generation\":1794370076797,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 0,
+              "misses": 6000,
+              "median_ms": null,
+              "p95_ms": null,
+              "max_ms": null
+            }
+          },
+          {
+            "connect_ms": 1.6,
+            "error": null,
+            "frames": 9,
+            "bytes": 1573,
+            "avg_frame_bytes": 174,
+            "max_frame_bytes": 245,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"replay-1\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\",\"generation\":1794370076797,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1794370076797,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":0,\"generation\":1794370076797,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":0,\"generation\":1794370076797,\"seq\":3}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370076797,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370076797,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370076797,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":2,\"generation\":1794370076797,\"seq\":7}",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":4,\"generation\":1794370076797,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a1c8ca-7d04-7160-9364-1fa90d613129\"},\"type\":\"event\",\"revision\":4,\"generation\":1794370076797,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 0,
+              "misses": 6000,
+              "median_ms": null,
+              "p95_ms": null,
+              "max_ms": null
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

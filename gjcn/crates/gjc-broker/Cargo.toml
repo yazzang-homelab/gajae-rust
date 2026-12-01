@@ -1,0 +1,25 @@
+[package]
+name = "gjc-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SDK 브로커 프로세스 기반: 소유 잠금, discovery 게시와 하트비트, WebSocket 전송, 버려짐 감시. 원본 gjc 브로커와 같은 파일·프로토콜을 쓴다."
+
+[lints]
+workspace = true
+
+[dependencies]
+gjc-sdk-state = { path = "../gjc-sdk-state" }
+gjc-sdk = { path = "../gjc-sdk" }
+gjc-session = { path = "../gjc-session" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+tokio-tungstenite = "0.27"
+futures = "0.3"
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.9"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

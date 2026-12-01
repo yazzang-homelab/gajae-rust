@@ -1,0 +1,4 @@
+Finish the task with structured JSON output. Call exactly once at the end of the task.
+
+Pass `result: { data: <your output> }` for success, or `result: { error: "message" }` for failure.
+The `data`/`error` wrapper is required — do not put your output directly in `result`.

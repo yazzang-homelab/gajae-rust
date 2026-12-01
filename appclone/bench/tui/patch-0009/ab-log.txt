@@ -1,0 +1,40 @@
+rc=0
+== 동등성(0009 적용) ==
+bun test v1.4.4 (38afee6c8)
+test/__equiv0009.test.ts:
+같은 등록을 다시 넣는다(서브에이전트 세션): 모델 4825개, 알림 4 → 1, 오류 없음
+(pass) 패치 0009 동등성: 같은 등록을 다시 넣는다(서브에이전트 세션) [1360.78ms]
+등록이 바뀐다: 모델 4825개, 알림 4 → 1, 오류 없음
+(pass) 패치 0009 동등성: 등록이 바뀐다 [1277.23ms]
+두 출처, 공급자 셋, 주소만 바꾸는 등록 포함: 모델 4829개, 알림 10 → 1, 오류 없음
+(pass) 패치 0009 동등성: 두 출처, 공급자 셋, 주소만 바꾸는 등록 포함 [2450.12ms]
+지우기만 한다: 모델 4823개, 알림 3 → 1, 오류 없음
+(pass) 패치 0009 동등성: 지우기만 한다 [1261.20ms]
+등록한 적 없는 출처에 새로 넣는다: 모델 4825개, 알림 1 → 1, 오류 없음
+(pass) 패치 0009 동등성: 등록한 적 없는 출처에 새로 넣는다 [693.03ms]
+아무것도 바뀌지 않는다: 모델 4823개, 알림 0 → 0, 오류 없음
+(pass) 패치 0009 동등성: 아무것도 바뀌지 않는다 [366.23ms]
+도중에 등록이 거절된다: 모델 4825개, 알림 4 → 1, 오류 있음(같음)
+(pass) 패치 0009 동등성: 도중에 등록이 거절된다 [1428.58ms]
+ 7 pass
+ 0 fail
+ 21 expect() calls
+Ran 7 tests across 1 file. [9.41s]
+== TUI A/B: 서브에이전트를 띄울 때 ==
+A/B 끝
+== 상류 검사(0009 적용) ==
+ 532 pass
+ 0 fail
+ 15590 expect() calls
+Ran 532 tests across 10 files. [211.25s]
+
+test/discovery/session-provider-policy.test.ts:
+(pass) session-local disabled provider policy > keeps concurrent session capability reloads isolated [0.76ms]
+
+ 92 pass
+ 0 fail
+ 494 expect() calls
+Ran 92 tests across 8 files. [36.85s]
+Checked 2 files in 373ms. No fixes applied.
+tsc 종료 코드 0
+0

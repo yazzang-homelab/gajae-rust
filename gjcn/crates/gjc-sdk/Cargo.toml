@@ -1,0 +1,17 @@
+[package]
+name = "gjc-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "gjc 세션 호스트(SDK 프로토콜 3)에 붙는 외부 클라이언트. 원본을 고치지 않는 add-on의 기반."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+base64 = "0.22"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }

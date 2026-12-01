@@ -1,0 +1,77 @@
+{
+ "type": "object",
+ "properties": {
+  "_i": {
+   "type": "string"
+  },
+  "action": {
+   "type": "string",
+   "enum": [
+    "list",
+    "inspect",
+    "await",
+    "cancel",
+    "pause",
+    "resume",
+    "steer"
+   ],
+   "description": "subagent control action"
+  },
+  "ids": {
+   "description": "subagent ids or backing job ids",
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  },
+  "id": {
+   "description": "single subagent id or backing job id for resume/steer",
+   "type": "string"
+  },
+  "message": {
+   "description": "message to deliver when resuming or steering a subagent",
+   "type": "string"
+  },
+  "pause": {
+   "description": "pause after steering a currently running subagent",
+   "type": "boolean"
+  },
+  "condition": {
+   "description": "terminal wait condition; defaults to all_terminal",
+   "type": "string",
+   "enum": [
+    "all_terminal",
+    "any_terminal"
+   ]
+  },
+  "heartbeat_ms": {
+   "description": "heartbeat interval in milliseconds (100-60000); 0 disables",
+   "type": "number"
+  },
+  "timeout_ms": {
+   "description": "await timeout in milliseconds",
+   "type": "number",
+   "minimum": 0,
+   "maximum": 3600000
+  },
+  "limit": {
+   "description": "maximum subagents to return",
+   "type": "number",
+   "minimum": 1,
+   "maximum": 50
+  },
+  "verbosity": {
+   "description": "output verbosity: receipt (default, <=280-char receipt preview), preview (<=2000 chars), or full (<=12000 chars; requires explicit ids)",
+   "type": "string",
+   "enum": [
+    "receipt",
+    "preview",
+    "full"
+   ]
+  }
+ },
+ "required": [
+  "action"
+ ],
+ "additionalProperties": false
+}

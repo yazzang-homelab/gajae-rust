@@ -1,0 +1,36 @@
+== (1) 이어가기 턴에서 목표를 끝내는 모델
+control mode.goal.operate {"op": "create", "objective": "바로끝 목표"}
+  → 04:14:18 8ms ok {"enabled":true,"mode":"active","goal":{"id":"15ca4f671f884a52","objective":"바로끝 목표","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794424458366,"updatedAt":1794424458366,"provenance":{"source":"user"}}}
+control turn.prompt {"text": "바로끝 목표", "clientRef": "goal-1"}
+  → 04:14:18 76ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>","clientRef":"goal-1"}
+  10초 동안의 이벤트: turn_start agent_start turn_end agent_start turn_start agent_end turn_end turn_start turn_end agent_end
+  모델에 간 요청 3개
+    마지막 역할 user, 사람 글 앞 '바로끝 목표', 도구 결과 ''
+    마지막 역할 user, 사람 글 앞 '<system-reminder>\nYou stopped while a goal is still active a', 도구 결과 ''
+    마지막 역할 tool, 사람 글 앞 '<system-reminder>\nYou stopped while a goal is still active a', 도구 결과 'Goal: 바로끝 목표\nStatus: complete\nTokens used: 0'
+control mode.goal.operate {"op": "get"}
+  → 04:14:28 0ms ok null
+query session.last_assistant
+  → 04:14:28 10ms ok ["도구 결과를 받았습니다: Goal: 바로끝 목표\nStatus: complete\nTokens used: 0"]
+  그 뒤 4초 동안의 이벤트: (없음)
+== (2) 도구 없이 글만 답하는 모델
+control mode.goal.operate {"op": "create", "objective": "끝나지 않는 목표"}
+  → 04:14:32 3ms ok {"enabled":true,"mode":"active","goal":{"id":"15ca4f74e5084a53","objective":"끝나지 않는 목표","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794424472468,"updatedAt":1794424472468,"provenance":{"source":"user"}}}
+control turn.prompt {"text": "끝나지 않는 목표", "clientRef": "goal-2"}
+  → 04:14:32 16ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>","clientRef":"goal-2"}
+  이어가는 10초 동안 isStreaming: true 597번, false 5번, 못 읽음 0번
+  10초 동안 agent_start 30개, 모델에 간 요청 30개
+  처음 이벤트 40개: turn_start agent_start turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start
+  -- 멈춘다
+control mode.goal.operate {"op": "pause"}
+  → 04:14:42 4ms ok {"enabled":false,"mode":"active","goal":{"id":"15ca4f74e5084a53","objective":"끝나지 않는 목표","status":"paused","tokensUsed":0,"timeUsedSeconds":10,"createdAt":1794424472468,"updatedAt":1794424482506,"provenance":{"source":"user"}}}
+  멈춘 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개, 이벤트: turn_end agent_end
+  -- 잇는다(글 없이)
+control mode.goal.operate {"op": "resume"}
+  → 04:14:47 3ms ok {"enabled":true,"mode":"active","goal":{"id":"15ca4f74e5084a53","objective":"끝나지 않는 목표","status":"active","tokensUsed":0,"timeUsedSeconds":10,"createdAt":1794424472468,"updatedAt":1794424487514,"provenance":{"source":"user"}}}
+  이은 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개
+  -- 버린다
+control mode.goal.operate {"op": "drop"}
+  → 04:14:52 8ms ok {"id":"15ca4f74e5084a53","objective":"끝나지 않는 목표","status":"dropped","tokensUsed":0,"timeUsedSeconds":15,"createdAt":1794424472468,"updatedAt":1794424492526,"provenance":{"source":"user"}}
+  버린 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개
+== 본 이벤트 종류: agent_end agent_start session_ready turn_end turn_start

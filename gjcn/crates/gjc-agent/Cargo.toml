@@ -1,0 +1,20 @@
+[package]
+name = "gjc-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "에이전트 턴 루프(원본 packages/agent/src/agent-loop.ts 대응)"
+
+[lints]
+workspace = true
+
+[dependencies]
+gjc-core = { path = "../gjc-core" }
+gjc-ai = { path = "../gjc-ai" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+futures = "0.3"
+regex = "1"
+
+[dev-dependencies]
+gjc-tools = { path = "../gjc-tools" }

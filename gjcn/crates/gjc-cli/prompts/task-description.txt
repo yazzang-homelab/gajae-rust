@@ -1,0 +1,58 @@
+Launches subagents to parallelize workflows.
+
+- Results are delivered automatically when complete.
+- The tool result lists the assigned task ids (e.g. `0-AuthLoader`) — those are the live agent ids.
+- Coordinate with running tasks via `irc` when available, using those ids. `subagent` cancel terminates a task and **cannot carry a message**.
+- Use `subagent` action `inspect` or `list` to snapshot manager state.
+- To wait or cancel, use the `subagent` tool; its await/cancel doctrine is authoritative.
+
+Subagents have no conversation history. Every fact, file path, and direction they need MUST be explicit in `context` or `assignment`.
+Use `irc` for live coordination when it is available.
+
+<parameters>
+- `agent`: agent type for all tasks
+- `tasks`: tasks to execute in parallel
+ - `.id`: filesystem-safe, ≤48 chars, matching `[A-Za-z0-9][A-Za-z0-9_-]*`; prefer CamelCase
+ - `.description`: UI label only — subagent never sees it
+ - `.assignment`: complete self-contained instructions; one-liners and missing acceptance criteria are PROHIBITED
+- `context`: shared background prepended to every assignment; session-specific only
+- `.inheritContext` (optional): fork-context mode for seeding the subagent with sanitized parent conversation. Omit it or set `"none"` for no copied context. `"receipt"` copies a minimal receipt-sized snapshot, `"last-turn"` copies only the latest exchange, `"bounded"` copies the bounded default snapshot, and `"full"` copies a larger snapshot up to the configured/model token cap. Non-`none` modes work only when global `task.forkContext.enabled` is true and the target agent declares `forkContext: allowed`; otherwise the call is rejected. Bundled agents that support it: `executor`, `architect`. Use inherited context only when the subagent's value depends on parent context; cloned tokens are billed to the child as fresh input and surfaced in task receipts as fork-context cloned-token accounting.
+
+- `schema`: JTD schema for expected structured output (do not put format rules in assignments)
+- `spawnPlan` (optional): required before any batch with more than 4 tasks; include whyParallel, whyNotLocal, independence, expectedReceiptShape, and maxInlineTokens.
+
+- `repositoryBinding`: optional authoritative repository/worktree identity. It must match the session's committed cwd and cannot itself authorize relocation. After an authorized session move, new work uses the committed target; already-admitted work retains its source execution inputs. Verified storage relocation of that same parent does not change child execution cwd; a logical session switch does not substitute successor storage. For another approved repository, start a fresh session rooted there (for example, `gjc --cwd <approved-worktree>`) or use the existing user-authorized relocation surface; `move_session` still only narrows to a descendant directory.
+</parameters>
+
+<rules>
+- HARD runtime gate: calls with more than 4 tasks are rejected before any child launches unless `spawnPlan` is complete.
+- NEVER assign tasks to run project-wide build/test/lint. Caller verifies after the batch.
+- **Subagents do not verify, lint, or format.** Every assignment MUST instruct the subagent to skip all gates and formatters. You run them once at the end across the union of changed files — avoids redundant runs and racing formatter passes.
+- Each task: ≤3–5 explicit files. No globs, no "update all", no package-wide scope. Use `irc` to coordinate overlapping work when it is available; otherwise keep file sets independent.
+- Pass large payloads via `local://<path>` URIs, not inline.
+- Put shared constraints in `context` once; do not duplicate across assignments.
+- Prefer agents that investigate **and** edit in one pass; only spin a read-only discovery step when affected files are genuinely unknown.
+</rules>
+
+<parallelization>
+Test: can task B run correctly without seeing A's output? If no, sequence A → B, unless `irc` is available and A can answer a small clarification.
+Still sequence when one task produces a large, evolving contract (generated types, schema migration, core module API); live coordination is not a substitute for a finished contract.
+Parallel when tasks touch disjoint files, are independent refactors/tests, or need only occasional peer clarification.
+</parallelization>
+
+<context-fmt>
+# Goal         ← one sentence: what the batch accomplishes
+# Constraints  ← MUST/NEVER rules and session decisions
+# Contract     ← exact types/signatures if tasks share an interface
+</context-fmt>
+
+<assignment-fmt>
+# Target       ← exact files and symbols; explicit non-goals
+# Change       ← step-by-step add/remove/rename; APIs and patterns
+# Acceptance   ← observable result; no project-wide commands
+</assignment-fmt>
+
+<agents>
+Bundled role names: executor, architect, planner, critic. A configured agent may override a bundled role name and takes precedence.
+Other configured agents (project, user, plugin) may also be available; calling with an unknown `agent` lists the agents callable in this session.
+</agents>

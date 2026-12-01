@@ -1,0 +1,21 @@
+[package]
+name = "gjc-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "터미널 UI 기반 층 (원본 packages/tui, packages/natives text·keys 대응)"
+
+[lints]
+workspace = true
+
+[dependencies]
+fancy-regex = "0.20.2"
+gjc-core = { path = "../gjc-core" }
+gjc-unicode = { path = "../gjc-unicode" }
+ignore = "0.4"
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy", "yaml-load"] }
+unicode-normalization = "0.1"

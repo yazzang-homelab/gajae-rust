@@ -1,0 +1,31 @@
+# 권한 채널을 켠 세션에서 파일 쓰기가 허락을 구하는가 (원본 gjc 0.20.0 TUI, 모의 프로바이더, pve3, 2026-11-12 03:16)
+# 만든 것: parity/permission_probe.py의 '파일 쓰기' 세 사례. 전체 흐름의 앞뒤는 host-permission-original.txt와 같다. 식별자는 <uuid>로 가렸다.
+
+== 파일 쓰기(write)도 묻는가: 한 번 허락
+control turn.prompt {"text": "파일쓰기: written.txt"}
+  → (0.0초) 03:16:12 20ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 'Successfully wrote 9 bytes to written.txt'
+query session.last_assistant
+  → (0.0초) 03:16:16 4ms ok ["도구 결과를 받았습니다: Successfully wrote 9 bytes to written.txt"]
+  written.txt 생김
+== 파일 쓰기: 거절
+control turn.prompt {"text": "파일쓰기: denied.txt"}
+  → (0.0초) 03:16:16 13ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 'Successfully wrote 9 bytes to denied.txt'
+query session.last_assistant
+  → (0.0초) 03:16:20 5ms ok ["도구 결과를 받았습니다: Successfully wrote 9 bytes to denied.txt"]
+  denied.txt 생김
+== 작업 폴더 밖에 쓰기
+control turn.prompt {"text": "파일쓰기: /tmp/perm-probe/outside.txt"}
+  → (0.0초) 03:16:20 14ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  권한 요청 0개
+  모델 요청: 마지막 역할 user, 도구 결과 ''
+  모델 요청: 마지막 역할 tool, 도구 결과 'Successfully wrote 9 bytes to /tmp/perm-probe/outside.txt'
+query session.last_assistant
+  → (0.0초) 03:16:24 5ms ok ["도구 결과를 받았습니다: Successfully wrote 9 bytes to /tmp/perm-probe/outside.txt"]
+  outside.txt 생김
+== 요청이 떠 있을 때 채널을 끈다(명령)

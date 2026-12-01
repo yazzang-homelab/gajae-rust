@@ -1,0 +1,60 @@
+
+--- Startup timings (hierarchical) ---
+cli:dispatch: 3926ms (self 1894ms)
+  initTheme:initial: 1.3ms
+  discoverModels: 654ms
+  settings:init: 44.4ms (self 42.1ms)
+    capability:settings:native: 2.3ms [parallel]
+    capability:settings:gemini: 1.5ms [parallel]
+    capability:settings:opencode: 1.3ms [parallel]
+    capability:settings:cursor: 1.2ms [parallel]
+  prepareInitialMessage: 0.89ms
+  refreshStartupModelProviders: 16.7ms
+  createSessionManager: 2.3ms
+  buildSessionOptions: 3.8ms
+  createAgentSession: 719ms (self 476ms)
+    buildWorkspaceTree: 48.0ms [parallel]
+    discoverContextFiles: 65.4ms (self 60.8ms) [parallel]
+      capability:context-files:native: 4.6ms [parallel]
+      capability:context-files:agents: 2.1ms [parallel]
+      capability:context-files:gemini: 1.8ms [parallel]
+      capability:context-files:opencode: 1.6ms [parallel]
+      capability:context-files:github: 1.5ms [parallel]
+      capability:context-files:agents-md: 1.4ms [parallel]
+    discoverPromptTemplates: 47.8ms [parallel]
+    loadSessionContext: 1.6ms [parallel]
+    resolveAllowedModels: 40.2ms [parallel]
+    discoverSkills: 20.6ms [parallel]
+    discoverTtsrRules: 9.2ms (self 6.5ms)
+      capability:rules:native: 2.8ms [parallel]
+      capability:rules:agents: 1.8ms [parallel]
+      capability:rules:cursor: 1.3ms [parallel]
+      capability:rules:windsurf: 1.4ms [parallel]
+      capability:rules:cline: 1.2ms [parallel]
+    createAllTools: 34.0ms (self 1.9ms)
+      createTools:read: 2.7ms
+      createTools:bash: 17.1ms
+      createTools:edit: 2.5ms
+      createTools:search_tool_bm25: 2.5ms
+      createTools:skill_discovery: 2.2ms
+      createTools:skill: 1.6ms
+      createTools:goal: 1.3ms
+      createTools:move_session: 1.0ms
+      createTools:resolve: 1.1ms
+    capability:mcps:native: 0.53ms
+    capability:hooks:native: 0.66ms
+    capability:extension-modules:native: 1.7ms [parallel]
+    capability:extension-modules:gemini: 1.2ms [parallel]
+    capability:extension-modules:opencode: 0.53ms [parallel]
+    buildSystemPrompt: 113ms (self 73.2ms)
+      loadSystemPromptFiles: 11.1ms (self 7.4ms)
+        capability:system-prompt:native: 3.7ms [parallel]
+        capability:system-prompt:agents: 1.4ms [parallel]
+        capability:system-prompt:gemini: 1.0ms [parallel]
+      getEnvironmentInfo: 28.6ms (self 1.0ms)
+        getCachedGpu:getGpuModel: 25.9ms
+        getCachedGpu:saveGpuCache: 1.4ms
+    startMemoryStartupTask: 17.7ms (self 10.9ms)
+      loadSystemPromptFiles: 6.4ms (self 5.7ms)
+        capability:system-prompt:native: 0.70ms [parallel]
+      getEnvironmentInfo: 0.31ms

@@ -1,0 +1,21 @@
+[package]
+name = "gjc-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "코딩 에이전트 인터랙티브 화면 층 (원본 packages/coding-agent modes/theme·components 일부)"
+
+[lints]
+workspace = true
+
+[dependencies]
+gjc-core = { path = "../gjc-core" }
+gjc-tools = { path = "../gjc-tools" }
+gjc-tui = { path = "../gjc-tui" }
+serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+url = "2"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

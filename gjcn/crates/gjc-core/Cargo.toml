@@ -1,0 +1,17 @@
+[package]
+name = "gjc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "메시지·이벤트·도구·모델 공유 계약 (원본 packages/ai/src/types.ts, packages/agent/src/types.ts 대응)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+futures = "0.3"
+tokio-util = "0.7"
+tokio = { version = "1", features = ["sync"] }
+thiserror = "2"

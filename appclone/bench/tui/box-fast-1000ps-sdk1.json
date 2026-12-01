@@ -1,0 +1,341 @@
+{
+  "tool": "tuibench 0.1.0",
+  "binary": {
+    "path": "/data/workspace/gjc-0.20.0",
+    "size_bytes": 163566792
+  },
+  "args": [],
+  "terminal": {
+    "rows": 50,
+    "cols": 160
+  },
+  "runs": 3,
+  "summary_median": {
+    "startup.first_byte_ms": 25.7,
+    "startup.first_frame_ms": 1320.6,
+    "startup.input_ready_ms": 1320.6,
+    "startup.settled_ms": 5307.3,
+    "startup.cpu_s": 2.44,
+    "startup.rss_mb": 420.0,
+    "keys_idle.median_ms": 2.1,
+    "keys_idle.p95_ms": 2.5,
+    "streaming.enter_to_request_ms": 104.9,
+    "streaming.enter_to_first_token_painted_ms": 115.3,
+    "streaming.delta_to_paint.median_ms": 74.3,
+    "streaming.delta_to_paint.p95_ms": 169.8,
+    "streaming.delta_to_paint.max_ms": 255.1,
+    "streaming.max_output_gap_ms": 189.1,
+    "streaming.fps": 31.2,
+    "streaming.cpu_pct_of_one_core": 93.0,
+    "keys_while_streaming.median_ms": 21.0,
+    "exit.ms": 553.6
+  },
+  "per_run": [
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 25.7,
+        "first_frame_ms": 1341.0,
+        "input_ready_ms": 1341.0,
+        "settled_ms": 5328.4,
+        "bytes": 558373,
+        "frames": 92,
+        "cpu_s": 2.44,
+        "rss_mb": 419.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.6,
+        "p95_ms": 3.0,
+        "max_ms": 3.1
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 104.9,
+        "enter_to_first_token_painted_ms": 115.3,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 182.6,
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 74.3,
+          "p95_ms": 167.5,
+          "max_ms": 250.3
+        },
+        "frames": 182,
+        "fps": 30.3,
+        "pty_bytes": 873260,
+        "bytes_per_frame": 4798,
+        "cpu_s": 5.8,
+        "cpu_pct_of_one_core": 97.0,
+        "rss_mb": 748.0,
+        "screen_tail": " r1w5976. r1w5977. r1w5978. r1w5979. r1w5980. r1w5981. r1w5982. r1w5983. r1w5984. r1w5985. r1w5986. r1w5987.\n r1w5988. r1w5989. r1w5990. r1w5991. r1w5992. r1w5993. r1w5994. r1w5995. r1w5996. r1w5997. r1w5998. r1w5999.\n ⬢ m · 13.3% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 1.9,
+        "p95_ms": 2.4,
+        "max_ms": 2.4
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 30.7,
+        "p95_ms": 136.7,
+        "max_ms": 171.5
+      },
+      "exit": {
+        "ms": 573.9,
+        "forced_kill": false
+      },
+      "total_rss_mb": 802.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 0.9,
+            "error": null,
+            "frames": 12019,
+            "bytes": 672156850,
+            "avg_frame_bytes": 55924,
+            "max_frame_bytes": 166001,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 12004,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 2.1,
+              "p95_ms": 45.5,
+              "max_ms": 74.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 24.9,
+        "first_frame_ms": 1299.8,
+        "input_ready_ms": 1299.8,
+        "settled_ms": 5286.7,
+        "bytes": 558413,
+        "frames": 92,
+        "cpu_s": 2.42,
+        "rss_mb": 428.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.1,
+        "p95_ms": 2.5,
+        "max_ms": 2.8
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 107.0,
+        "enter_to_first_token_painted_ms": 117.2,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 190.8,
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 73.5,
+          "p95_ms": 172.1,
+          "max_ms": 255.1
+        },
+        "frames": 187,
+        "fps": 31.2,
+        "pty_bytes": 829836,
+        "bytes_per_frame": 4437,
+        "cpu_s": 5.52,
+        "cpu_pct_of_one_core": 92.0,
+        "rss_mb": 680.0,
+        "screen_tail": " r1w5976. r1w5977. r1w5978. r1w5979. r1w5980. r1w5981. r1w5982. r1w5983. r1w5984. r1w5985. r1w5986. r1w5987.\n r1w5988. r1w5989. r1w5990. r1w5991. r1w5992. r1w5993. r1w5994. r1w5995. r1w5996. r1w5997. r1w5998. r1w5999.\n ⬢ m · 13.3% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.1,
+        "p95_ms": 2.5,
+        "max_ms": 2.5
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 17.0,
+        "p95_ms": 139.4,
+        "max_ms": 140.7
+      },
+      "exit": {
+        "ms": 550.0,
+        "forced_kill": false
+      },
+      "total_rss_mb": 786.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 0.8,
+            "error": null,
+            "frames": 12019,
+            "bytes": 672154538,
+            "avg_frame_bytes": 55924,
+            "max_frame_bytes": 166001,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 12004,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 1.8,
+              "p95_ms": 47.7,
+              "max_ms": 76.6
+            }
+          }
+        ]
+      }
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 27.3,
+        "first_frame_ms": 1320.6,
+        "input_ready_ms": 1320.6,
+        "settled_ms": 5307.3,
+        "bytes": 558390,
+        "frames": 92,
+        "cpu_s": 2.47,
+        "rss_mb": 420.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n Warning: Configuration watching could not start because directory ownership and privacy could not be verified.\n ⬢ m · 6.4% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.1,
+        "p95_ms": 2.5,
+        "max_ms": 2.8
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "enter_to_request_ms": 102.9,
+        "enter_to_first_token_painted_ms": 112.9,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 189.1,
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 74.7,
+          "p95_ms": 169.8,
+          "max_ms": 260.7
+        },
+        "frames": 189,
+        "fps": 31.5,
+        "pty_bytes": 812153,
+        "bytes_per_frame": 4297,
+        "cpu_s": 5.59,
+        "cpu_pct_of_one_core": 93.0,
+        "rss_mb": 705.0,
+        "screen_tail": " r1w5976. r1w5977. r1w5978. r1w5979. r1w5980. r1w5981. r1w5982. r1w5983. r1w5984. r1w5985. r1w5986. r1w5987.\n r1w5988. r1w5989. r1w5990. r1w5991. r1w5992. r1w5993. r1w5994. r1w5995. r1w5996. r1w5997. r1w5998. r1w5999.\n ⬢ m · 13.3% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.0,
+        "p95_ms": 2.1,
+        "max_ms": 2.1
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 21.0,
+        "p95_ms": 136.8,
+        "max_ms": 166.5
+      },
+      "exit": {
+        "ms": 553.6,
+        "forced_kill": false
+      },
+      "total_rss_mb": 739.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 0.9,
+            "error": null,
+            "frames": 12019,
+            "bytes": 672153492,
+            "avg_frame_bytes": 55924,
+            "max_frame_bytes": 166001,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 12004,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 1.7,
+              "p95_ms": 46.4,
+              "max_ms": 73.4
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

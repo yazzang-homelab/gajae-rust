@@ -1,0 +1,20 @@
+--- a/test/helpers.ts
++++ b/test/helpers.ts
+@@ -16,7 +16,8 @@
+ /** Starts a bridge in a child process (see serve-fixture.ts) sharing a temp GJCM_HOME with the test. */
+ export async function startTestBridge(command: string[] = FAKE_AGENT, cwd = os.tmpdir(), env: Record<string, string> = {}) {
+ 	const home = fs.mkdtempSync(path.join(os.tmpdir(), "gjcm-test-"));
+-	const proc = Bun.spawn([process.execPath, path.join(import.meta.dir, "serve-fixture.ts")], {
++	const rustBin = process.env.GJCM_RUST_BIN;
++	const proc = Bun.spawn(rustBin ? [rustBin, "fixture"] : [process.execPath, path.join(import.meta.dir, "serve-fixture.ts")], {
+ 		env: {
+ 			...process.env,
+ 			GJCM_HOME: home,
+@@ -28,6 +29,7 @@
+ 			GJCM_FAKE_AGENT_DIR: path.join(home, "agent"),
+ 			GJCM_DEMO_AGENT_DIR: path.join(home, "agent"),
+ 			GJCM_DEMO_CHUNK_MS: "2",
++			GJCM_TEST_DEMO_PRIVACY: path.join(import.meta.dir, "..", "demo", "privacy.html"),
+ 			...(command === DEMO_AGENT ? { GJCM_TEST_DEMO_ENDPOINT: "wss://demo.example/ws" } : {}),
+ 			// Only fake-agent bridges index the scratch dir; real gjc keeps its login and session store.
+ 			...(isFakeAgent(command) ? { GJC_CODING_AGENT_DIR: path.join(home, "agent") } : {}),

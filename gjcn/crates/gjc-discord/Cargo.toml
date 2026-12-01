@@ -1,0 +1,20 @@
+[package]
+name = "gjc-discord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "gjc 세션과 디스코드 개인 DM을 잇는 add-on. 원본 gjc를 고치지 않고 세션 호스트에 클라이언트로 붙는다."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "gjc-discord"
+path = "src/main.rs"
+
+[dependencies]
+gjc-bridge = { path = "../gjc-bridge" }
+gjc-session = { path = "../gjc-session" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tungstenite = { version = "0.27", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+ureq = { version = "2", features = ["json"] }

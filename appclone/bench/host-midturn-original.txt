@@ -1,0 +1,27 @@
+== 글을 쓰고 bash(sleep 6)를 부르는 턴
+control turn.prompt {"text": "말하고실행: sleep 6", "clientRef": "mid-1"}
+  → 05:19:05 72ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>","clientRef":"mid-1"}
+-- 도구가 도는 동안(3초 뒤): 세션 파일 1개
+  항목 9개, 마지막 6개:
+    type=model_change role=None
+    type=configured_model_chain role=None
+    type=configured_model_chain role=None
+    type=custom role=None
+    type=message role=user text(14자)
+    type=message role=assistant text(16자) toolCall(name=bash, arguments={"command": "sleep 6", "timeout": 300}, 그 밖의 키=['id']) {'stopReason': 'toolUse'}
+query session.last_assistant
+  → 05:19:08 10ms ok ["먼저 명령을 돌려 보겠습니다."]
+query session.progress
+  → 05:19:08 0ms err operation_not_session_owned: session.progress is not installed for this session.
+query transcript.list
+  → 05:19:08 5ms ok [{"id":"e777ae20","role":"user","textSummary":"말하고실행: sleep 6","ts":"2026-11-11T20:19:05.685Z","body":"말하고실행: sleep 6","content":[{"type":"text","text":"말하고실행: sleep 6"}]},{"id":"26d0d33e","role":"assistant","textSummary":"먼저 명령을 돌려 보겠습니다.","ts":"2026-11-11T20:19:05.958Z","body":"먼저 명령을 돌려 보겠습니다.","stopReason":"toolUse","content":[{"type":"text","text":"먼저 명령을 돌려 보겠습니다."},{"type":"
+lookup transcript.list {}
+  → 05:19:08 5ms ok null
+-- 턴이 끝난 뒤(10초 뒤): 세션 파일 1개
+  항목 11개, 마지막 6개:
+    type=configured_model_chain role=None
+    type=custom role=None
+    type=message role=user text(14자)
+    type=message role=assistant text(16자) toolCall(name=bash, arguments={"command": "sleep 6", "timeout": 300}, 그 밖의 키=['id']) {'stopReason': 'toolUse'}
+    type=message role=toolResult text(11자) {'toolName': 'bash', 'toolCallId': 'call_b2', 'isError': False}
+    type=message role=assistant text(25자) {'stopReason': 'stop'}

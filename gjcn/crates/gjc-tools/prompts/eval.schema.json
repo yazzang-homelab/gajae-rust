@@ -1,0 +1,50 @@
+{
+ "type": "object",
+ "properties": {
+  "cells": {
+   "minItems": 1,
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "language": {
+      "type": "string",
+      "enum": [
+       "py",
+       "js"
+      ],
+      "description": "runtime: \"py\" for the IPython kernel, \"js\" for the persistent JS VM"
+     },
+     "code": {
+      "type": "string",
+      "description": "cell body, verbatim. Use top-level await freely."
+     },
+     "title": {
+      "description": "short label shown in transcript (e.g. \"imports\", \"load config\")",
+      "type": "string"
+     },
+     "timeout": {
+      "description": "per-cell timeout in seconds (1-600, default 30)",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 600
+     },
+     "reset": {
+      "description": "wipe this cell's language kernel before running. Other languages are untouched.",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "language",
+     "code"
+    ],
+    "additionalProperties": false
+   },
+   "description": "cells executed in order. State persists within each language across cells and tool calls."
+  }
+ },
+ "required": [
+  "cells"
+ ],
+ "additionalProperties": false
+}

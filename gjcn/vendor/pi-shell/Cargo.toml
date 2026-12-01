@@ -1,0 +1,56 @@
+# gjcn: gjc b412788 crates/pi-shell을 가져옴(MIT, oh-my-pi a85bd522 계보). 워크스페이스 상속 의존만 원본 [workspace.dependencies] 판으로 풀었다.
+[package]
+name = "pi-shell"
+version = "0.20.0"
+edition = "2024"
+license = "MIT"
+authors = ["Yeachan-Heo"]
+repository = "https://github.com/Yeachan-Heo/gajae-code"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0"
+bytes = "1"
+brush-builtins = { path = "../brush-builtins-vendored" }
+brush-core = { path = "../brush-core-vendored" }
+brush-parser = "0.4"
+clap = { version = "4", features = ["derive"] }
+hmac = "0.12"
+os_pipe = "1"
+pi-vfs = { path = "../pi-vfs" }
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["full"] }
+toml = "1.1"
+xxhash-rust = { version = "0.8", features = ["xxh32", "xxh64"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+smallvec = { version = "1.16.1", features = ["serde", "write", "union", "const_new"] }
+windows-sys = { version = "0.61", features = [
+	"Win32_Foundation",
+	"Win32_Globalization",
+	"Win32_Security",
+	"Win32_Security_Authorization",
+	"Win32_Storage_FileSystem",
+	"Win32_Storage_ProjectedFileSystem",
+	"Win32_System_Com",
+	"Win32_System_Console",
+	"Win32_System_IO",
+	"Win32_System_JobObjects",
+	"Win32_System_Ioctl",
+	"Win32_System_LibraryLoader",
+	"Win32_System_ProcessStatus",
+	"Win32_System_Threading",
+] }
+winreg = "0.56"
+
+[dev-dependencies]
+tempfile = "3"

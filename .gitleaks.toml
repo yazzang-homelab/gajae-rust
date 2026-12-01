@@ -1,0 +1,46 @@
+# 기본 규칙을 그대로 쓰고, 모의 프로바이더 포착물의 비밀이 아닌 값만 허용한다.
+[extend]
+useDefault = true
+
+# `prompt_cache_key`는 gjc가 세션 id(UUID v7)를 넣는 요청 필드다. 비밀값이 아니다(parity/out/wire/*/requests.json).
+[[allowlists]]
+description = "모의 프로바이더 포착물의 prompt_cache_key(세션 id)"
+condition = "AND"
+regexTarget = "line"
+regexes = ['''"prompt_cache_key": "[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}"''']
+paths = ['''parity/out/wire/.*/requests\.json''']
+
+# Bedrock 모의 대조의 SigV4 서명. 모의 자격(AKIAMOCKMOCKMOCKMOCK, parity/wire_bedrock.py)으로 만든 값이다.
+[[allowlists]]
+description = "Bedrock 모의 대조의 SigV4 서명(모의 자격)"
+condition = "AND"
+regexTarget = "line"
+regexes = ['''Credential=AKIAMOCKMOCKMOCKMOCK/.*Signature=[0-9a-f]{64}''']
+paths = ['''parity/out/wire/bedrock/.*/requests\.json''']
+
+# 상태줄 대조 픽스처의 MiniMax 공개 엔드포인트 주소(비밀값 아님).
+[[allowlists]]
+description = "MiniMax 공개 엔드포인트 URL"
+regexTarget = "match"
+regexes = ['''api\.minimax\.io:\d+/anthropic''']
+paths = ['''parity/tui/(fixtures/ui_status_minimax\.json|gen_ui_status\.ts)''']
+
+# 원본 CHANGELOG.md를 그대로 담은 /changelog 본문의 환경 변수 설명(`GJC_NOTIFICATIONS=0`, 비밀값 아님).
+[[allowlists]]
+description = "원본 CHANGELOG의 환경 변수 예시"
+regexTarget = "match"
+regexes = ['''GJC_NOTIFICATIONS=0''']
+paths = ['''gjcn/crates/gjc-cli/src/interactive/changelog_full\.md''']
+
+# RFC 6455 4.1절의 예시 키("the sample nonce"의 base64). 브로커 transport 시험·대조 도구가 쓴다(비밀값 아님).
+[[allowlists]]
+description = "RFC 6455 예시 Sec-WebSocket-Key"
+regexTarget = "match"
+regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
+
+# 기여 준비(contribution_prep)의 비밀 가리기 시험 입력: AWS 문서 형태의 가짜 키(비밀값 아님).
+[[allowlists]]
+description = "contribution_prep 가리기 시험의 가짜 AWS 키"
+regexTarget = "match"
+regexes = ['''AKIAABCDEFGHIJKLMNOP''']
+paths = ['''gjcn/crates/gjc-cli/src/contribution_prep\.rs''']

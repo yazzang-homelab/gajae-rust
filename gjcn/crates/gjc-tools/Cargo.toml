@@ -1,0 +1,44 @@
+[package]
+name = "gjc-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "내장 도구(read, bash, edit, write, find, search, todo)"
+
+[lints]
+workspace = true
+
+[dependencies]
+gjc-core = { path = "../gjc-core" }
+gjc-hot = { path = "../gjc-hot" }
+gjc-ast = { path = "../gjc-ast" }
+gjc-ai = { path = "../gjc-ai" }
+gjc-tui = { path = "../gjc-tui" }
+pi-shell = { path = "../../vendor/pi-shell" }
+hmac = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "http2"] }
+tokio-tungstenite = "0.27"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "time", "sync", "net", "signal"] }
+tokio-util = "0.7"
+futures = "0.3"
+thiserror = "2"
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+similar = "2"
+base64 = "0.22"
+flate2 = "1"
+libc = "0.2"
+fancy-regex = "0.20.2"
+serde_yaml_ng = "0.10"
+unicode-normalization = "0.1"
+url = "2"
+portable-pty = "0.9"
+vt100 = "0.16"
+
+[dev-dependencies]
+tempfile = "3"

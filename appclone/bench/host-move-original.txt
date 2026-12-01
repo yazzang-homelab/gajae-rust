@@ -1,0 +1,195 @@
+== 턴 하나
+[<HOME>-work/a] control turn.prompt {"text": "실행: pwd > where-1.txt"}
+  → (0.1초) 06:06:03 73ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+[<HOME>-work/a] query session.metadata
+  → (0.0초) 06:06:06 7ms ok [{"sessionId":"<uuid>","cwd":"<HOME>-work/a","kind":"main"}]
+  <HOME>-work/a: endpoint 1개 ["<uuid>.json 키=['pid', 'sessionId', 'token', 'url', 'version'] pid 살아 있음=True"] · sdk 폴더의 것 ['<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 []
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 []
+  세션 파일 v2-lduvtog…/b6936036625.jsonl 줄 11 헤더 cwd=<HOME>-work/a
+  세션 디렉터리 ['v2-lduvtog…']
+  gjc 프로세스의 cwd=<HOME>-work/a · tmux가 보는 창의 폴더=<HOME>-work/a
+== 옮길 수 없는 경우
+[<HOME>-work/a] control session.cwd.move {"path": "<HOME>-work/없음"}
+  → (0.0초) 06:06:06 6ms err internal: Control operation failed.
+[<HOME>-work/a] control session.cwd.move {"path": "b"}
+  → (0.0초) 06:06:06 2ms err internal: Control operation failed.
+[<HOME>-work/a] control session.cwd.move {}
+  → (0.0초) 06:06:06 1ms err internal: Control operation failed.
+  <HOME>-work/a: endpoint 1개 ["<uuid>.json 키=['pid', 'sessionId', 'token', 'url', 'version'] pid 살아 있음=True"] · sdk 폴더의 것 ['<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 []
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 []
+  세션 파일 v2-lduvtog…/b6936036625.jsonl 줄 11 헤더 cwd=<HOME>-work/a
+  세션 디렉터리 ['v2-lduvtog…']
+  gjc 프로세스의 cwd=<HOME>-work/a · tmux가 보는 창의 폴더=<HOME>-work/a
+== 옛 폴더로 붙어 있는 연결 둘(스트림 없이, 스트림 받으며)을 두고 옮긴다
+  따라가던 연결(능력 없음)이 받은 것 10줄 가운데 0번째 뒤:
+    session <uuid>
+    connected <uuid>
+    ring gen=1794431157722 seq=1 session_ready {"name":"session_ready","sessionId":"<uuid>","generation":1794431157722,"type":"event","revision":0,"seq":1}
+    ring gen=1794431157722 seq=2 turn_start {"kind":"turn_start","payload":{"type":"turn_start","sessionId":"<uuid>"},"type":"event","revision":0,"generation":1794431157722,"seq":2}
+    ring gen=1794431157722 seq=3 agent_start {"kind":"agent_start","payload":{"type":"agent_start","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>"},"type":"event","revision":1,"generation":1794431157722,
+    ring gen=1794431157722 seq=4 turn_end {"kind":"turn_end","payload":{"type":"turn_end","sessionId":"<uuid>"},"type":"event","revision":3,"generation":1794431157722,"seq":4}
+    ring gen=1794431157722 seq=5 turn_start {"kind":"turn_start","payload":{"type":"turn_start","sessionId":"<uuid>"},"type":"event","revision":3,"generation":1794431157722,"seq":5}
+    ring gen=1794431157722 seq=6 turn_end {"kind":"turn_end","payload":{"type":"turn_end","sessionId":"<uuid>"},"type":"event","revision":4,"generation":1794431157722,"seq":6}
+    ring gen=1794431157722 seq=7 agent_end {"kind":"agent_end","payload":{"type":"agent_end","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>","outcome":{"kind":"stopped","reason":"end_turn","provenance"
+    caught_up
+  따라가던 연결(turn_stream)이 받은 것 10줄 가운데 0번째 뒤:
+    session <uuid>
+    connected <uuid>
+    ring gen=1794431157722 seq=1 session_ready {"name":"session_ready","sessionId":"<uuid>","generation":1794431157722,"type":"event","revision":0,"seq":1}
+    ring gen=1794431157722 seq=2 turn_start {"kind":"turn_start","payload":{"type":"turn_start","sessionId":"<uuid>"},"type":"event","revision":0,"generation":1794431157722,"seq":2}
+    ring gen=1794431157722 seq=3 agent_start {"kind":"agent_start","payload":{"type":"agent_start","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>"},"type":"event","revision":1,"generation":1794431157722,
+    ring gen=1794431157722 seq=4 turn_end {"kind":"turn_end","payload":{"type":"turn_end","sessionId":"<uuid>"},"type":"event","revision":3,"generation":1794431157722,"seq":4}
+    ring gen=1794431157722 seq=5 turn_start {"kind":"turn_start","payload":{"type":"turn_start","sessionId":"<uuid>"},"type":"event","revision":3,"generation":1794431157722,"seq":5}
+    ring gen=1794431157722 seq=6 turn_end {"kind":"turn_end","payload":{"type":"turn_end","sessionId":"<uuid>"},"type":"event","revision":4,"generation":1794431157722,"seq":6}
+    ring gen=1794431157722 seq=7 agent_end {"kind":"agent_end","payload":{"type":"agent_end","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>","outcome":{"kind":"stopped","reason":"end_turn","provenance"
+    caught_up
+[<HOME>-work/a] control session.cwd.move {"path": "<HOME>-work/b"}
+  → (0.2초) 06:06:09 182ms ok {"moved":true,"cwd":"<HOME>-work/b"}
+  <HOME>-work/a: endpoint 1개 ["<uuid>.json 키=['pid', 'sessionId', 'token', 'url', 'version'] pid 살아 있음=True"] · sdk 폴더의 것 ['<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc']
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 []
+  세션 파일 v2-45u3i2v…/b6936036625.jsonl 줄 11 헤더 cwd=<HOME>-work/b
+  세션 디렉터리 ['v2-45u3i2v…', 'v2-lduvtog…']
+  gjc 프로세스의 cwd=<HOME>-work/a · tmux가 보는 창의 폴더=<HOME>-work/a
+  화면 끝:
+     gajae
+     도구 결과를 받았습니다: (no output)
+     ⬢ m · 6.5% / 🗑 move-probe-work/a ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 옮긴 뒤: endpoint가 있는 폴더로 조회
+[<HOME>-work/a] query session.metadata
+  → (0.0초) 06:06:12 11ms ok [{"sessionId":"<uuid>","cwd":"<HOME>-work/a","kind":"main"}]
+[<HOME>-work/a] query Q03
+  → (0.0초) 06:06:12 5ms ok [{"usage":{"tokens":13048,"contextWindow":200000,"percent":6.524000000000001,"source":"heuristic"},"systemPrompt":["<gajae-code-system-prompt>\n<identity>\nYou are GJC, the Gajae Code coding agent. You are the staff engineer trusted with load-bearing code changes, debugging unfamilia
+== 옮긴 뒤의 턴
+[<HOME>-work/a] control turn.prompt {"text": "실행: pwd > where-2.txt"}
+  → (0.0초) 06:06:12 13ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  <HOME>-work/a/where-1.txt: <HOME>-work/a
+  <HOME>-work/b/where-2.txt: <HOME>-work/b
+  따라가던 연결(능력 없음)이 받은 것 12줄 가운데 10번째 뒤:
+    ring gen=1794431157722 seq=8 agent_start {"kind":"agent_start","payload":{"type":"agent_start","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>"},"type":"event","revision":5,"generation":1794431157722,
+    ring gen=1794431157722 seq=9 agent_end {"kind":"agent_end","payload":{"type":"agent_end","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>","outcome":{"kind":"stopped","reason":"end_turn","provenance"
+  따라가던 연결(turn_stream)이 받은 것 12줄 가운데 10번째 뒤:
+    ring gen=1794431157722 seq=8 agent_start {"kind":"agent_start","payload":{"type":"agent_start","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>"},"type":"event","revision":5,"generation":1794431157722,
+    ring gen=1794431157722 seq=9 agent_end {"kind":"agent_end","payload":{"type":"agent_end","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>","outcome":{"kind":"stopped","reason":"end_turn","provenance"
+  따라가던 연결의 종료 코드: 능력 없음 0, 스트림 0
+  <HOME>-work/a: endpoint 1개 ["<uuid>.json 키=['pid', 'sessionId', 'token', 'url', 'version'] pid 살아 있음=True"] · sdk 폴더의 것 ['<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-2.txt']
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 []
+  세션 파일 v2-45u3i2v…/b6936036625.jsonl 줄 16 헤더 cwd=<HOME>-work/b
+  세션 디렉터리 ['v2-45u3i2v…', 'v2-lduvtog…']
+  gjc 프로세스의 cwd=<HOME>-work/a · tmux가 보는 창의 폴더=<HOME>-work/a
+  화면 끝:
+     gajae
+     도구 결과를 받았습니다: (no output)
+     ⬢ m · 6.6% / 🗑 move-probe-work/a ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 턴 도중에 옮긴다
+[<HOME>-work/a] control turn.prompt {"text": "느린이어가기"}
+  → (0.0초) 06:06:51 23ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+[<HOME>-work/a] control session.cwd.move {"path": "<HOME>-work/c"}
+  → (0.2초) 06:06:52 160ms ok {"moved":true,"cwd":"<HOME>-work/c"}
+  <HOME>-work/a: endpoint 1개 ["<uuid>.json 키=['pid', 'sessionId', 'token', 'url', 'version'] pid 살아 있음=True"] · sdk 폴더의 것 ['<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-2.txt']
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc']
+  세션 파일 v2-liljqy7…/b6936036625.jsonl 줄 19 헤더 cwd=<HOME>-work/c
+  세션 디렉터리 ['v2-45u3i2v…', 'v2-lduvtog…', 'v2-liljqy7…']
+  gjc 프로세스의 cwd=<HOME>-work/a · tmux가 보는 창의 폴더=<HOME>-work/a
+[<HOME>-work/a] query Q03
+  → (0.0초) 06:06:54 12ms ok [{"usage":{"tokens":13542,"contextWindow":200000,"percent":6.771000000000001,"source":"heuristic"},"systemPrompt":["<gajae-code-system-prompt>\n<identity>\nYou are GJC, the Gajae Code
+[<HOME>-work/a] control turn.abort {}
+  → (0.0초) 06:06:54 1ms ok {"aborted":false,"turn":"no_active_turn"}
+== 전에 있던 폴더로 되돌린다(.gjc가 남아 있다)
+[<HOME>-work/a] control session.cwd.move {"path": "<HOME>-work/a"}
+  → (0.1초) 06:06:55 145ms ok {"moved":true,"cwd":"<HOME>-work/a"}
+  <HOME>-work/a: endpoint 1개 ["<uuid>.json 키=['pid', 'sessionId', 'token', 'url', 'version'] pid 살아 있음=True"] · sdk 폴더의 것 ['<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-2.txt']
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc']
+  세션 파일 v2-lduvtog…/b6936036625.jsonl 줄 19 헤더 cwd=<HOME>-work/a
+  세션 디렉터리 ['v2-45u3i2v…', 'v2-lduvtog…', 'v2-liljqy7…']
+  gjc 프로세스의 cwd=<HOME>-work/a · tmux가 보는 창의 폴더=<HOME>-work/a
+[<HOME>-work/a] query session.metadata
+  → (0.0초) 06:06:58 6ms ok [{"sessionId":"<uuid>","cwd":"<HOME>-work/a","kind":"main"}]
+[<HOME>-work/a] control turn.prompt {"text": "실행: pwd > where-3.txt"}
+  → (0.0초) 06:06:58 14ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  <HOME>-work/a/where-1.txt: <HOME>-work/a
+  <HOME>-work/a/where-3.txt: <HOME>-work/a
+  <HOME>-work/b/where-2.txt: <HOME>-work/b
+  화면 끝:
+     gajae
+     도구 결과를 받았습니다: (no output)
+     ⬢ m · 6.9% / 🗑 move-probe-work/a ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 터미널에서 /move 를 친다
+  화면 끝:
+     │ (no output)                                                                                                                                        
+     │ ⟦Timeout: 300s⟧                                                                                                                                    
+     └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     gajae
+     도구 결과를 받았습니다: (no output)
+     ✔ Session moved to <HOME>-work/c
+     ⬢ m · 6.9% / 🗑 move-probe-work/c ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  <HOME>-work/a: endpoint 1개 ["<uuid>.json 키=['pid', 'sessionId', 'token', 'url', 'version'] pid 살아 있음=True"] · sdk 폴더의 것 ['<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt', 'where-3.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-2.txt']
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc']
+  세션 파일 v2-liljqy7…/b6936036625.jsonl 줄 24 헤더 cwd=<HOME>-work/c
+  세션 디렉터리 ['v2-45u3i2v…', 'v2-lduvtog…', 'v2-liljqy7…']
+  gjc 프로세스의 cwd=<HOME>-work/c · tmux가 보는 창의 폴더=<HOME>-work/c
+[<HOME>-work/a] query session.metadata
+  → (0.0초) 06:07:04 7ms ok [{"sessionId":"<uuid>","cwd":"<HOME>-work/a","kind":"main"}]
+[<HOME>-work/a] control turn.prompt {"text": "실행: pwd > where-4.txt"}
+  → (0.0초) 06:07:04 13ms ok {"accepted":true,"commandId":"<uuid>","turnId":"<uuid>"}
+  <HOME>-work/a/where-1.txt: <HOME>-work/a
+  <HOME>-work/a/where-3.txt: <HOME>-work/a
+  <HOME>-work/b/where-2.txt: <HOME>-work/b
+  <HOME>-work/c/where-4.txt: <HOME>-work/c
+  화면 끝:
+     gajae
+     도구 결과를 받았습니다: (no output)
+     ⬢ m · 7.0% / 🗑 move-probe-work/c ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+== 끝내고 이어 띄운다: 옛 폴더에서, 그다음 옮긴 폴더에서
+  <HOME>-work/a: endpoint 0개 [] · sdk 폴더의 것 ['.gjc-delete-endpoint-<uuid>-<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt', 'where-3.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-2.txt']
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-4.txt']
+  세션 파일 v2-liljqy7…/b6936036625.jsonl 줄 29 헤더 cwd=<HOME>-work/c
+  세션 디렉터리 ['v2-45u3i2v…', 'v2-lduvtog…', 'v2-liljqy7…']
+-- <HOME>-work/a에서 --resume
+  화면 끝:
+    GJC warming workspace
+    Session found in different project: <HOME>-work/c. Fork into current directory? [y/N]
+  <HOME>-work/a: endpoint 0개 [] · sdk 폴더의 것 ['.gjc-delete-endpoint-<uuid>-<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt', 'where-3.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-2.txt']
+  <HOME>-work/c: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-4.txt']
+  세션 파일 v2-liljqy7…/b6936036625.jsonl 줄 29 헤더 cwd=<HOME>-work/c
+  세션 디렉터리 ['v2-45u3i2v…', 'v2-lduvtog…', 'v2-liljqy7…']
+  gjc 프로세스의 cwd=<HOME>-work/a · tmux가 보는 창의 폴더=<HOME>-work/a
+-- <HOME>-work/c에서 --resume
+  화면 끝:
+     │ ⟦Timeout: 300s⟧                                                                                                                                    
+     └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+     gajae
+     도구 결과를 받았습니다: (no output)
+     ⬢ m · 6.5% / 🗑 move-probe-work/c ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    ╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    │ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clea
+    ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  <HOME>-work/a: endpoint 0개 [] · sdk 폴더의 것 ['.gjc-delete-endpoint-<uuid>-<uuid>.json', 'snapshots'] · 폴더의 것 ['.gjc', 'where-1.txt', 'where-3.txt']
+  <HOME>-work/b: endpoint 0개 [] · sdk 폴더의 것 [] · 폴더의 것 ['.gjc', 'where-2.txt']
+  <HOME>-work/c: endpoint 1개 ["<uuid>.json 키=['pid', 'sessionId', 'token', 'url', 'version'] pid 살아 있음=True"] · sdk 폴더의 것 ['<uuid>.json'] · 폴더의 것 ['.gjc', 'where-4.txt']
+  세션 파일 v2-liljqy7…/b6936036625.jsonl 줄 32 헤더 cwd=<HOME>-work/c
+  세션 디렉터리 ['v2-45u3i2v…', 'v2-lduvtog…', 'v2-liljqy7…']
+  gjc 프로세스의 cwd=<HOME>-work/c · tmux가 보는 창의 폴더=<HOME>-work/c

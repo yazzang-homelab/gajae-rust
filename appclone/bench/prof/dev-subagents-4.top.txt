@@ -1,0 +1,143 @@
+표본 8917개, 간격 상한 3.72 ms
+구간 8.3~11.2초, 바쁜 시간 2.71초(GC 0.00초 포함), 쉰 시간 0.24초
+
+== 자기 시간 상위 45 ==
+  0.188초   6.9%  getQualifiedNamespaceSuffixes src/config/model-equivalence.ts:364
+  0.159초   5.9%  structuredClone :0
+  0.142초   5.2%  toggleShortVersionSeparators src/config/model-equivalence.ts:636
+  0.124초   4.6%  supportsLanguage :0
+  0.084초   3.1%  addCanonicalCandidate src/config/model-equivalence.ts:254
+  0.084초   3.1%  expandCompactMinorVersions src/config/model-equivalence.ts:649
+  0.080초   3.0%  buildCanonicalModelIndex src/config/model-equivalence.ts:875
+  0.078초   2.9%  getHeuristicCanonicalCandidates src/config/model-equivalence.ts:750
+  0.071초   2.6%  toggleSeriesMinorVersionSeparators src/config/model-equivalence.ts:332
+  0.060초   2.2%  expandCheapCanonicalCandidates src/config/model-equivalence.ts:662
+  0.052초   1.9%  spawnSync :0
+  0.042초   1.5%  expandCompactSeriesMinorVersions src/config/model-equivalence.ts:345
+  0.042초   1.5%  getClaudeFamilyAliasOfficial src/config/model-equivalence.ts:571
+  0.041초   1.5%  extractUpstreamFamilyCandidate src/config/model-equivalence.ts:394
+  0.035초   1.3%  hostnameMatches ai/src/openai-completions-compat.ts:80
+  0.032초   1.2%  /(^|[-_/])(\d)(\d)(?=$|[-_a-z])/g :0
+  0.030초   1.1%  /[-:](?:thinking|customtools|high|low|medium|minimal|xhigh|max|free|cloud|exacto|nitro|original|optimized|nvfp4|fp8|fp4|bf16|int8|int4)$/i :0
+  0.030초   1.1%  #rebuildProviderActivity src/config/model-registry.ts:3555
+  0.029초   1.1%  expandHeavyCanonicalCandidates src/config/model-equivalence.ts:678
+  0.028초   1.0%  /(^|[/:._-])((?:claude|gemini|gpt|grok|glm|qwen|minimax|kimi|deepseek|llama|gemma|nova|mistral|ministral|pixtral|codestral|devstral|magistral|ernie|doubao|seed|aion|olmo|molmo|nemotron|palmyra|command|codex|coder))(\d+(?:[.-]\d+)*)(?=$|[-_/.:a-z])/gi :0
+  0.028초   1.0%  /(^|[/:._-])([a-z])(\d)(\d)(?=$|[-_/.:a-z])/gi :0
+  0.026초   1.0%  (anonymous) src/config/model-equivalence.ts:789
+  0.026초   1.0%  normalizeSelectorKey src/config/model-equivalence.ts:104
+  0.026초   1.0%  /(?:^|[/:._-])((?:claude|gemini|gpt|grok|glm|qwen|minimax|kimi|deepseek|llama|gemma|nova|mistral|ministral|pixtral|codestral|devstral|magistral|ernie|doubao|seed|aion|olmo|molmo|nemotron|palmyra|command|codex|coder|o[1345])[-a-z0-9.]+)(?::|$)/i :0
+  0.025초   0.9%  insertAttachedFamilyVersionSeparator src/config/model-equivalence.ts:327
+  0.025초   0.9%  copyDataProperties :0
+  0.022초   0.8%  /(^|[-_/])(\d{1,2})\.(\d{1,2})(?=$|[-_a-z])/gi :0
+  0.021초   0.8%  #mergeResolvedModels src/config/model-registry.ts:3621
+  0.020초   0.7%  #mergeRegistryModelMetadata src/config/model-registry.ts:3650
+  0.020초   0.7%  /(^|[-_/])(\d{1,2})-(\d{1,2})(?=$|[-_a-z])/gi :0
+  0.019초   0.7%  update :0
+  0.019초   0.7%  getProviderBaseUrlEnvKeys src/config/model-registry.ts:1157
+  0.019초   0.7%  #mergeCustomModels src/config/model-registry.ts:3744
+  0.018초   0.7%  (anonymous) src/config/model-equivalence.ts:832
+  0.017초   0.6%  createRegistrySelectorIndex src/config/model-registry.ts:1078
+  0.015초   0.6%  /-v\d+(?::\d+)?$/i :0
+  0.015초   0.6%  getCandidatePenalty src/config/model-equivalence.ts:413
+  0.014초   0.5%  stringify :0
+  0.014초   0.5%  normalizeCanonicalIdKey src/config/model-equivalence.ts:108
+  0.013초   0.5%  prepare :0
+  0.013초   0.5%  /[/:.]/ :0
+  0.013초   0.5%  addStaticModel src/config/model-registry.ts:3557
+  0.013초   0.5%  stripTrailingMarker src/config/model-equivalence.ts:261
+  0.013초   0.5%  resolveCanonicalIdForModel src/config/model-equivalence.ts:805
+  0.013초   0.5%  getWrapperCanonicalCandidates src/config/model-equivalence.ts:500
+
+== 포함 시간 상위 45 ==
+  2.714초 100.0%  (root) :0
+  2.061초  76.0%  createAgentSession src/sdk/session.ts:1633
+  1.514초  55.8%  clearSourceRegistrations src/config/model-registry.ts:7727
+  1.491초  54.9%  #reloadStaticModels src/config/model-registry.ts:3351
+  1.480초  54.5%  buildCanonicalModelIndex src/config/model-equivalence.ts:875
+  1.480초  54.5%  #rebuildCanonicalIndex src/config/model-registry.ts:6511
+  1.430초  52.7%  #loadModels src/config/model-registry.ts:3475
+  1.321초  48.7%  resolveCanonicalIdForModel src/config/model-equivalence.ts:805
+  1.122초  41.4%  getHeuristicCanonicalCandidates src/config/model-equivalence.ts:750
+  0.710초  26.2%  expandHeavyCanonicalCandidates src/config/model-equivalence.ts:678
+  0.526초  19.4%  registerProvider src/config/model-registry.ts:7771
+  0.302초  11.1%  expandCheapCanonicalCandidates src/config/model-equivalence.ts:662
+  0.238초   8.8%  getQualifiedNamespaceSuffixes src/config/model-equivalence.ts:364
+  0.195초   7.2%  #renderPreparedFrame tui/src/tui.ts:3269
+  0.192초   7.1%  map :1
+  0.187초   6.9%  #doRender tui/src/tui.ts:5163
+  0.185초   6.8%  renderComponentWithViewportAnchors tui/src/tui.ts:416
+  0.185초   6.8%  safeRenderComponentWithViewportAnchors tui/src/tui.ts:806
+  0.184초   6.8%  toggleShortVersionSeparators src/config/model-equivalence.ts:636
+  0.182초   6.7%  (anonymous) tui/src/tui.ts:3447
+  0.159초   5.9%  structuredClone :0
+  0.150초   5.5%  cloneAcceptedModelPresetRegistry src/config/model-preset-registry.ts:1674
+  0.143초   5.3%  renderWithViewportAnchors tui/src/tui.ts:747
+  0.135초   5.0%  renderWithViewportAnchorSource src/components/markdown.ts:1348
+  0.135초   5.0%  renderComponentWithViewportAnchorSource tui/src/tui.ts:430
+  0.135초   5.0%  safeRenderComponentWithViewportAnchorSource tui/src/tui.ts:820
+  0.133초   4.9%  #render src/components/markdown.ts:809
+  0.128초   4.7%  #renderToken src/components/markdown.ts:1446
+  0.126초   4.6%  #emitCodeBlock src/components/markdown.ts:778
+  0.124초   4.6%  supportsLanguage :0
+  0.124초   4.6%  highlightCode modes/theme/theme.ts:2508
+  0.124초   4.6%  #highlightCodeBlock src/components/markdown.ts:762
+  0.116초   4.3%  #finalizeModels src/config/model-registry.ts:6353
+  0.116초   4.3%  expandCompactMinorVersions src/config/model-equivalence.ts:649
+  0.090초   3.3%  toggleSeriesMinorVersionSeparators src/config/model-equivalence.ts:332
+  0.087초   3.2%  filter :1
+  0.084초   3.1%  addCanonicalCandidate src/config/model-equivalence.ts:254
+  0.081초   3.0%  #mergeRegistryModelMetadata src/config/model-registry.ts:3650
+  0.080초   2.9%  enrichModelThinking ai/src/model-thinking.ts:200
+  0.070초   2.6%  expandCompactSeriesMinorVersions src/config/model-equivalence.ts:345
+  0.069초   2.5%  extractUpstreamFamilyCandidate src/config/model-equivalence.ts:394
+  0.066초   2.4%  modelSupportsReasoningControl ai/src/model-thinking.ts:299
+  0.056초   2.1%  insertAttachedFamilyVersionSeparator src/config/model-equivalence.ts:327
+  0.054초   2.0%  processStartTime src/config/file-lock.ts:584
+  0.054초   2.0%  sameOwnerIncarnation src/gjc-runtime/session-state-lock.ts:992
+
+== 파일별 자기 시간 상위 45 ==
+  1.195초  44.0%  coding-agent/src/config/model-equivalence.ts
+  0.913초  33.6%  (native)
+  0.184초   6.8%  coding-agent/src/config/model-registry.ts
+  0.051초   1.9%  packages/ai/src/openai-completions-compat.ts
+  0.035초   1.3%  coding-agent/src/session/agent-session.ts
+  0.026초   0.9%  packages/agent/src/agent-loop.ts
+  0.015초   0.6%  packages/ai/src/model-thinking.ts
+  0.014초   0.5%  coding-agent/src/gjc-runtime/session-state-lock.ts
+  0.013초   0.5%  coding-agent/src/session/session-manager.ts
+  0.011초   0.4%  packages/utils/src/prompt.ts
+  0.009초   0.3%  coding-agent/src/task/executor.ts
+  0.008초   0.3%  coding-agent/src/config/settings.ts
+  0.008초   0.3%  ai/src/providers/openai-completions.ts
+  0.008초   0.3%  coding-agent/src/task/index.ts
+  0.007초   0.3%  src/modes/components/tool-status-header.ts
+  0.007초   0.3%  src/modes/components/assistant-message.ts
+  0.007초   0.3%  tui/src/components/markdown.ts
+  0.007초   0.3%  zod/v4/core/schemas.js
+  0.007초   0.2%  ai/src/utils/event-stream.ts
+  0.006초   0.2%  src/modes/components/tool-execution.ts
+  0.006초   0.2%  src/modes/components/welcome.ts
+  0.006초   0.2%  packages/utils/src/env.ts
+  0.006초   0.2%  coding-agent/src/tools/descriptors.ts
+  0.006초   0.2%  src/session/internal/managed-session-storage.ts
+  0.005초   0.2%  packages/tui/src/tui.ts
+  0.005초   0.2%  coding-agent/src/config/model-resolver.ts
+  0.005초   0.2%  ai/src/adapter-internals/provider-safety-stop.ts
+  0.004초   0.2%  src/extensibility/extensions/runner.ts
+  0.004초   0.2%  packages/agent/src/run-resource-ledger.ts
+  0.004초   0.2%  coding-agent/src/config/file-lock.ts
+  0.004초   0.2%  packages/utils/src/spawn-env.ts
+  0.004초   0.2%  coding-agent/src/session/messages.ts
+  0.004초   0.1%  coding-agent/src/extensibility/tool-proxy.ts
+  0.004초   0.1%  grok-cli-vendor/src/provider/register.ts
+  0.004초   0.1%  ai/src/utils/trusted-model-clone.ts
+  0.004초   0.1%  packages/ai/src/stream.ts
+  0.004초   0.1%  src/modes/theme/shimmer.ts
+  0.003초   0.1%  coding-agent/src/sdk/session.ts
+  0.003초   0.1%  packages/ai/src/context-cap-policy.ts
+  0.003초   0.1%  src/sdk/host/session-runtime.ts
+  0.003초   0.1%  dist/cjs/handlebars/runtime.js
+  0.003초   0.1%  src/modes/controllers/event-controller.ts
+  0.003초   0.1%  coding-agent/src/config/prompt-templates.ts
+  0.002초   0.1%  packages/ai/src/auth-storage.ts
+  0.002초   0.1%  coding-agent/src/tool-discovery/tool-index.ts

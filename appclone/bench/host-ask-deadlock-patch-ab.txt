@@ -1,0 +1,38 @@
+== 원본 b4127889 (패치 없음)
+{
+ "turn.prompt": {
+  "ms": 52,
+  "ok": true,
+  "detail": "{\"accepted\":true,\"commandId\":\"bcf4f9da-7b92-43ab-b788-abace1d549ac\",\"turnId\":\"5e4c629f-6f3e-4bb2-b425-6399331828b3\"}"
+ },
+ "ask.answer": {
+  "ms": 30001,
+  "ok": false,
+  "detail": "timeout"
+ },
+ "model.set": {
+  "ms": 30002,
+  "ok": false,
+  "detail": "timeout"
+ },
+ "pending asks after": 1
+}
+== 패치 0004 적용
+{
+ "turn.prompt": {
+  "ms": 51,
+  "ok": true,
+  "detail": "{\"accepted\":true,\"commandId\":\"7decd90d-62d6-490f-a908-c5168f94259e\",\"turnId\":\"ba5ee64d-da14-4357-a45e-32fd8a0024b5\"}"
+ },
+ "ask.answer": {
+  "ms": 8,
+  "ok": true,
+  "detail": "{\"id\":\"490990ff-c85d-4e6c-9af3-9d1c2e29c0c0\",\"sessionId\":\"01a1c894-bae8-767d-9375-95a5a37b7d09\",\"settlement\":{\"kind\":\"commit\"}}"
+ },
+ "model.set": {
+  "ms": 1051,
+  "ok": true,
+  "detail": "{\"changed\":true}"
+ },
+ "pending asks after": 0
+}

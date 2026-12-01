@@ -1,0 +1,36 @@
+session <uuid>
+connected <uuid>
+ring gen=1794330042561 seq=1 session_ready
+ring gen=1794330042561 seq=2 agent_start
+ring gen=1794330042561 seq=3 turn_start
+stream message_end (그 사이 message_update 0개)
+stream message_end (그 사이 message_update 0개)
+stream message_end (그 사이 message_update 42개)
+ring gen=1794330042561 seq=4 turn_end
+ring gen=1794330042561 seq=5 agent_end
+ring gen=1794330042561 seq=6 agent_start
+ring gen=1794330042561 seq=7 turn_start
+stream message_end (그 사이 message_update 0개)
+stream message_end (그 사이 message_update 0개)
+stream message_end (그 사이 message_update 42개)
+ring gen=1794330042561 seq=8 turn_end
+ring gen=1794330042561 seq=9 agent_end
+disconnected
+connected <uuid>
+gap GenerationReset before=Some(Cursor { generation: 1794330042561, seq: 9 }) after=Cursor { generation: 1794330062435, seq: 1 }
+ring gen=1794330062435 seq=1 session_ready
+ring gen=1794330062435 seq=2 agent_start
+ring gen=1794330062435 seq=3 turn_start
+stream message_end (그 사이 message_update 0개)
+stream message_end (그 사이 message_update 0개)
+stream message_end (그 사이 message_update 42개)
+ring gen=1794330062435 seq=4 turn_end
+ring gen=1794330062435 seq=5 agent_end
+ring gen=1794330062435 seq=6 agent_start
+ring gen=1794330062435 seq=7 turn_start
+stream message_end (그 사이 message_update 0개)
+stream message_end (그 사이 message_update 0개)
+stream message_end (그 사이 message_update 42개)
+ring gen=1794330062435 seq=8 turn_end
+ring gen=1794330062435 seq=9 agent_end
+disconnected

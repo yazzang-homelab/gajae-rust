@@ -1,0 +1,13 @@
+# 원본 클론(읽기 전용, 커밋 해시는 appclone/sources.csv에 고정)과 빌드 산출물
+/upstream/
+/omp-upstream/
+# 고정 원본 실행 파일(v0.20.0 릴리스, sha256은 appclone/build-log.md). 대조의 원본 쪽은 이것만 쓴다
+/.orig/
+target/
+.zig-cache/
+zig-out/
+__pycache__/
+# 원본이 임시 에이전트 디렉터리에 만든 기기 식별 비밀·DB는 대조 근거가 아니므로 싣지 않는다
+parity/out/*/agent/sdk/
+parity/out/*/agent/*.db*
+parity/out/*/agent/.gjc-recovery/

@@ -1,0 +1,40 @@
+[package]
+name = "gjc-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "경로·세션 JSONL·설정·models.yml·인증 해석·시스템 프롬프트"
+
+[lints]
+workspace = true
+
+[dependencies]
+gjc-core = { path = "../gjc-core" }
+gjc-hot = { path = "../gjc-hot" }
+gjc-ai = { path = "../gjc-ai" }
+gjc-tools = { path = "../gjc-tools" }
+gjc-ast = { path = "../gjc-ast" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "process", "time", "sync", "net", "signal"] }
+tokio-util = "0.7"
+futures = "0.3"
+thiserror = "2"
+serde_yaml_ng = "0.10"
+gjc-sdk-state = { path = "../gjc-sdk-state" }
+uuid = { version = "1", features = ["v4", "v7"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+ignore = "0.4"
+fancy-regex = "0.20.2"
+globset = "0.4"
+base64 = "0.22"
+sha2 = "0.10"
+regex = "1"
+ring = "0.17"
+unicode-normalization = "0.1"
+url = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "gzip", "http2"] }
+
+[dev-dependencies]
+tempfile = "3"

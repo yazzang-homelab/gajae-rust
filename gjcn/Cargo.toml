@@ -1,0 +1,45 @@
+[workspace]
+members = ["crates/*",
+    "tools/tuibench",
+    "tools/fake-discord",
+    "tools/fake-telegram",
+    "vendor/pi-shell",
+    "vendor/pi-vfs",
+]
+exclude = ["vendor/brush-core-vendored", "vendor/brush-builtins-vendored"]
+resolver = "3"
+
+# bash 내장 셸(gjc b412788의 pi-shell + brush, MIT, oh-my-pi a85bd522 계보). 원본 Cargo.toml의 [patch.crates-io]와 같다.
+[patch.crates-io]
+brush-core = { path = "vendor/brush-core-vendored" }
+brush-builtins = { path = "vendor/brush-builtins-vendored" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "unwind"
+strip = "debuginfo"
+
+# 이미지 풀기·줄이기·만들기는 최적화 없이는 시험이 수십 초 걸린다. 이 꾸러미들만 개발 빌드에서도 최적화한다.
+# ast-grep-core는 `$$$` 단독 패턴 등에서 debug_assert!로 패닉한다. 원본은 릴리스 빌드라 통과하므로 debug 빌드에서도 끈다.
+[profile.dev.package.ast-grep-core]
+debug-assertions = false
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3

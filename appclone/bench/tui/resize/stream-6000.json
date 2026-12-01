@@ -1,0 +1,237 @@
+{
+  "tool": "tuibench 0.1.0",
+  "binary": {
+    "path": "/root/.local/bin/gjc-real",
+    "size_bytes": 163566792
+  },
+  "args": [],
+  "terminal": {
+    "rows": 50,
+    "cols": 160
+  },
+  "runs": 2,
+  "summary_median": {
+    "startup.first_byte_ms": 37.2,
+    "startup.first_frame_ms": 2550.5,
+    "startup.input_ready_ms": 2550.4,
+    "startup.settled_ms": 6526.8,
+    "startup.cpu_s": 3.91,
+    "startup.rss_mb": 476.0,
+    "keys_idle.median_ms": 0.0,
+    "keys_idle.p95_ms": 0.0,
+    "streaming.enter_to_request_ms": 106.0,
+    "streaming.enter_to_first_token_painted_ms": 117.8,
+    "streaming.delta_to_paint.median_ms": 45.7,
+    "streaming.delta_to_paint.p95_ms": 82.0,
+    "streaming.delta_to_paint.max_ms": 252.5,
+    "streaming.max_output_gap_ms": 192.3,
+    "streaming.fps": 42.6,
+    "streaming.cpu_pct_of_one_core": 46.0,
+    "keys_while_streaming.median_ms": 3.1,
+    "exit.ms": 993.6
+  },
+  "per_run": [
+    {
+      "startup": {
+        "first_byte_ms": 37.2,
+        "first_frame_ms": 2550.5,
+        "input_ready_ms": 2550.4,
+        "settled_ms": 6526.8,
+        "bytes": 551815,
+        "frames": 92,
+        "cpu_s": 3.91,
+        "rss_mb": 476.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │ ▸ zqjqzxjkvwyqzxjkvwypfgh (21m ago)                                          │\n│                                                                              │ ▸ zqjqzxjkvwyqzxjkvwypfgh (22m ago)                                          │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 gm/pve3/home/work ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 gm/pve3/home/work ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "tool_cmd": null,
+        "tool_roundtrip_ms": null,
+        "turn_ms": 31000.7,
+        "enter_to_request_ms": 102.6,
+        "enter_to_first_token_painted_ms": 116.3,
+        "deltas": 6000,
+        "delta_gap_ms": 5,
+        "shape": "Mixed",
+        "stream_s": 30.0,
+        "completed": true,
+        "max_output_gap_ms": 191.9,
+        "output_gaps_over_200ms": [],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 45.7,
+          "p95_ms": 81.9,
+          "max_ms": 242.0
+        },
+        "frames": 1270,
+        "fps": 42.3,
+        "pty_bytes": 4286012,
+        "bytes_per_frame": 3374,
+        "cpu_s": 13.91,
+        "cpu_pct_of_one_core": 46.0,
+        "rss_mb": 514.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 14.1% / 🗑 gm/pve3/home/work ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 1.9,
+        "p95_ms": 2.9,
+        "max_ms": 2.9
+      },
+      "resize": {
+        "count": 40,
+        "gap_ms": 50,
+        "while_streaming": true,
+        "small": [
+          40,
+          120
+        ],
+        "error": null,
+        "burst_ms": 1953.4,
+        "first_output_after_resize": {
+          "samples": 40,
+          "misses": 0,
+          "median_ms": 17.2,
+          "p95_ms": 25.7,
+          "max_ms": 26.2
+        },
+        "max_output_gap_ms": 29.5,
+        "output_gaps_over_200ms": [],
+        "settled_after_last_resize_ms": 20043.4,
+        "cpu_s": 9.53,
+        "pty_bytes": 3583900,
+        "frames": 923,
+        "screen_tail": " ⬢ m · 14.1% / 🗑 gm/pve3/home/work ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Enter: Steer · Alt+Enter: Queue · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Cl… │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 3.1,
+        "p95_ms": 9.1,
+        "max_ms": 10.9
+      },
+      "exit": {
+        "ms": 993.6,
+        "forced_kill": false
+      },
+      "total_rss_mb": 537.0
+    },
+    {
+      "startup": {
+        "first_byte_ms": 36.2,
+        "first_frame_ms": 2544.4,
+        "input_ready_ms": 2544.4,
+        "settled_ms": 6526.6,
+        "bytes": 552227,
+        "frames": 93,
+        "cpu_s": 3.9,
+        "rss_mb": 459.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │ ▸ zqjqzxjkvwyqzxjkvwypfgh (22m ago)                                          │\n│                                                                              │ ▸ zqjqzxjkvwyqzxjkvwypfgh (23m ago)                                          │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 gm/pve3/home/work ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.4% / 🗑 gm/pve3/home/work ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "tool_cmd": null,
+        "tool_roundtrip_ms": null,
+        "turn_ms": 30982.5,
+        "enter_to_request_ms": 106.0,
+        "enter_to_first_token_painted_ms": 117.8,
+        "deltas": 6000,
+        "delta_gap_ms": 5,
+        "shape": "Mixed",
+        "stream_s": 30.0,
+        "completed": true,
+        "max_output_gap_ms": 192.3,
+        "output_gaps_over_200ms": [],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 45.6,
+          "p95_ms": 82.0,
+          "max_ms": 252.5
+        },
+        "frames": 1277,
+        "fps": 42.6,
+        "pty_bytes": 4307515,
+        "bytes_per_frame": 3373,
+        "cpu_s": 13.62,
+        "cpu_pct_of_one_core": 45.0,
+        "rss_mb": 513.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 14.1% / 🗑 gm/pve3/home/work ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 1.8,
+        "p95_ms": 3.0,
+        "max_ms": 3.0
+      },
+      "resize": {
+        "count": 40,
+        "gap_ms": 50,
+        "while_streaming": true,
+        "small": [
+          40,
+          120
+        ],
+        "error": null,
+        "burst_ms": 1955.0,
+        "first_output_after_resize": {
+          "samples": 40,
+          "misses": 0,
+          "median_ms": 19.3,
+          "p95_ms": 26.0,
+          "max_ms": 26.6
+        },
+        "max_output_gap_ms": 29.5,
+        "output_gaps_over_200ms": [],
+        "settled_after_last_resize_ms": 20037.0,
+        "cpu_s": 9.18,
+        "pty_bytes": 3579958,
+        "frames": 921,
+        "screen_tail": " ⬢ m · 14.1% / 🗑 gm/pve3/home/work ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.20.0\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Enter: Steer · Alt+Enter: Queue · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Cl… │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 2.5,
+        "p95_ms": 8.7,
+        "max_ms": 9.1
+      },
+      "exit": {
+        "ms": 990.3,
+        "forced_kill": false
+      },
+      "total_rss_mb": 562.0
+    }
+  ]
+}

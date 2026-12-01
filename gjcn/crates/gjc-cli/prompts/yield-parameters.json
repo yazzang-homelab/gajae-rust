@@ -1,0 +1,42 @@
+{
+ "type": "object",
+ "additionalProperties": false,
+ "description": "submit data or error",
+ "properties": {
+  "result": {
+   "anyOf": [
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "description": "task succeeded",
+     "properties": {
+      "data": {
+       "type": "object",
+       "additionalProperties": true,
+       "description": "Structured JSON output (no schema specified)"
+      }
+     },
+     "required": [
+      "data"
+     ]
+    },
+    {
+     "type": "object",
+     "additionalProperties": false,
+     "properties": {
+      "error": {
+       "type": "string",
+       "description": "error message"
+      }
+     },
+     "required": [
+      "error"
+     ]
+    }
+   ]
+  }
+ },
+ "required": [
+  "result"
+ ]
+}

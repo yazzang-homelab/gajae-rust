@@ -1,0 +1,12 @@
+#!/bin/bash
+# 사용자 tmux 서버 보호: 명령을 사적 마운트 네임스페이스에서 돌리고 /tmp/tmux-<uid>를 빈 tmpfs로 가린다.
+# 그 안에서는 TMUX_TMPDIR가 틀리거나 TMUX가 남아도 사용자 기본 서버(/tmp/tmux-<uid>/default)에 닿을 수 없다.
+# 사용: tmux-sandbox <명령> [인자...]   (gjcn-run과 함께 쓰면 자원 한도도 걸린다: gjcn-run tmux-sandbox …)
+set -eu
+if [ $# -eq 0 ]; then
+  echo "사용: tmux-sandbox <명령> [인자...]" >&2
+  exit 2
+fi
+d="/tmp/tmux-$(id -u)"
+mkdir -p "$d"
+exec env -u TMUX -u TMUX_PANE unshare -m --propagation private -- bash -c 'mount -t tmpfs -o mode=700 none "$0" && exec "$@"' "$d" "$@"

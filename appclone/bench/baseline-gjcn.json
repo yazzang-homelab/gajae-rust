@@ -1,0 +1,26 @@
+{
+ "binary": "/root/tmp/gjc-native/gjcn/target/release/gjcn",
+ "size_bytes": 12070440,
+ "runs": 15,
+ "host": "pve3",
+ "results": {
+  "--version": {
+   "median_ms": 1.07,
+   "max_rss_mb": 3.1,
+   "exit": 0,
+   "stdout_bytes": 11
+  },
+  "--help": {
+   "median_ms": 1.07,
+   "max_rss_mb": 3.2,
+   "exit": 0,
+   "stdout_bytes": 1434
+  },
+  "--list-models": {
+   "median_ms": 3.97,
+   "max_rss_mb": 4.9,
+   "exit": 0,
+   "stdout_bytes": 12460
+  }
+ }
+}

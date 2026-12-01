@@ -1,0 +1,5 @@
+Q01: {type:"query_response",id:"qry-1",ok:true,page:{items:[16개 {6키}],complete:true,revision:"1"}}
+Q02: {type:"query_response",id:"qry-2",ok:false,error:{code:"resource_gone",message:"resource_gone"}}
+Q03: {type:"query_response",id:"qry-3",ok:true,page:{items:[1개 {5키}],complete:true,revision:"1"}}
+Q26: {type:"query_response",id:"qry-4",ok:false,error:{code:"invalid_request",message:str(50)}}
+Q99: {type:"query_response",id:"qry-5",ok:false,error:{code:str(27),message:str(38)}}

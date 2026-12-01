@@ -1,0 +1,28 @@
+equiv_exit=0
+동등성(짧은 글): 200011개 사례(고립 서로게이트 없는 것 64169개), 다른 것 0개
+동등성(자라는 긴 글): 31554개 사례, 다른 것 0개(누적)
+속도 영문 한 줄(61380자): 전 28.1 µs, 후 14.3 µs
+속도 영문 여러 줄(61380자): 전 106.6 µs, 후 2.0 µs
+속도 한글 여러 줄(59400자): 전 102.4 µs, 후 4.2 µs
+속도 고립 서로게이트 섞임(56001자): 전 98.4 µs, 후 102.1 µs
+스트림 영문(6000조각 x 4번): 전 1116 ms, 후 43 ms
+스트림 한글(6000조각 x 4번): 전 1643 ms, 후 101 ms
+ 1047 pass
+ 0 fail
+ 2 snapshots, 14673 expect() calls
+Ran 1047 tests across 78 files. [4.95s]
+tsc_exit=0 lines=0
+Checked 1 file in 68ms. No fixes applied.
+ 88 pass
+ 0 fail
+ 360 expect() calls
+Ran 88 tests across 1 file. [368.00ms]
+구성 | cpu_pct_of_one_core | delta_to_paint.median_ms | delta_to_paint.p95_ms | max_output_gap_ms | 입력 p95_ms | fps
+base-korean-1 | 96.0 | 51.2 | 123.4 | 158.0 | None | 36.0
+base-korean-5 | 38.0 | 46.3 | 82.8 | 142.1 | None | 42.2
+base-mixed-1 | 81.0 | 45.0 | 82.7 | 144.0 | None | 44.7
+base-mixed-5 | 30.0 | 43.3 | 78.8 | 141.9 | None | 42.7
+patch-korean-1 | 63.0 | 48.4 | 87.1 | 142.0 | None | 44.2
+patch-korean-5 | 33.0 | 46.6 | 83.0 | 141.9 | None | 42.9
+patch-mixed-1 | 50.0 | 45.1 | 82.4 | 144.8 | None | 44.7
+patch-mixed-5 | 25.0 | 43.4 | 79.0 | 143.7 | None | 42.4

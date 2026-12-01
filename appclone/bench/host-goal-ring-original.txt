@@ -1,0 +1,97 @@
+== (1) 이어가기 턴에서 목표를 끝내는 모델
+control mode.goal.operate {"op": "create", "objective": "바로끝 목표"}
+  → 22:32:03 7ms ok {"enabled":true,"mode":"active","goal":{"id":"15ca01115d163727","objective":"바로끝 목표","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403923316,"updatedAt":1794403923316,"provenance":{"source":"user"}}}
+control turn.prompt {"text": "바로끝 목표", "clientRef": "goal-1"}
+  → 22:32:03 75ms ok {"accepted":true,"commandId":"1fed589d-138d-48ca-b7ea-1c67a590f662","turnId":"cfa6db71-f2ee-4a1c-b1f5-aaa84ac4ad83","clientRef":"goal-1"}
+  10초 동안의 이벤트: turn_start agent_start turn_end agent_start turn_start agent_end turn_end turn_start turn_end agent_end
+  모델에 간 요청 3개
+    마지막 역할 user, 사람 글 앞 '바로끝 목표', 도구 결과 ''
+    마지막 역할 user, 사람 글 앞 '<system-reminder>\nYou stopped while a goal is still active a', 도구 결과 ''
+    마지막 역할 tool, 사람 글 앞 '<system-reminder>\nYou stopped while a goal is still active a', 도구 결과 'Goal: 바로끝 목표\nStatus: complete\nTokens used: 0'
+control mode.goal.operate {"op": "get"}
+  → 22:32:13 0ms ok null
+query session.last_assistant
+  → 22:32:13 10ms ok ["도구 결과를 받았습니다: Goal: 바로끝 목표\nStatus: complete\nTokens used: 0"]
+  그 뒤 4초 동안의 이벤트: (없음)
+== (2) 도구 없이 글만 답하는 모델
+control mode.goal.operate {"op": "create", "objective": "끝나지 않는 목표"}
+  → 22:32:17 7ms ok {"enabled":true,"mode":"active","goal":{"id":"15ca011f23163728","objective":"끝나지 않는 목표","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":1794403937420,"updatedAt":1794403937420,"provenance":{"source":"user"}}}
+control turn.prompt {"text": "끝나지 않는 목표", "clientRef": "goal-2"}
+  → 22:32:17 28ms ok {"accepted":true,"commandId":"5ac42cac-f0ca-46c9-bd1a-6604e46ec934","turnId":"531844d2-93ac-4dd7-b797-24f08e58deee","clientRef":"goal-2"}
+  10초 동안 agent_start 222개, 모델에 간 요청 222개
+  처음 이벤트 40개: turn_start agent_start turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start turn_start agent_end turn_end agent_start
+  -- 멈춘다
+control mode.goal.operate {"op": "pause"}
+  → 22:32:27 16ms ok {"enabled":false,"mode":"active","goal":{"id":"15ca011f23163728","objective":"끝나지 않는 목표","status":"paused","tokensUsed":0,"timeUsedSeconds":10,"createdAt":1794403937420,"updatedAt":1794403947482,"provenance":{"source":"user"}}}
+  멈춘 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개, 이벤트: agent_end
+  -- 잇는다(글 없이)
+control mode.goal.operate {"op": "resume"}
+  → 22:32:32 10ms ok {"enabled":true,"mode":"active","goal":{"id":"15ca011f23163728","objective":"끝나지 않는 목표","status":"active","tokensUsed":0,"timeUsedSeconds":10,"createdAt":1794403937420,"updatedAt":1794403952503,"provenance":{"source":"user"}}}
+  이은 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개
+  -- 버린다
+control mode.goal.operate {"op": "drop"}
+  → 22:32:37 11ms ok {"id":"15ca011f23163728","objective":"끝나지 않는 목표","status":"dropped","tokensUsed":0,"timeUsedSeconds":15,"createdAt":1794403937420,"updatedAt":1794403957522,"provenance":{"source":"user"}}
+  버린 뒤 5초 동안 agent_start 0개, 모델에 간 요청 0개
+== 본 이벤트 종류: agent_end agent_start session_ready turn_end turn_start
+== (1)의 이벤트 원문(식별자는 <uuid>로 가림, FOLLOW_DUMP=600으로 다시 돌린 것)
+session <uuid>
+connected <uuid>
+ring gen=1794404089235 seq=1 session_ready {"name":"session_ready","sessionId":"<uuid>","generation":1794404089235,"type":"event","revision":0,"seq":1}
+caught_up
+ring gen=1794404089235 seq=2 turn_start {"kind":"turn_start","payload":{"type":"turn_start","sessionId":"<uuid>"},"type":"event","revision":0,"generation":1794404089235,"seq":2}
+ring gen=1794404089235 seq=3 agent_start {"kind":"agent_start","payload":{"type":"agent_start","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>"},"type":"event","revision":1,"generation":1794404089235,"seq":3}
+ring gen=1794404089235 seq=4 turn_end {"kind":"turn_end","payload":{"type":"turn_end","sessionId":"<uuid>"},"type":"event","revision":2,"generation":1794404089235,"seq":4}
+ring gen=1794404089235 seq=5 agent_start {"kind":"agent_start","payload":{"type":"agent_start","sessionId":"<uuid>"},"type":"event","revision":2,"generation":1794404089235,"seq":5}
+ring gen=1794404089235 seq=6 turn_start {"kind":"turn_start","payload":{"type":"turn_start","sessionId":"<uuid>"},"type":"event","revision":2,"generation":1794404089235,"seq":6}
+ring gen=1794404089235 seq=7 agent_end {"kind":"agent_end","payload":{"type":"agent_end","sessionId":"<uuid>","commandId":"<uuid>","turnId":"<uuid>","outcome":{"kind":"stopped","reason":"end_turn","provenance":"agent"}},"type":"event","revision":2,"generation":1794404089235,"seq":7}
+ring gen=1794404089235 seq=8 turn_end {"kind":"turn_end","payload":{"type":"turn_end","sessionId":"<uuid>"},"type":"event","revision":4,"generation":1794404089235,"seq":8}
+ring gen=1794404089235 seq=9 turn_start {"kind":"turn_start","payload":{"type":"turn_start","sessionId":"<uuid>"},"type":"event","revision":4,"generation":1794404089235,"seq":9}
+ring gen=1794404089235 seq=10 turn_end {"kind":"turn_end","payload":{"type":"turn_end","sessionId":"<uuid>"},"type":"event","revision":5,"generation":1794404089235,"seq":10}
+ring gen=1794404089235 seq=11 agent_end {"kind":"agent_end","payload":{"type":"agent_end","sessionId":"<uuid>"},"type":"event","revision":5,"generation":1794404089235,"seq":11}
+
+== 알림 글로 이어 붙은 턴(종단 시험 도중 따라간 이벤트, 2026-11-11 23:02, 식별자는 끝 네 자리만 남김)
+   채팅으로 넣은 '실행: sleep 8' 턴이 도는 동안 다른 글이 와서 명령이 뒤로 넘어갔고, 턴 끝에 <system-notice>로 모델을 한 번 더 불렀다.
+seq=105 agent_start {"kind":"agent_start","payload":{"type":"agent_start","commandId":"<c63e>","turnId":"<a645>"},"revision":58,
+seq=106 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":60,"seq":106}
+seq=107 turn_start {"kind":"turn_start","payload":{"type":"turn_start",},"revision":60,"seq":107}
+seq=108 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":61,"seq":108}
+seq=109 agent_start {"kind":"agent_start","payload":{"type":"agent_start",},"revision":61,"seq":109}
+seq=110 turn_start {"kind":"turn_start","payload":{"type":"turn_start",},"revision":61,"seq":110}
+seq=111 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":62,"seq":111}
+seq=112 agent_end {"kind":"agent_end","payload":{"type":"agent_end","commandId":"<c63e>","turnId":"<a645>","outcome":{"kind":"stopped","reason":"end_turn","provenance"
+
+== 턴 도중에 다른 연결이 멈춤·글·턴을 보냈을 때(/tmp 탐침, 2026-11-11 23:00)
+== 다른 연결이 넣은 턴에 멈춤을 보냄(거절)
+control turn.prompt {"text": "실행: sleep 5"}
+  → 23:00:01 72ms ok {"accepted":true,"commandId":"<c796>","turnId":"<2861>"}
+control turn.abort {}
+  → 23:00:03 1ms ok {"aborted":false,"turn":"no_active_turn"}
+  seq=2 turn_start {"kind":"turn_start","payload":{"type":"turn_start",},"revision":0,"seq":2}
+  seq=3 agent_start {"kind":"agent_start","payload":{"type":"agent_start","commandId":"<c796>","turnId":"<2861>"},"revision":1,"seq":3}
+  seq=4 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":3,"seq":4}
+  seq=5 turn_start {"kind":"turn_start","payload":{"type":"turn_start",},"revision":3,"seq":5}
+  seq=6 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":4,"seq":6}
+  seq=7 agent_end {"kind":"agent_end","payload":{"type":"agent_end","commandId":"<c796>","turnId":"<2861>","outcome":{"kind":"stopped","reason":"end_turn","provenance":"agent"}},"revision":4,"
+== 턴 도중에 글을 넣음(steer)
+control turn.prompt {"text": "실행: sleep 5"}
+  → 23:00:11 14ms ok {"accepted":true,"commandId":"<f56f>","turnId":"<169e>"}
+control turn.steer {"text": "끼어든 글"}
+  → 23:00:13 2ms ok {"accepted":true,"commandId":"<fb0c>","turnId":"<88f7>"}
+  seq=8 turn_start {"kind":"turn_start","payload":{"type":"turn_start",},"revision":4,"seq":8}
+  seq=9 agent_start {"kind":"agent_start","payload":{"type":"agent_start","commandId":"<f56f>","turnId":"<169e>"},"revision":5,"seq":9}
+  seq=10 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":7,"seq":10}
+  seq=11 turn_start {"kind":"turn_start","payload":{"type":"turn_start",},"revision":8,"seq":11}
+  seq=12 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":9,"seq":12}
+  seq=13 agent_end {"kind":"agent_end","payload":{"type":"agent_end","commandId":"<f56f>","turnId":"<169e>","outcome":{"kind":"stopped","reason":"end_turn","provenance":"agent"}},"revision":9,"
+== 턴 도중에 턴을 또 넣음(prompt)
+control turn.prompt {"text": "실행: sleep 5"}
+  → 23:00:24 866ms ok {"accepted":true,"commandId":"<f742>","turnId":"<21d0>"}
+control turn.prompt {"text": "두 번째 글"}
+  → 23:00:26 5ms ok {"accepted":true,"commandId":"<bbda>","turnId":"<f0a1>"}
+  seq=14 turn_start {"kind":"turn_start","payload":{"type":"turn_start",},"revision":9,"seq":14}
+  seq=15 agent_start {"kind":"agent_start","payload":{"type":"agent_start","commandId":"<f742>","turnId":"<21d0>"},"revision":10,"seq":15}
+  seq=16 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":12,"seq":16}
+  seq=17 turn_start {"kind":"turn_start","payload":{"type":"turn_start",},"revision":13,"seq":17}
+  seq=18 turn_end {"kind":"turn_end","payload":{"type":"turn_end",},"revision":14,"seq":18}
+  seq=19 agent_end {"kind":"agent_end","payload":{"type":"agent_end","commandId":"<f742>","turnId":"<21d0>","outcome":{"kind":"stopped","reason":"end_turn","provenance":"agent"}},"revision":14,
+  seq=20 agent_end {"kind":"agent_end","payload":{"type":"agent_end","commandId":"<bbda>","turnId":"<f0a1>","outcome":{"kind":"stopped","reason":"end_turn","provenance":"agent"}},"revision":14,

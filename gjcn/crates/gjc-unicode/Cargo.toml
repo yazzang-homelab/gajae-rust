@@ -1,0 +1,11 @@
+[package]
+name = "gjc-unicode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "글자 폭·자소 묶음·유니코드 속성 표 (원본 packages/natives xutf 대응)"
+
+[lints]
+workspace = true
+
+[dependencies]

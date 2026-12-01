@@ -1,0 +1,12 @@
+id,url_or_ref,kind,date_read,notes
+SRC1,https://github.com/Yeachan-Heo/gajae-code @ b4127889c4a849133f868cbf8f4d5a65126baec4,source(MIT),2026-11-10,얕은 클론 /root/tmp/gjc-native/upstream; 1차 근거(경로:줄)
+SRC2,https://github.com/Yeachan-Heo/gajae-code/releases/tag/v0.20.0 linux-x64 바이너리 sha256 37efd092ef33c9b1d68ea04aa7666f6086f2402234bf8e78cc77c99652794522,release binary,2026-11-10,craft-anything triage 대상(appclone/craft/triage.md)
+SRC3,/root/.local/bin/gjc-real (gjc/0.20.0 설치본),installed binary,2026-11-10,기준선 측정과 동작 대조(appclone/bench)
+SRC4,https://github.com/storytold/craft-anything @ 62187d56639e376412f9d7aa3213ea8a35c88903,tool,2026-11-10,craft-anything-cli 0.4.0; gjc-box-2에서만 빌드·실행
+SRC5,/root/replica-suite @ e836577,process,2026-11-10,app-recon→app-spec→app-build→app-parity-test와 common-contract
+SRC6,appclone/recon/01-cli.md,derived,2026-11-10,SRC1 기반 CLI 계약
+SRC7,appclone/recon/02-agent-loop-and-providers.md,derived,2026-11-10,SRC1 기반 루프·프로바이더 계약
+SRC8,appclone/recon/03-session-config-prompt.md,derived,2026-11-10,SRC1 기반 세션·설정·프롬프트 계약
+SRC9,appclone/recon/04-tools.md,derived,2026-11-10,SRC1 기반 도구 계약
+SRC10,https://github.com/can1357/oh-my-pi @ v15.3.2 7acc631ce9233daf5547af09ca8ffe69cb357603 · a85bd5228d9f0f619deade1db78fa49420a721e1 · main 31ffee513f27a01bba7d4dfbe12bae239cdc646a,source(MIT) lineage,2026-11-23,gjc의 상류 계보(갈라진 지점 v15.3.2·Rust 재동기화 a85bd522·최신). 얕은 복제 omp-upstream(읽기 전용·실행 안 함). 동작 정본 아님(appclone/recon/omp-reuse.md)
+SRC11,appclone/recon/omp-reuse.md · omp-lineage.md · omp-lineage.csv,derived,2026-11-23,SRC1↔SRC10 줄 단위 계보 지도와 재사용 방침
