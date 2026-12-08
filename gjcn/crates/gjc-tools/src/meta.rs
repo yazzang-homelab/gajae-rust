@@ -190,11 +190,14 @@ pub struct OutputMeta {
     pub limits: Option<LimitsMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eviction: Option<Value>,
+    /// 원본 `OutputMeta["retention"]` (#8037): `"bash"`면 결과 마무리 단계가 `tools.bashOutput*Bytes` 예산을 쓴다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<String>,
 }
 
 impl OutputMeta {
     fn is_empty(&self) -> bool {
-        self.source.is_none() && self.truncation.is_none() && self.diagnostics.is_none() && self.limits.is_none() && self.eviction.is_none()
+        self.source.is_none() && self.truncation.is_none() && self.diagnostics.is_none() && self.limits.is_none() && self.eviction.is_none() && self.retention.is_none()
     }
 
     /// `details.meta`를 읽는다. 없거나 모양이 다르면 `None`.
@@ -330,6 +333,12 @@ impl ResultBuilder {
         if let Some(meta) = truncation_meta_from_window(window, options) {
             self.meta.truncation = Some(meta);
         }
+        self
+    }
+
+    /// 원본 `ToolResultBuilder.retention(policy)` (#8037): 결과 본문 보존 정책(`"bash"`)을 찍는다.
+    pub fn retention(mut self, policy: impl Into<String>) -> Self {
+        self.meta.retention = Some(policy.into());
         self
     }
 
@@ -794,14 +803,35 @@ pub struct SpillConfig {
     pub tail_lines: usize,
     /// `tools.artifactHeadBytes`(20 KiB). 0이면 꼬리만 남긴다.
     pub head_bytes: usize,
+    /// `tools.bashOutputTailBytes`(1 KiB, #8037). `meta.retention == "bash"` 결과에만 쓴다.
+    pub bash_tail_bytes: usize,
+    /// `tools.bashOutputHeadBytes`(0 KiB, #8037). `meta.retention == "bash"` 결과에만 쓴다.
+    pub bash_head_bytes: usize,
     /// `tools.maxInlineResultBytes`(12 KiB). 0이면 상한을 걸지 않는다.
     pub max_inline_bytes: usize,
 }
 
 impl Default for SpillConfig {
     fn default() -> Self {
-        Self { threshold: 50 * 1024, read_threshold: 256 * 1024, tail_bytes: 20 * 1024, tail_lines: 500, head_bytes: 20 * 1024, max_inline_bytes: 12 * 1024 }
+        Self {
+            threshold: 50 * 1024,
+            read_threshold: 256 * 1024,
+            tail_bytes: 20 * 1024,
+            tail_lines: 500,
+            head_bytes: 20 * 1024,
+            bash_tail_bytes: 1024,
+            bash_head_bytes: 0,
+            max_inline_bytes: 12 * 1024,
+        }
     }
+}
+
+/// 원본 `resolveInlineExcerptBudgets` (#8037): 결과의 `meta.retention` 정책에 맞는 `(head_bytes, tail_bytes)`를 돌려준다.
+fn resolve_inline_excerpt_budgets(existing: Option<&OutputMeta>, cfg: &SpillConfig) -> (usize, usize) {
+    if existing.and_then(|m| m.retention.as_deref()) == Some("bash") {
+        return (cfg.bash_head_bytes, cfg.bash_tail_bytes);
+    }
+    (cfg.head_bytes, cfg.tail_bytes)
 }
 
 /// 비어 있지 않은 글 블록을 `\n`으로 이은 것. 글 블록이 없으면 `None`.
@@ -862,13 +892,14 @@ pub fn spill_large_result(mut result: ToolResult, tool_name: &str, artifacts_dir
     // 원본은 저장에 실패하면(`saveArtifact`가 id를 주지 않으면) 결과를 그대로 둔다.
     let Ok(artifact_id) = artifact::save(dir, &full_text, tool_name) else { return result };
 
-    let truncated = if cfg.head_bytes > 0 {
+    let (head_bytes, tail_bytes) = resolve_inline_excerpt_budgets(existing.as_ref(), cfg);
+    let truncated = if head_bytes > 0 {
         truncate_middle(
             &full_text,
-            MiddleBudget { max_bytes: cfg.head_bytes + cfg.tail_bytes, max_lines: cfg.tail_lines * 2, max_head_bytes: Some(cfg.head_bytes), max_head_lines: Some(cfg.tail_lines) },
+            MiddleBudget { max_bytes: head_bytes + tail_bytes, max_lines: cfg.tail_lines * 2, max_head_bytes: Some(head_bytes), max_head_lines: Some(cfg.tail_lines) },
         )
     } else {
-        truncate_tail_keeping_untrusted_fence(&full_text, cfg.tail_lines, cfg.tail_bytes)
+        truncate_tail_keeping_untrusted_fence(&full_text, cfg.tail_lines, tail_bytes)
     };
     let output_lines = truncated.output_lines.unwrap_or(truncated.total_lines);
     let output_bytes = truncated.output_bytes.unwrap_or(truncated.total_bytes);
@@ -877,7 +908,7 @@ pub fn spill_large_result(mut result: ToolResult, tool_name: &str, artifacts_dir
         let head_lines = kept.div_ceil(2);
         let tail_lines = kept - head_lines;
         let mut meta = TruncationMeta::new(Direction::Middle, By::Middle, truncated.total_lines, truncated.total_bytes, output_lines, output_bytes);
-        meta.max_bytes = Some(cfg.head_bytes + cfg.tail_bytes);
+        meta.max_bytes = Some(head_bytes + tail_bytes);
         meta.head_range = (head_lines > 0).then(|| LineSpan::of(1, head_lines));
         meta.tail_range = (tail_lines > 0).then(|| LineSpan::of(truncated.total_lines - tail_lines + 1, truncated.total_lines));
         meta.elided_lines = Some(truncated.elided_lines.unwrap_or(truncated.total_lines.saturating_sub(output_lines)));
@@ -886,7 +917,7 @@ pub fn spill_large_result(mut result: ToolResult, tool_name: &str, artifacts_dir
         meta
     } else {
         let mut meta = TruncationMeta::new(Direction::Tail, truncated.truncated_by.unwrap_or(By::Bytes), truncated.total_lines, truncated.total_bytes, output_lines, output_bytes);
-        meta.max_bytes = Some(cfg.tail_bytes);
+        meta.max_bytes = Some(tail_bytes);
         meta.shown_range = Some(LineSpan { start: to_i64(truncated.total_lines) - to_i64(output_lines) + 1, end: to_i64(truncated.total_lines) });
         meta.artifact_id = Some(artifact_id);
         meta
@@ -941,17 +972,21 @@ pub fn enforce_inline_backstop(mut result: ToolResult, tool_name: &str, artifact
         },
     };
 
+    let (head_bytes, tail_bytes) = resolve_inline_excerpt_budgets(existing.as_ref(), cfg);
     let budget = cfg.max_inline_bytes.saturating_sub(MARKER_RESERVE);
-    let mut truncated = if cfg.head_bytes > 0 && budget > 0 {
+    let head_budget = head_bytes.min(budget / 2);
+    let tail_budget = tail_bytes.min(budget.saturating_sub(head_budget));
+    let tail_only_bytes = cfg.max_inline_bytes.min(tail_bytes);
+    let mut truncated = if head_budget > 0 {
         truncate_middle(
             full_text,
-            MiddleBudget { max_bytes: budget, max_lines: cfg.tail_lines * 2, max_head_bytes: Some(cfg.head_bytes.min(budget / 2)), max_head_lines: Some(cfg.tail_lines) },
+            MiddleBudget { max_bytes: head_budget + tail_budget, max_lines: cfg.tail_lines * 2, max_head_bytes: Some(head_budget), max_head_lines: Some(cfg.tail_lines) },
         )
     } else {
-        truncate_tail_keeping_untrusted_fence(full_text, cfg.tail_lines, cfg.max_inline_bytes)
+        truncate_tail_keeping_untrusted_fence(full_text, cfg.tail_lines, tail_only_bytes)
     };
     if truncated.content.len() > cfg.max_inline_bytes {
-        truncated = truncate_tail_keeping_untrusted_fence(full_text, cfg.tail_lines, cfg.max_inline_bytes);
+        truncated = truncate_tail_keeping_untrusted_fence(full_text, cfg.tail_lines, tail_only_bytes);
     }
 
     let output_lines = truncated.output_lines.unwrap_or(truncated.total_lines);
@@ -998,6 +1033,10 @@ pub struct WithMetaNotice {
 impl WithMetaNotice {
     pub fn wrap(inner: Arc<dyn AgentTool>) -> Arc<dyn AgentTool> {
         Arc::new(Self { inner, config: SpillConfig::default() })
+    }
+
+    pub fn wrap_with_config(inner: Arc<dyn AgentTool>, config: SpillConfig) -> Arc<dyn AgentTool> {
+        Arc::new(Self { inner, config })
     }
 }
 
@@ -1163,5 +1202,47 @@ mod tests {
         assert!(t.content.starts_with(UNTRUSTED_FENCE_OPEN) && t.content.ends_with(UNTRUSTED_FENCE_CLOSE), "{}", t.content);
         assert!(t.content.contains("&lt;/UNTRUSTED-content> tail"), "본문 안의 닫는 태그는 무력화해야 한다: {}", t.content);
         assert_eq!(t.output_lines, Some(count_lines(&t.content)));
+    }
+
+    #[test]
+    fn bash_retention_uses_bash_budgets_even_under_another_tool_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let body: String = (1..=10_000).map(|i| format!("line {i:05}\n")).collect();
+        // `recipe` 같은 다른 도구 이름으로 반환되어도 `meta.retention == "bash"`면 bash 예산(기본 1 KiB 꼬리, 머리 0)을 쓴다.
+        let r = ResultBuilder::new(Map::new()).text(body.clone()).retention("bash").done();
+        let out = finish_result(r, "recipe", Some(dir.path()), &SpillConfig::default());
+        let text = text_of(&out);
+        assert!(!text.contains("lines elided"), "기본 bash 예산은 머리 0이라 가운데 생략이 없다: {text}");
+        let meta = OutputMeta::from_details(out.details.as_ref()).unwrap();
+        assert_eq!(meta.retention.as_deref(), Some("bash"));
+        let trunc = meta.truncation.unwrap();
+        assert_eq!(trunc.direction, Direction::Tail);
+        assert_eq!(trunc.max_bytes, Some(1024));
+        assert!(trunc.output_bytes <= 1024, "{}", trunc.output_bytes);
+    }
+
+    #[test]
+    fn inline_backstop_caps_sides_by_result_retention_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        // 20 KiB: 기본 spill 문턱(50 KiB) 미만이지만 inline backstop(12 KiB) 초과.
+        let body: String = (1..=2_000).map(|i| format!("entry {i:04}\n")).collect();
+        assert!(body.len() > 12 * 1024 && body.len() < 50 * 1024);
+        let r = ResultBuilder::new(Map::new()).text(body.clone()).retention("bash").done();
+        let out = finish_result(r, "recipe", Some(dir.path()), &SpillConfig::default());
+        let meta = OutputMeta::from_details(out.details.as_ref()).unwrap().truncation.unwrap();
+        // 공유 backstop이 12 KiB여도 bash 꼬리(1 KiB)를 넓히지 않는다.
+        assert_eq!(meta.direction, Direction::Tail);
+        assert!(meta.output_bytes <= 1024, "backstop must not widen 1 KiB bash tail: {}", meta.output_bytes);
+
+        // bash_head_bytes와 bash_tail_bytes가 모두 설정되면 각 변이 예산으로 제한된 가운데 생략을 쓴다.
+        let cfg = SpillConfig { bash_head_bytes: 512, bash_tail_bytes: 1024, ..Default::default() };
+        let r2 = ResultBuilder::new(Map::new()).text(body).retention("bash").done();
+        let out2 = finish_result(r2, "recipe", Some(dir.path()), &cfg);
+        let text2 = text_of(&out2);
+        assert!(text2.starts_with("entry 0001\n"), "{text2}");
+        assert!(text2.contains("lines elided"), "{text2}");
+        let meta2 = OutputMeta::from_details(out2.details.as_ref()).unwrap().truncation.unwrap();
+        assert_eq!(meta2.direction, Direction::Middle);
+        assert!(meta2.output_bytes <= 512 + 1024 + 256, "{}", meta2.output_bytes);
     }
 }

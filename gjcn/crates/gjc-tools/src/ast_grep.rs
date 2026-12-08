@@ -15,12 +15,11 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::ast_scope::{FileRecorder, Section, Target, cap_parse_errors, code_frame_line, format_grouped_files, format_parse_errors, format_result_path, rebase_path, resolve_scope};
-use crate::edit_mode::{DisplayOptions, EditModeContext, FileDisplayMode};
-use crate::hashline::{format_match_line, js_trim};
-use crate::join_err;
+use crate::edit_mode::EditModeContext;
 use crate::meta::ResultBuilder;
 use crate::prompt_text::wrap_untrusted_content;
 use crate::recipe_runners::locale_compare;
+use crate::{format_match_line, join_err, js_trim};
 
 const DESCRIPTION: &str = include_str!("../prompts/ast_grep.md");
 const DEFAULT_AST_LIMIT: u32 = 50;
@@ -29,20 +28,13 @@ const DEFAULT_AST_LIMIT: u32 = 50;
 #[derive(Default)]
 pub struct AstGrepTool {
     enabled: bool,
-    ctx: Option<Arc<EditModeContext>>,
+    _ctx: Option<Arc<EditModeContext>>,
 }
 
 impl AstGrepTool {
-    /// `enabled`는 `astGrep.enabled` 설정. `ctx`는 read·search·edit와 같이 쥐는 edit 모드 상태(표시 모드).
+    /// `enabled`는 `astGrep.enabled` 설정. `ctx`는 호출 호환용으로 유지한다.
     pub fn new(enabled: bool, ctx: Option<Arc<EditModeContext>>) -> Self {
-        Self { enabled, ctx }
-    }
-
-    fn display_mode(&self) -> FileDisplayMode {
-        match &self.ctx {
-            Some(ctx) => ctx.display(DisplayOptions::default()),
-            None => FileDisplayMode { hash_lines: true, line_numbers: true },
-        }
+        Self { enabled, _ctx: ctx }
     }
 }
 
@@ -124,7 +116,7 @@ fn serialize_meta(meta: &std::collections::HashMap<String, String>) -> String {
     entries.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
 }
 
-async fn execute_grep(args: Value, ctx: ToolContext, hash_lines: bool) -> Result<ToolResult, ToolError> {
+async fn execute_grep(args: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
     let params = parse_params(&args)?;
     let patterns = vec![params.pat.clone()];
     let skip = params.skip;
@@ -194,7 +186,7 @@ async fn execute_grep(args: Value, ctx: ToolContext, hash_lines: bool) -> Result
             for (index, line) in lines.iter().enumerate() {
                 let line_number = m.start_line as usize + index;
                 let is_match = index == 0;
-                model.push(format_match_line(line_number, line, is_match, hash_lines));
+                model.push(format_match_line(line_number, line, is_match));
                 display.push(code_frame_line(if is_match { "*" } else { "" }, line_number, line, width));
             }
             if let Some(meta) = m.meta_variables.as_ref().filter(|meta| !meta.is_empty()) {
@@ -262,7 +254,7 @@ impl AgentTool for AstGrepTool {
             if !self.enabled {
                 return Err(ToolError::new("Tool \"ast_grep\" failed to load"));
             }
-            execute_grep(args, ctx, self.display_mode().hash_lines).await
+            execute_grep(args, ctx).await
         })
     }
 }

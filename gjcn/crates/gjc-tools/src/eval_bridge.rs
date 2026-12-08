@@ -1,12 +1,65 @@
 //! eval의 도구 다리: 셀 안의 `tool.<이름>(인자)`가 세션 도구를 부른다(원본 `eval/js/tool-bridge.ts`의 `callSessionTool`, 파이썬 쪽 `eval/py/tool-bridge.ts`가 같은 함수를 쓴다).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use gjc_core::{AgentTool, ToolContext, UserContentBlock};
+use gjc_core::{AgentTool, Cancel, ToolContext, UserContentBlock};
 use serde_json::{Map, Value, json};
+
+/// 원본 `tools/eval.ts` (#6237): eval 안에서 `tool.eval(...)` 재진입 시 돌려주는 오류 문구.
+pub const NESTED_EVAL_ERROR: &str = "eval cannot be called from inside eval; add another cell to this eval call instead.";
+
+/// 원본 `NestedToolScope` (`tools/index.ts`, #6237/#7327):
+/// 모델의 eval 호출 하나당 만들어져 셀 안의 중첩 `tool.<name>()` 호출에 귀속·중단 범위를 전달한다.
+#[derive(Debug)]
+pub struct NestedToolScope {
+    /// 이 범위를 연 모델의 eval `tool_call_id`.
+    pub parent_tool_call_id: String,
+    /// 부모 eval이 취소되거나 끝나면 함께 취소되는 중첩 작업용 토큰.
+    pub cancel: Cancel,
+    closed: AtomicBool,
+    invalidated_by: Mutex<Vec<String>>,
+}
+
+impl NestedToolScope {
+    pub fn new(parent_tool_call_id: impl Into<String>, parent_cancel: &Cancel) -> Arc<Self> {
+        Arc::new(Self {
+            parent_tool_call_id: parent_tool_call_id.into(),
+            cancel: parent_cancel.child_token(),
+            closed: AtomicBool::new(false),
+            invalidated_by: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// eval 호출이 끝나면 범위를 닫고 남아 있는 중첩 호출을 모두 취소한다.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.is_closed() || self.cancel.is_cancelled()
+    }
+
+    pub fn record_invalidated(&self, rules: impl IntoIterator<Item = String>) {
+        let mut guard = self.invalidated_by.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.extend(rules);
+    }
+
+    pub fn invalidated_by(&self) -> Vec<String> {
+        self.invalidated_by.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+}
 
 /// 이름으로 세션 도구를 찾는 함수(원본 `session.getToolForExecution ?? getToolByName`). 도구 조립이 끝난 뒤 채워진다.
 pub type ToolLookup = Arc<dyn Fn(&str) -> Option<Arc<dyn AgentTool>> + Send + Sync>;
+
+/// 원본 `getToolForExecution(name, { nestedToolScope })`: eval 안 중첩 호출에 범위를 넘기는 선택적 조회기.
+pub type ScopedToolLookup = Arc<dyn Fn(&str, Option<Arc<NestedToolScope>>) -> Option<Arc<dyn AgentTool>> + Send + Sync>;
 
 /// 다리 호출의 실패. 원본은 던져진 `Error`를 `{name, message, stack, isDesigned, …}`로 실어 보낸다.
 #[derive(Debug, Clone)]
@@ -100,9 +153,21 @@ fn summarize(name: &str, args: &Value, details: Option<&Value>, text: &str, has_
 
 /// 원본 `callSessionTool`. `emit_status`는 요약 이벤트를 받는다. 값은 문자열(세부·이미지·오류가 없을 때) 또는 `{text, details, images?, hasError?}`.
 pub async fn call_session_tool(lookup: &ToolLookup, name: &str, args: Value, ctx: &ToolContext, emit_status: &(dyn Fn(Value) + Send + Sync)) -> Result<Value, BridgeFailure> {
+    if name == "eval" {
+        emit_status(json!({"op": name, "error": NESTED_EVAL_ERROR}));
+        return Err(BridgeFailure { message: NESTED_EVAL_ERROR.to_string() });
+    }
+    if ctx.cancel.is_cancelled() {
+        emit_status(json!({"op": name, "error": "Operation aborted"}));
+        return Err(BridgeFailure { message: "Operation aborted".to_string() });
+    }
     let Some(tool) = lookup(name) else {
         return Err(BridgeFailure { message: format!("Unknown tool from js runtime: {name}") });
     };
+    if ctx.cancel.is_cancelled() {
+        emit_status(json!({"op": name, "error": "Operation aborted"}));
+        return Err(BridgeFailure { message: "Operation aborted".to_string() });
+    }
     let args = normalize_args(args);
     let call_id = format!("js-{name}-{}", uuid_like());
     let mut inner = ctx.clone();
@@ -205,4 +270,68 @@ impl BackendResult {
 /// 백엔드 싱크를 만든다(원본 `new OutputSink({spillThreshold: DEFAULT_MAX_BYTES, headBytes, maxColumns, artifact…})`).
 pub fn new_backend_sink(artifacts_dir: Option<std::path::PathBuf>) -> crate::sink::OutputSink {
     crate::sink::OutputSink::new(EVAL_TAIL_BYTES, EVAL_MAX_COLUMNS, artifacts_dir, "eval").with_head_bytes(EVAL_HEAD_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::future::BoxFuture;
+    use gjc_core::{ToolError, ToolResult};
+
+    struct DummyTool(&'static str);
+
+    impl AgentTool for DummyTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn execute<'a>(&'a self, _id: &'a str, _args: Value, _ctx: ToolContext) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+            Box::pin(async { Ok(ToolResult::text("ok")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_eval_call_is_rejected_with_exact_error() {
+        let lookup: ToolLookup = Arc::new(|name| Some(Arc::new(DummyTool(if name == "eval" { "eval" } else { "other" }))));
+        let d = tempfile::tempdir().unwrap();
+        let ctx = ToolContext::new(d.path());
+        let events = Mutex::new(Vec::new());
+        let err = call_session_tool(&lookup, "eval", json!({"cells": []}), &ctx, &|e| events.lock().unwrap().push(e)).await.unwrap_err();
+        assert_eq!(err.message, NESTED_EVAL_ERROR);
+        assert_eq!(events.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn nested_tool_scope_aborts_on_parent_cancel_and_on_close() {
+        let parent = Cancel::new();
+        let scope = NestedToolScope::new("call-1", &parent);
+        assert_eq!(scope.parent_tool_call_id, "call-1");
+        assert!(!scope.is_closed() && !scope.is_cancelled());
+
+        let d = tempfile::tempdir().unwrap();
+        let mut ctx = ToolContext::new(d.path());
+        ctx.cancel = scope.cancel.clone();
+        let lookup: ToolLookup = Arc::new(|_| Some(Arc::new(DummyTool("read"))));
+
+        // 살아 있는 범위에서는 호출이 성공한다.
+        let ok = call_session_tool(&lookup, "read", json!({}), &ctx, &|_| {}).await.unwrap();
+        assert_eq!(ok, json!("ok"));
+
+        // 범위가 닫히면 늦은 중첩 호출은 즉시 중단된다.
+        scope.close();
+        assert!(scope.is_closed() && scope.is_cancelled());
+        let err = call_session_tool(&lookup, "read", json!({}), &ctx, &|_| {}).await.unwrap_err();
+        assert_eq!(err.message, "Operation aborted");
+
+        // 부모 취소가 중첩 범위로 전파된다.
+        let parent2 = Cancel::new();
+        let scope2 = NestedToolScope::new("call-2", &parent2);
+        parent2.cancel();
+        assert!(scope2.is_cancelled());
+    }
 }

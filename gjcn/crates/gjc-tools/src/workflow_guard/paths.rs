@@ -195,9 +195,45 @@ fn is_allowlisted_path(cwd: &Path, scope: Option<&SessionScope>, raw_path: &str,
     matches!(head, "specs" | "plans")
 }
 
+/// 원본 `isAgentWritableGjcSkillPath`:
+/// 프로젝트 스킬(`.gjc/skills/<name>/...`)은 사용자 작성 정의이므로 에이전트 파일 도구가 수정할 수 있다.
+/// `.gjc/skills` 자체와 그 밖의 `.gjc/**`, 그리고 심링크·하드링크로 스킬 루트 밖이나 다른 `.gjc/**`로
+/// 빠지는 경로는 계속 차단한다.
+fn is_agent_writable_gjc_skill_path(cwd: &Path, scope: Option<&SessionScope>, raw_path: &str, segments: &[String]) -> bool {
+    if segments.first().map(String::as_str) != Some(".gjc")
+        || segments.get(1).map(String::as_str) != Some("skills")
+        || segments.len() < 3
+    {
+        return false;
+    }
+    let resolved = resolve_raw_path(cwd, scope, raw_path);
+    if resolved.unknown {
+        return false;
+    }
+    let Some(absolute) = resolved.absolute else { return false };
+    let gjc_root = crate::path::lexical_normalize(cwd).join(".gjc");
+    let real_gjc_root = canonicalize_for_containment(&gjc_root);
+    let real_skills_root = canonicalize_for_containment(&gjc_root.join("skills"));
+    let real_target = canonicalize_for_containment(&absolute);
+    if real_target == real_skills_root || !is_path_within(&real_skills_root, &real_target) {
+        return false;
+    }
+    let real_gjc_skills_dir = real_gjc_root.join("skills");
+    if is_path_within(&real_gjc_root, &real_target)
+        && (real_target == real_gjc_skills_dir || !is_path_within(&real_gjc_skills_dir, &real_target))
+    {
+        return false;
+    }
+    has_unshared_file_target(cwd, scope, raw_path)
+}
+
 /// 원본 `isBlockedGjcPath`.
 fn is_blocked_gjc_path(cwd: &Path, scope: Option<&SessionScope>, raw_path: &str) -> bool {
-    relative_gjc_segments(cwd, scope, raw_path).is_some_and(|s| s.first().map(String::as_str) == Some(".gjc"))
+    let Some(segments) = relative_gjc_segments(cwd, scope, raw_path) else { return false };
+    if segments.first().map(String::as_str) != Some(".gjc") {
+        return false;
+    }
+    !is_agent_writable_gjc_skill_path(cwd, scope, raw_path, &segments)
 }
 
 /// 원본 `hasBlockedGjcTarget`.

@@ -29,13 +29,13 @@ use gjc_core::{AgentTool, ToolContext, ToolError, ToolResult};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
-use crate::hashline::format_match_line;
 use crate::meta::{Direction, ResultBuilder, TruncationOptions};
 use crate::path::{clean_pattern, display_path, expand_path, format_path_relative_to_cwd, has_top_level_comma, lexical_normalize, parse_find_pattern, resolve_path, scope_display};
+use crate::prompt_text::wrap_untrusted_content;
 use crate::trunc::{DEFAULT_MAX_BYTES, truncate_head};
 use crate::truncate::LineIndex;
 use crate::walk::{WalkOpts, clamp_timeout, collect_files, compile_glob};
-use crate::{join_err, seconds_text};
+use crate::{format_match_line, join_err, seconds_text};
 
 const DESCRIPTION: &str = include_str!("../prompts/search.md");
 
@@ -56,7 +56,7 @@ const BINARY_SNIFF_BYTES: usize = 8192;
 /// `search` 도구.
 #[derive(Debug, Default, Clone)]
 pub struct SearchTool {
-    /// 세션의 edit 모드 상태. 없으면 기본(hashline) 표시를 쓴다.
+    /// 세션의 edit 모드 상태. 없으면 기본(줄 번호 없음) 표시를 쓴다.
     pub ctx: Option<std::sync::Arc<crate::edit_mode::EditModeContext>>,
 }
 
@@ -65,7 +65,7 @@ impl SearchTool {
     fn display_mode(&self) -> crate::edit_mode::FileDisplayMode {
         match &self.ctx {
             Some(ctx) => ctx.display(crate::edit_mode::DisplayOptions::default()),
-            None => crate::edit_mode::FileDisplayMode { hash_lines: true, line_numbers: true },
+            None => crate::edit_mode::FileDisplayMode::new(false),
         }
     }
 }
@@ -346,19 +346,44 @@ fn shown_line(raw: &str) -> (String, bool) {
     (format!("{}...", line.get(..cut).unwrap_or("")), true)
 }
 
-fn search_file(path: &Path, re: &Matcher, literal: Option<&[u8]>, multiline: bool, cap: usize) -> Option<FileHits> {
-    let meta = std::fs::metadata(path).ok()?;
+enum FileSearchStop {
+    Cancelled,
+    TimedOut,
+}
+
+fn search_file(
+    path: &Path,
+    re: &Matcher,
+    literal: Option<&[u8]>,
+    multiline: bool,
+    cap: usize,
+    deadline: Option<Instant>,
+    cancel: Option<&gjc_core::Cancel>,
+) -> Result<Option<FileHits>, FileSearchStop> {
+    let check_stop = |n: usize| -> Result<(), FileSearchStop> {
+        if n == 0 || n.is_multiple_of(256) {
+            if cancel.is_some_and(gjc_core::Cancel::is_cancelled) {
+                return Err(FileSearchStop::Cancelled);
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(FileSearchStop::TimedOut);
+            }
+        }
+        Ok(())
+    };
+    check_stop(0)?;
+    let Ok(meta) = std::fs::metadata(path) else { return Ok(None) };
     if meta.len() > MAX_FILE_BYTES {
-        return None;
+        return Ok(None);
     }
-    let data = std::fs::read(path).ok()?;
-    if data.get(..BINARY_SNIFF_BYTES.min(data.len()))?.contains(&0) {
-        return None;
+    let Ok(data) = std::fs::read(path) else { return Ok(None) };
+    if data.get(..BINARY_SNIFF_BYTES.min(data.len())).is_none_or(|head| head.contains(&0)) {
+        return Ok(None);
     }
     if let Some(lit) = literal
         && gjc_hot::find(&data, lit).is_none()
     {
-        return None;
+        return Ok(None);
     }
     let text = String::from_utf8_lossy(&data);
     let bytes = text.as_bytes();
@@ -367,16 +392,26 @@ fn search_file(path: &Path, re: &Matcher, literal: Option<&[u8]>, multiline: boo
     // 일치 항목: `(첫 줄, 끝 줄)`(0부터). 한 줄 패턴이면 둘이 같다.
     let mut found = Blocks::new(cap, multiline);
     let last_line = count.saturating_sub(1);
+    let mut stop_reason: Option<FileSearchStop> = None;
 
     if multiline {
+        let mut iter_count = 0usize;
         re.each_match(&text, |start, end| {
+            iter_count += 1;
+            if let Err(reason) = check_stop(iter_count) {
+                stop_reason = Some(reason);
+                return false;
+            }
             let first = idx.line_of(start).min(last_line);
             let last = idx.line_of(if end > start { end - 1 } else { start }).min(last_line);
             found.push(first, last)
         });
     } else if let Some(lit) = literal {
         let mut off = 0usize;
+        let mut iter_count = 0usize;
         while let Some(p) = bytes.get(off..).and_then(|s| gjc_hot::find(s, lit)) {
+            iter_count += 1;
+            check_stop(iter_count)?;
             let abs = off + p;
             let li = idx.line_of(abs);
             if !found.push(li, li) {
@@ -386,6 +421,7 @@ fn search_file(path: &Path, re: &Matcher, literal: Option<&[u8]>, multiline: boo
         }
     } else {
         for i in 0..count {
+            check_stop(i + 1)?;
             let line = text.get(idx.start(i)..idx.end(i)).unwrap_or("");
             let line = line.strip_suffix('\r').unwrap_or(line);
             if re.is_match(line) && !found.push(i, i) {
@@ -393,11 +429,14 @@ fn search_file(path: &Path, re: &Matcher, literal: Option<&[u8]>, multiline: boo
             }
         }
     }
+    if let Some(reason) = stop_reason {
+        return Err(reason);
+    }
     let total = found.total();
     let capped = found.extra > 0;
     let Blocks { kept: blocks, next_excluded, .. } = found;
     if blocks.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let context_row = |l: usize| {
@@ -422,7 +461,7 @@ fn search_file(path: &Path, re: &Matcher, literal: Option<&[u8]>, multiline: boo
         }
         next_free = after_end;
     }
-    Some(FileHits { rows, match_count: blocks.len(), capped, line_truncated, total })
+    Ok(Some(FileHits { rows, match_count: blocks.len(), capped, line_truncated, total }))
 }
 
 struct Scope {
@@ -465,6 +504,17 @@ fn collect_scope(p: &Params, ctx: &ToolContext, deadline: Instant) -> Result<Sco
     // 있는 경로만: `(원문, 밑 경로, 파일 하나를 가리키는가)`.
     let mut valid: Vec<(String, String, bool)> = Vec::new();
     for raw in &p.paths {
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::new("Operation aborted"));
+        }
+        // 원본 #7892/#7987: 대상마다 남은 시간으로 새 마감 시각을 계산해 다중 경로에서 걸리거나
+        // 만료된 시간 초과가 잘못 분류되지 않게 한다.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            scope.timed_out = true;
+            break;
+        }
+        let target_deadline = Instant::now() + remaining;
         let (base, glob) = parse_find_pattern(raw);
         let base_abs = resolve_path(&ctx.cwd, &base);
         let Ok(meta) = std::fs::metadata(&base_abs) else {
@@ -479,7 +529,7 @@ fn collect_scope(p: &Params, ctx: &ToolContext, deadline: Instant) -> Result<Sco
             return Err(ToolError::new(format!("Path is not a directory: {}", base_abs.display())));
         }
         valid.push((raw.clone(), base.clone(), !meta.is_dir() && matcher.is_none()));
-        let walked = collect_files(&base_abs, matcher.as_ref(), WalkOpts { hidden: true, gitignore: p.gitignore, node_modules: false, want_mtime: false }, deadline, &ctx.cancel, None);
+        let walked = collect_files(&base_abs, matcher.as_ref(), WalkOpts { hidden: true, gitignore: p.gitignore, node_modules: false, want_mtime: false }, target_deadline, &ctx.cancel, None);
         if walked.cancelled {
             return Err(ToolError::new("Operation aborted"));
         }
@@ -495,7 +545,7 @@ fn collect_scope(p: &Params, ctx: &ToolContext, deadline: Instant) -> Result<Sco
             break;
         }
     }
-    if scope.files.is_empty() && scope.missing.len() == p.paths.len() {
+    if !scope.timed_out && scope.files.is_empty() && scope.missing.len() == p.paths.len() {
         return Err(ToolError::new(format!("Path not found: {}", scope.missing.join(", "))));
     }
     // 원본 `resolveSearchPathItems`: 경로 인자가 여럿일 때 모두 파일이면(`exactFilePaths`) 파일마다, 공통 밑 경로가
@@ -538,9 +588,19 @@ struct Outcome {
 }
 
 fn run_search(p: &Params, ctx: &ToolContext, deadline: Instant) -> Result<Outcome, ToolError> {
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::new("Operation aborted"));
+    }
     let multiline = p.pattern.contains('\n') || p.pattern.contains("\\n");
     let re = build_matcher(&p.pattern, p.ignore_case)?;
-    let scope = collect_scope(p, ctx, deadline)?;
+    let mut scope = collect_scope(p, ctx, deadline)?;
+    if ctx.cancel.is_cancelled() {
+        return Err(ToolError::new("Operation aborted"));
+    }
+    if scope.timed_out || Instant::now() >= deadline {
+        scope.timed_out = true;
+        return Ok(Outcome { scope, hits: Vec::new(), limit_reached: false });
+    }
     let literal: Option<&[u8]> = (!p.ignore_case && !multiline && is_literal(&p.pattern)).then_some(p.pattern.as_bytes());
     let cap = if scope.single_file { SINGLE_FILE_MATCHES } else { MULTI_FILE_PER_FILE_MATCHES };
 
@@ -574,8 +634,18 @@ fn run_search(p: &Params, ctx: &ToolContext, deadline: Instant) -> Result<Outcom
                             stop.store(true, Ordering::Relaxed);
                             break;
                         }
-                        if let Some(h) = search_file(path, &re, literal, multiline, cap) {
-                            local.push((i, h));
+                        match search_file(path, &re, literal, multiline, cap, Some(deadline), Some(&ctx.cancel)) {
+                            Ok(Some(h)) => local.push((i, h)),
+                            Ok(None) => {}
+                            Err(FileSearchStop::Cancelled) => {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            Err(FileSearchStop::TimedOut) => {
+                                timed_out.store(true, Ordering::Relaxed);
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
                         }
                     }
                     local
@@ -601,8 +671,10 @@ fn run_search(p: &Params, ctx: &ToolContext, deadline: Instant) -> Result<Outcom
     if ctx.cancel.is_cancelled() {
         return Err(ToolError::new("Operation aborted"));
     }
-    let mut scope = scope;
     scope.timed_out = timed_out.load(Ordering::Relaxed);
+    if scope.timed_out {
+        return Ok(Outcome { scope, hits: Vec::new(), limit_reached: false });
+    }
     // 원본 `aggregate_parallel_results`: 대상마다 파일 순서대로 일치를 상한까지만 내고, 상한에 닿은 뒤의 파일은 버린다.
     // 상한이 파일 중간에 걸리면 그 파일은 남은 수만큼만 다시 모은다(뒤 문맥은 버린 일치 앞에서 멈춘다).
     let mut emitted: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
@@ -619,10 +691,17 @@ fn run_search(p: &Params, ctx: &ToolContext, deadline: Instant) -> Result<Outcom
         *used += keep;
         if keep < h.match_count {
             // 남은 수가 파일별 한도보다 작으므로 원본의 파일별 넘침(`list.length > perFileMatchCap`)은 아니다.
-            *slot = search_file(&scope.files[i], &re, literal, multiline, keep).map(|mut h| {
-                h.capped = false;
-                h
-            });
+            *slot = match search_file(&scope.files[i], &re, literal, multiline, keep, Some(deadline), Some(&ctx.cancel)) {
+                Ok(hit) => hit.map(|mut h| {
+                    h.capped = false;
+                    h
+                }),
+                Err(FileSearchStop::Cancelled) => return Err(ToolError::new("Operation aborted")),
+                Err(FileSearchStop::TimedOut) => {
+                    scope.timed_out = true;
+                    return Ok(Outcome { scope, hits: Vec::new(), limit_reached: false });
+                }
+            };
         }
         limit_reached |= *used >= INTERNAL_TOTAL_CAP;
     }
@@ -635,7 +714,7 @@ fn code_frame_line(is_match: bool, line_number: usize, content: &str, width: usi
     format!("{gutter:>pad$}│{content}", pad = width + 1)
 }
 
-async fn execute_search(args: Value, ctx: ToolContext, hash_lines: bool) -> Result<ToolResult, ToolError> {
+async fn execute_search(args: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
     let params = parse_params(&args)?;
     let (timeout, deadline) = clamp_timeout(params.timeout);
     let cwd = ctx.cwd.clone();
@@ -684,7 +763,7 @@ async fn execute_search(args: Value, ctx: ToolContext, hash_lines: bool) -> Resu
         if !scope.missing.is_empty() {
             details.insert("missingPaths".into(), json!(scope.missing));
         }
-        return Ok(ResultBuilder::new(details).text(crate::hashline::exec::wrap_untrusted_content(&text)).done());
+        return Ok(ResultBuilder::new(details).text(wrap_untrusted_content(&text)).done());
     }
 
     // 파일마다 모델용 줄과 화면용 줄을 만든다(원본 `renderMatchesForFile`).
@@ -708,8 +787,8 @@ async fn execute_search(args: Value, ctx: ToolContext, hash_lines: bool) -> Resu
                 model.push("...".to_string());
                 display.push(format!("{}│...", " ".repeat(width + 1)));
             }
-            // 원본 `formatMatchLine`: hashline 모드면 앵커 접두(`*5th|…`/` 9x}|…`), 아니면 줄 번호 접두(`*5|…`).
-            model.push(format_match_line(*n, line, *is_match, hash_lines));
+            // 원본 `formatMatchLine`: 줄 번호 접두(`*5|…`/` 9|…`).
+            model.push(format_match_line(*n, line, *is_match));
             display.push(code_frame_line(*is_match, *n, line, width));
             last = Some(*n);
         }
@@ -807,7 +886,7 @@ async fn execute_search(args: Value, ctx: ToolContext, hash_lines: bool) -> Resu
         details.insert("linesTruncated".into(), json!(true));
     }
     // 줄 상한·절단 안내는 마무리 단계가 메타에서 만들어 닫는 울타리 뒤에 붙인다(원본 `.limits({ columnMax })`·`.truncation(…)`).
-    let mut builder = ResultBuilder::new(details).text(crate::hashline::exec::wrap_untrusted_content(&truncation.content));
+    let mut builder = ResultBuilder::new(details).text(wrap_untrusted_content(&truncation.content));
     if line_truncated {
         builder = builder.column_truncated(MAX_COLUMN);
     }
@@ -829,7 +908,7 @@ impl AgentTool for SearchTool {
     }
 
     fn execute<'a>(&'a self, _tool_call_id: &'a str, args: Value, ctx: ToolContext) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
-        Box::pin(execute_search(args, ctx, self.display_mode().hash_lines))
+        Box::pin(execute_search(args, ctx))
     }
 }
 
@@ -849,9 +928,9 @@ mod tests {
         SearchTool::default().execute("t", args, ToolContext::new(d)).await
     }
 
-    /// 앵커 접두 한 줄.
+    /// 줄 번호 접두 한 줄.
     fn m(n: usize, line: &str, is_match: bool) -> String {
-        format_match_line(n, line, is_match, true)
+        format_match_line(n, line, is_match)
     }
 
     fn put(d: &Path, rel: &str, body: &str) {
@@ -1083,7 +1162,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn edit_모드가_앵커_접두와_설명을_정한다() {
+    async fn edit_모드와_설정이_설명을_정하고_출력은_줄번호_접두를_쓴다() {
         use crate::edit_mode::{EditModeContext, EditSettings};
         let d = tempfile::tempdir().unwrap();
         put(d.path(), "a.txt", "alpha\nbeta\n");
@@ -1096,8 +1175,38 @@ mod tests {
         assert!(plain.contains("*2|beta"), "{plain}");
         assert!(!tool.description().contains("anchor-prefixed") && !tool.description().contains("line-number-prefixed"));
         ctx.set_model(Some("zai/glm-4.6".into()));
-        let anchored = unwrapped(&run(&tool, d.path()).await.unwrap());
-        assert!(anchored.contains(&format!("*2{}|beta", crate::hashline::compute_line_hash("beta"))), "{anchored}");
-        assert!(tool.description().contains("Text output is anchor-prefixed"));
+        let glm_out = unwrapped(&run(&tool, d.path()).await.unwrap());
+        assert!(glm_out.contains("*2|beta"), "{glm_out}");
+        assert!(!tool.description().contains("anchor-prefixed"));
+        let ln_ctx = EditModeContext::new(EditSettings { read_line_numbers: true, ..EditSettings::default() }, None);
+        let ln_tool = SearchTool { ctx: Some(ln_ctx) };
+        assert!(ln_tool.description().contains("Text output is line-number-prefixed"));
+    }
+
+    #[tokio::test]
+    async fn multi_path_search_and_deadline_timeout_classification() {
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), "a/one.rs", "target_alpha\n");
+        put(d.path(), "b/two.rs", "target_beta\n");
+        put(d.path(), "c/three.rs", "target_gamma\n");
+        // 다중 경로(디렉터리·파일 혼합)는 걸리지 않고 모든 대상을 찾는다 (#7892).
+        let r = search(d.path(), json!({"pattern": "target_", "paths": ["a", "b/two.rs", "c"]})).await.unwrap();
+        let body = unwrapped(&r);
+        assert!(body.contains("target_alpha") && body.contains("target_beta") && body.contains("target_gamma"), "{body}");
+
+        // 만료된 마감은 사용자 취소가 아니면 시간 초과로 분류된다 (#7987).
+        let params = parse_params(&json!({"pattern": "target_", "paths": ["a", "b", "c"], "timeout": 0.5})).unwrap();
+        let ctx = ToolContext::new(d.path());
+        let expired = Instant::now() - std::time::Duration::from_millis(1);
+        let out = run_search(&params, &ctx, expired).unwrap();
+        assert!(out.scope.timed_out);
+        let msg = format!("Search timed out after {}s; increase timeout or narrow paths/pattern", seconds_text(0.5));
+        assert_eq!(msg, "Search timed out after 0.5s; increase timeout or narrow paths/pattern");
+
+        // 사용자 취소가 함께 걸렸으면 시간 초과가 아니라 Operation aborted여야 한다.
+        let cancelled_ctx = ToolContext::new(d.path());
+        cancelled_ctx.cancel.cancel();
+        let err = run_search(&params, &cancelled_ctx, expired).err().expect("cancelled search must error");
+        assert_eq!(err.0, "Operation aborted");
     }
 }

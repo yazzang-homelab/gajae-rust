@@ -903,3 +903,50 @@ fn 보조_판정() {
     assert_eq!(state::iso_ms("2026-11-20T00:00:00.000Z"), Some(1_795_132_800_000));
     assert!(state::iso_ms("not a date").is_none());
 }
+
+#[test]
+fn gjc_skills_하위는_허용하되_루트·이탈_심링크·하드링크는_차단한다() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    fs::create_dir_all(cwd.join(".gjc/skills/my-skill")).unwrap();
+    fs::create_dir_all(cwd.join(".gjc/state")).unwrap();
+    fs::write(cwd.join(".gjc/state/secret.json"), "{}").unwrap();
+
+    // 정상 프로젝트 스킬 경로는 계획 중이 아닐 때 쓰기 허용.
+    let ok = decide(cwd, "write", json!({"path": ".gjc/skills/my-skill/SKILL.md", "content": "---\ndescription: x\n---\n"}));
+    assert!(!ok.blocked, "{ok:?}");
+    assert!(assert_raw_paths_allowed(cwd, None, None, None, &[".gjc/skills/my-skill/SKILL.md".into()], false).is_ok());
+
+    // `.gjc/skills` 자체와 `..` 우회는 차단.
+    assert!(decide(cwd, "write", json!({"path": ".gjc/skills", "content": "x"})).blocked);
+    assert!(decide(cwd, "write", json!({"path": ".gjc/skills/../state/secret.json", "content": "x"})).blocked);
+
+    // 심링크로 `.gjc/state`로 빠져나가는 스킬 경로는 차단.
+    std::os::unix::fs::symlink(cwd.join(".gjc/state"), cwd.join(".gjc/skills/escape")).unwrap();
+    assert!(decide(cwd, "write", json!({"path": ".gjc/skills/escape/secret.json", "content": "x"})).blocked);
+
+    // 하드링크로 상태 파일과 공유된 스킬 파일은 차단.
+    fs::hard_link(cwd.join(".gjc/state/secret.json"), cwd.join(".gjc/skills/my-skill/linked.md")).unwrap();
+    assert!(decide(cwd, "write", json!({"path": ".gjc/skills/my-skill/linked.md", "content": "x"})).blocked);
+}
+
+#[test]
+fn node_preload_플래그와_따옴표_글롭_리터럴을_구분한다() {
+    // `--import`, `--loader`, `--preload`, 따옴표로 쪼갠 `--im'port'=x`, 모델링되지 않은 옵션 뒤 `--` 이후 `-r` 모두 차단.
+    for cmd in [
+        "node --import ./hook.mjs -e '1+1'",
+        "node --im'port'=./hook.mjs -e '1+1'",
+        "bun --preload ./hook.ts -e '1+1'",
+        "node --loader ./hook.mjs app.js",
+        "node -r./hook.js app.js",
+        "node --conditions -- -r ./hook.js",
+        "node [a-z]* -- -r ./hook.js",
+    ] {
+        let t = super::extract_bash_targets(&json!({"command": cmd}));
+        assert!(t.explicit_mutation && t.unknown, "must fail closed: {cmd} -> {t:?}");
+    }
+
+    // 따옴표 안의 글롭 문자는 리터럴이므로(#7859) `--` 뒤의 프로그램 인자 `--require="[a-z]"`를 프리로드로 오탐하지 않는다.
+    let quoted_literal = super::extract_bash_targets(&json!({"command": "node \"[a-z]\" -- --require=\"[a-z]\""}));
+    assert!(!quoted_literal.explicit_mutation && !quoted_literal.unknown, "{quoted_literal:?}");
+}

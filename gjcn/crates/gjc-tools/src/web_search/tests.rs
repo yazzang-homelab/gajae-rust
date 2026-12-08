@@ -60,3 +60,115 @@ fn 상태_글은_꼬리_2000자만_남긴다() {
     let framed = frame_status(&long);
     assert_eq!(framed, format!("<untrusted-content>\n{}\n</untrusted-content>", "가".repeat(2000)));
 }
+
+#[test]
+fn keenable_is_configurable_keyless_and_labeled() {
+    assert_eq!(label_of("keenable"), "Keenable");
+    let s = SearchSettings { preferred: "keenable".into(), ..SearchSettings::default() };
+    assert_eq!(ids(&resolve_chain(&s, None)), ["keenable", "duckduckgo"]);
+    let s = SearchSettings { fallback: vec!["keenable".into()], ..SearchSettings::default() };
+    assert_eq!(ids(&resolve_chain(&s, None)), ["keenable", "duckduckgo"]);
+}
+
+#[test]
+fn gemini_drops_antigravity_and_gemini_cli_and_codex_model_prefs_updated() {
+    assert_eq!(providers::CODEX_DEFAULT_MODEL_PREFERENCES, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"]);
+    // google-antigravity and google-gemini-cli are no longer mapped to gemini web search.
+    let ag = model("google-antigravity", "gemini-2.5-flash", "google-gemini-cli", "https://daily-cloudcode-pa.googleapis.com", Some("k"));
+    assert_eq!(ids(&resolve_chain(&SearchSettings::default(), Some(&ag))), ["duckduckgo"]);
+    let gcli = model("google-gemini-cli", "gemini-2.5-flash", "google-gemini-cli", "https://cloudcode-pa.googleapis.com", Some("k"));
+    assert_eq!(ids(&resolve_chain(&SearchSettings::default(), Some(&gcli))), ["duckduckgo"]);
+    // Standard Generative Language google model still resolves to gemini via active context credentials.
+    let gl = model("google", "gemini-2.5-flash", "google-generative-ai", "https://generativelanguage.googleapis.com", Some("k"));
+    assert_eq!(ids(&resolve_chain(&SearchSettings::default(), Some(&gl))), ["gemini", "duckduckgo"]);
+}
+
+#[test]
+fn keenable_request_body_validation_and_bound_error_message() {
+    let now_ms = 1_700_000_000_000i64; // 2023-11-14T22:13:20.000Z
+    let body = providers::build_keenable_request_body("rust", Some(25.0), Some("week"), now_ms);
+    assert_eq!(body, json!({"query": "rust", "max_results": 25, "published_after": "2023-11-07T22:13:20.000Z"}));
+    let clamped = providers::build_keenable_request_body("rust", Some(200.0), None, now_ms);
+    assert_eq!(clamped, json!({"query": "rust", "max_results": 50}));
+
+    // Empty results array is a valid no-hit response.
+    assert!(providers::parse_keenable_response(&json!({"results": []}), 10).unwrap().is_empty());
+    // Non-empty results with zero usable URLs must fail as 502 malformed response (#7849).
+    let err = providers::parse_keenable_response(&json!({"results": [{"title": "missing url"}, {"url": ""}]}), 10).unwrap_err();
+    assert_eq!(err.status, Some(502));
+    assert!(err.message.contains("no result has a URL"), "{}", err.message);
+    // Non-array results / non-object body rejected.
+    assert_eq!(providers::parse_keenable_response(&json!({"results": "bad"}), 10).unwrap_err().status, Some(502));
+    assert_eq!(providers::parse_keenable_response(&json!([]), 10).unwrap_err().status, Some(502));
+    // Valid rows map title fallback, collapsed snippet, and published_at.
+    let rows = providers::parse_keenable_response(
+        &json!({"results": [
+            {"title": "  Hello  ", "url": "https://example.com/a", "snippet": "one\n\t two", "published_at": "2024-01-02T00:00:00Z"},
+            {"url": "https://example.com/b"}
+        ]}),
+        10,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].title, "Hello");
+    assert_eq!(rows[0].snippet.as_deref(), Some("one two"));
+    assert_eq!(rows[0].published_date.as_deref(), Some("2024-01-02T00:00:00Z"));
+    assert_eq!(rows[1].title, "https://example.com/b");
+
+    // bound_error_message collapses control/format chars and caps to 200 UTF-16 code units.
+    assert_eq!(providers::bound_error_message("bad\x00\u{200b}\n\t  input"), "bad input");
+    let bounded = providers::bound_error_message(&"a".repeat(250));
+    assert_eq!(bounded.chars().count(), 200);
+    assert!(bounded.ends_with('…'));
+}
+
+#[tokio::test]
+async fn keenable_http_keyless_and_keyed_endpoints_and_headers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            captured.push(req);
+            let body = r#"{"results":[{"title":"Doc","url":"https://keenable.example/1","snippet":"ok"}]}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+        captured
+    });
+
+    let p = SearchParams {
+        query: "test query".into(),
+        limit: Some(5.0),
+        recency: None,
+        system_prompt: "",
+        max_output_tokens: None,
+        num_search_results: None,
+        temperature: None,
+        hard_timeout_ms: Some(5_000),
+        model: None,
+        cancel: gjc_core::Cancel::new(),
+    };
+    let keyed_url = format!("http://{addr}/v1/search");
+    let pub_url = format!("http://{addr}/v1/search/public");
+
+    let r_pub = providers::keenable_at(&p, None, &keyed_url, &pub_url).await.unwrap();
+    assert_eq!(r_pub.provider, "keenable");
+    assert_eq!(r_pub.auth_mode, None);
+    assert_eq!(r_pub.sources.len(), 1);
+
+    let r_key = providers::keenable_at(&p, Some("secret-k".into()), &keyed_url, &pub_url).await.unwrap();
+    assert_eq!(r_key.auth_mode.as_deref(), Some("api_key"));
+
+    let reqs = server.await.unwrap();
+    assert!(reqs[0].starts_with("POST /v1/search/public HTTP/1.1"), "{}", reqs[0]);
+    assert!(reqs[0].to_ascii_lowercase().contains("x-keenable-title: gajae-code"), "{}", reqs[0]);
+    assert!(!reqs[0].to_ascii_lowercase().contains("x-api-key:"), "{}", reqs[0]);
+    assert!(reqs[1].starts_with("POST /v1/search HTTP/1.1"), "{}", reqs[1]);
+    assert!(reqs[1].to_ascii_lowercase().contains("x-api-key: secret-k"), "{}", reqs[1]);
+}

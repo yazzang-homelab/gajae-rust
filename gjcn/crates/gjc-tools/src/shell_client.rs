@@ -34,6 +34,8 @@ struct Inner {
     token: String,
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
+    /// 원본 `#runAborted` (#8102/#7988): 호스트가 중단을 요청한 실행은 빠져나간 세션을 해제하지 않는다.
+    run_aborted: AtomicBool,
     terminal: AtomicBool,
     closed: AtomicBool,
     supervisor_pid: Mutex<Option<u32>>,
@@ -130,6 +132,7 @@ impl ShellClient {
             token: token.clone(),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            run_aborted: AtomicBool::new(false),
             terminal: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             supervisor_pid: Mutex::new(None),
@@ -165,12 +168,12 @@ impl ShellClient {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    if !handle_line(&inner, &ready_tx, &line) {
+                    if !handle_line(&inner, &ready_tx, &line).await {
                         terminate_worker(&inner);
                         break;
                     }
                 }
-                // 표준 출력이 닫혔다: 감시자가 끝났다(원본 `close` 이벤트의 `#handleExit`).
+                // 표준 출력이 닫혔다: 감시자가 끝났다(원본 `close` 이벤트의 `#handleExit`, #7773).
                 let status = child.wait().await;
                 inner.closed.store(true, Ordering::SeqCst);
                 let (code, signal) = status.as_ref().map(|s| (s.code(), s.signal())).unwrap_or((None, None));
@@ -179,12 +182,23 @@ impl ShellClient {
                     pending.iter().find_map(|(id, p)| matches!(p, Pending::Run { .. }).then_some(*id))
                 };
                 let result_signal = signal.and_then(signal_name_of).or_else(|| active.and_then(|_| signal_from_exit_code(code)));
-                if let (Some(name), Some(id)) = (result_signal, active)
+                let message = worker_exit_error(code, signal, &lock(&inner.stderr));
+                if let (Some(name), Some(id)) = (result_signal, active) {
+                    if let Some(Pending::Run { done, .. }) = lock(&inner.pending).remove(&id) {
+                        let _ = done.send(Ok(ResultWire {
+                            exit_code: signal_number(name).map(|n| 128 + n),
+                            cancelled: false,
+                            timed_out: false,
+                            minimized: None,
+                            signal: Some(name.to_string()),
+                        }));
+                    }
+                } else if let Some(id) = active
                     && let Some(Pending::Run { done, .. }) = lock(&inner.pending).remove(&id)
                 {
-                    let _ = done.send(Ok(ResultWire { exit_code: signal_number(name).map(|n| 128 + n), cancelled: false, timed_out: false, minimized: None, signal: Some(name.to_string()) }));
+                    // #7773: 실행 중이던 run을 먼저 꺼내 오류로 정리한 뒤 나머지 보류 요청을 마무리한다.
+                    let _ = done.send(Err(message.clone()));
                 }
-                let message = worker_exit_error(code, signal, &lock(&inner.stderr));
                 let _ = ready_tx.send_if_modified(|v| {
                     if v.is_none() {
                         *v = Some(Err(message.clone()));
@@ -261,6 +275,7 @@ impl ShellClient {
                 let id = client.inner.next_id.fetch_add(1, Ordering::SeqCst);
                 let (inner_tx, inner_rx) = oneshot::channel();
                 lock(&client.inner.pending).insert(id, Pending::Run { chunks: chunk_tx, done: inner_tx });
+                client.inner.run_aborted.store(false, Ordering::SeqCst);
                 active.store(true, Ordering::SeqCst);
                 let token = client.inner.token.clone();
                 if let Err(e) = client.send(&Request::Run { token, id, options }).await {
@@ -278,26 +293,33 @@ impl ShellClient {
         RunHandle { chunks: chunk_rx, result: done_rx, cancelled, wake, active, dispatched, client }
     }
 
-    async fn request_void(&self, make: impl FnOnce(String, u64) -> Request) -> Result<(), String> {
+    async fn dispatch_void(&self, make: impl FnOnce(String, u64) -> Request) -> Result<oneshot::Receiver<Result<(), String>>, String> {
+        let (tx, rx) = oneshot::channel();
         if self.inner.exited.borrow().to_owned() {
-            return Ok(());
+            let _ = tx.send(Ok(()));
+            return Ok(rx);
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
         lock(&self.inner.pending).insert(id, Pending::Void(tx));
         if let Err(e) = self.send(&make(self.inner.token.clone(), id)).await {
             lock(&self.inner.pending).remove(&id);
             return Err(e.to_string());
         }
+        Ok(rx)
+    }
+
+    async fn request_void(&self, make: impl FnOnce(String, u64) -> Request) -> Result<(), String> {
+        let rx = self.dispatch_void(make).await?;
         rx.await.unwrap_or_else(|_| Err("Isolated shell worker dropped the request.".into()))
     }
 
-    /// 도는 명령을 멈춘다. 끝난 세션은 다시 쓸 수 있게 남는다.
+    /// 도는 명령을 멈춘다(#7988): abort 응답은 앞마당 명령 뒤에 묶일 수 있으므로 확인을 기다리지 않고 바로 보낸다.
     pub async fn abort(&self) {
         if self.inner.closed.load(Ordering::SeqCst) {
             return;
         }
-        let _ = self.request_void(|token, id| Request::Abort { token, id }).await;
+        self.inner.run_aborted.store(true, Ordering::SeqCst);
+        let _ = self.dispatch_void(|token, id| Request::Abort { token, id }).await;
     }
 
     /// 닫는다: 점잖은 close를 시도하고(원본 1초), 사슬이 끝나길 1초 기다린 뒤 남은 것을 죽인다.
@@ -328,7 +350,7 @@ fn take_pending(inner: &Inner, id: u64) -> Option<Pending> {
 }
 
 /// 프로토콜 한 줄을 처리한다. `false`면 사슬이 잘못된 출력을 냈으니 죽여야 한다(원본 `#handleLine`).
-fn handle_line(inner: &Inner, ready: &watch::Sender<Option<Result<(), String>>>, line: &str) -> bool {
+async fn handle_line(inner: &Inner, ready: &watch::Sender<Option<Result<(), String>>>, line: &str) -> bool {
     let Ok(response) = serde_json::from_str::<Response>(line) else {
         inner.terminal(&format!("Isolated shell worker emitted invalid protocol output: {line}"));
         return false;
@@ -369,6 +391,15 @@ fn handle_line(inner: &Inner, ready: &watch::Sender<Option<Result<(), String>>>,
                 if let Some(signal) = &result.signal {
                     inner.closed.store(true, Ordering::SeqCst);
                     inner.terminal(&format!("Isolated shell worker retired after {signal}."));
+                } else if !result.cancelled && !result.timed_out && !inner.run_aborted.load(Ordering::SeqCst) && !inner.closed.load(Ordering::SeqCst) {
+                    // 원본 #8102: 정상 종료된 명령이 빠져나간 세션은 더 이상 셸 소유가 아니다.
+                    // 결과를 풀기 전에 `release`를 먼저 써서 뒤이은 `run`보다 앞서 처리되게 한다.
+                    let release = Request::Release { token: inner.token.clone(), processes: None };
+                    let mut guard = inner.stdin.lock().await;
+                    if let Some(stdin) = guard.as_mut() {
+                        let _ = stdin.write_all(format!("{}\n", serde_json::to_string(&release).unwrap_or_default()).as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    }
                 }
                 let _ = done.send(Ok(result));
             }

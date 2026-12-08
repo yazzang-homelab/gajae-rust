@@ -16,8 +16,7 @@ use gjc_core::{AgentTool, PendingAction, Reminder, SessionScope, ToolContext, To
 use serde_json::{Map, Value, json};
 
 use crate::ast_scope::{FileRecorder, Section, Target, cap_parse_errors, code_frame_line, format_grouped_files, format_parse_errors, format_result_path, rebase_path, resolve_scope};
-use crate::edit_mode::{DisplayOptions, EditModeContext};
-use crate::hashline::{HL_BODY_SEP, compute_line_hash};
+use crate::edit_mode::EditModeContext;
 use crate::join_err;
 use crate::local::{enforce_plan_write, resolve_plan_path};
 use crate::meta::ResultBuilder;
@@ -30,13 +29,13 @@ const OUTSIDE_ROOT_MESSAGE: &str = "AST edit target resolves outside its root";
 #[derive(Default)]
 pub struct AstEditTool {
     enabled: bool,
-    ctx: Option<Arc<EditModeContext>>,
+    _ctx: Option<Arc<EditModeContext>>,
 }
 
 impl AstEditTool {
     /// `enabled`는 `astEdit.enabled` 설정.
     pub fn new(enabled: bool, ctx: Option<Arc<EditModeContext>>) -> Self {
-        Self { enabled, ctx }
+        Self { enabled, _ctx: ctx }
     }
 }
 
@@ -115,7 +114,7 @@ fn outside_reference_root(cwd: &Path, candidates: &[String], files: bool, direct
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 // 이름 끝 공백이 `trim()`으로 달라지는 없는 이름은 다른 항목을 고를 수 있어 막는다.
-                if directories && lexical_str != crate::hashline::js_trim(&lexical_str) {
+                if directories && lexical_str != crate::js_trim(&lexical_str) {
                     return Ok(Some(lexical_str));
                 }
                 continue;
@@ -277,7 +276,7 @@ fn apply_preview(sh: &Shared) -> Result<ToolResult, ToolError> {
     Ok(ResultBuilder::new(details).text(text).done())
 }
 
-async fn execute_edit(args: Value, ctx: ToolContext, hash_lines: bool) -> Result<ToolResult, ToolError> {
+async fn execute_edit(args: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
     let ops_raw = args.get("ops").and_then(Value::as_array).ok_or_else(|| ToolError::new("Missing required parameter: ops"))?;
     let mut ops: Vec<(String, String)> = Vec::new();
     for (index, entry) in ops_raw.iter().enumerate() {
@@ -353,15 +352,9 @@ async fn execute_edit(args: Value, ctx: ToolContext, hash_lines: bool) -> Result
         for c in changes {
             let before = clip_120(c.before.split('\n').next().unwrap_or(""));
             let after = clip_120(c.after.split('\n').next().unwrap_or(""));
-            let before_first = c.before.split('\n').next().unwrap_or("");
-            let after_first = c.after.split('\n').next().unwrap_or("");
-            let (before_ref, after_ref, sep) = if hash_lines {
-                (format!("{}{}", c.start_line, compute_line_hash(before_first)), format!("{}{}", c.start_line, compute_line_hash(after_first)), HL_BODY_SEP.to_string())
-            } else {
-                (format!("{}:{}", c.start_line, c.start_column), format!("{}:{}", c.start_line, c.start_column), " ".to_string())
-            };
-            model.push(format!("-{before_ref}{sep}{before}"));
-            model.push(format!("+{after_ref}{sep}{after}"));
+            let location = format!("{}:{}", c.start_line, c.start_column);
+            model.push(format!("-{location} {before}"));
+            model.push(format!("+{location} {after}"));
             display.push(code_frame_line("-", c.start_line as usize, &before, width));
             display.push(code_frame_line("+", c.start_line as usize, &after, width));
         }
@@ -453,11 +446,7 @@ impl AgentTool for AstEditTool {
             if !self.enabled {
                 return Err(ToolError::new("Tool \"ast_edit\" failed to load"));
             }
-            let hash_lines = match &self.ctx {
-                Some(c) => c.display(DisplayOptions::default()).hash_lines,
-                None => true,
-            };
-            execute_edit(args, ctx, hash_lines).await
+            execute_edit(args, ctx).await
         })
     }
 }
@@ -485,7 +474,7 @@ mod tests {
         let (dir, ctx) = tree();
         let tool = AstEditTool::new(true, None);
         let r = tool.execute("c1", json!({"ops": [{"pat": "foo($A)", "out": "bar($A)"}], "paths": ["a.ts"]}), ctx.clone()).await.expect("미리보기");
-        assert_eq!(text_of(&r), "<untrusted-content>\n-2rt|foo(3)\n+2yr|bar(3)\n</untrusted-content>");
+        assert_eq!(text_of(&r), "<untrusted-content>\n-2:11 foo(3)\n+2:11 bar(3)\n</untrusted-content>");
         assert!(std::fs::read_to_string(dir.path().join("a.ts")).unwrap().contains("foo(3)"));
         let scope = ctx.scope.as_ref().unwrap();
         let pending = scope.pending_action().expect("대기 동작");
@@ -529,9 +518,9 @@ mod tests {
         let tool = AstGrepTool::new(true, None);
         let r = tool.execute("c", json!({"pat": "foo($A)", "paths": ["a.ts"]}), ctx.clone()).await.expect("검색");
         let t = text_of(&r);
-        assert_eq!(t, "<untrusted-content>\n*2rt|foo(3)\n  meta: A=3\n</untrusted-content>");
+        assert_eq!(t, "<untrusted-content>\n*2|foo(3)\n  meta: A=3\n</untrusted-content>");
         let multi = tool.execute("c", json!({"pat": "foo($$$A)", "paths": ["a.ts"]}), ctx.clone()).await.expect("검색");
-        assert!(text_of(&multi).contains("*1ya|foo(1, 2)\n  meta: A=[1, ,, 2]"), "{}", text_of(&multi));
+        assert!(text_of(&multi).contains("*1|foo(1, 2)\n  meta: A=[1, ,, 2]"), "{}", text_of(&multi));
         let none = tool.execute("c", json!({"pat": "zzz($A)", "paths": ["a.ts"]}), ctx.clone()).await.expect("검색");
         assert_eq!(text_of(&none), "<untrusted-content>\nNo matches found\n</untrusted-content>");
         let err = tool.execute("c", json!({"pat": "foo($A)", "paths": ["a.ts"], "skip": -1}), ctx).await.unwrap_err();

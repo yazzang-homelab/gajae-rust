@@ -1,7 +1,7 @@
 //! 내장 셸 프로세스 사슬의 감시자(guardian)와 감독자(supervisor). 원본 `exec/bash-shell-guardian.ts`·`bash-shell-supervisor.ts`의 Linux 경로.
 //! 실행기(runtime)는 `shell_worker::runtime_main`이다. 프로토콜과 사슬의 까닭은 `shell_worker`의 머리말을 본다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -17,8 +17,11 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::shell_worker::{
-    MAX_PENDING_LEDGER_ATTEMPTS, MAX_RECORD_BYTES, Request, Response, ResultWire, RUNTIME_ARG, SUPERVISOR_ARG, enable_child_subreaper, install_noop_fatal_handlers,
-    random_hex, reap_adopted_zombies, reap_subreaper_children, sign_ledger, signal_from_exit_code, signal_name_of, signal_number, worker_exe, hex,
+    MAX_PENDING_LEDGER_ATTEMPTS, MAX_RECORD_BYTES, RUNTIME_ARG, ReleasedProcess, Request, Response, ResultWire,
+    SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS, SUPERVISOR_ARG, enable_child_subreaper, find_spared_sdk_broker_pids, hex,
+    install_noop_fatal_handlers, process_subtree, random_hex, read_published_sdk_broker, reap_adopted_zombies,
+    reap_subreaper_children, select_released_pids, session_id_of, sign_ledger, signal_from_exit_code, signal_name_of,
+    signal_number, signal_owned_process_alone, worker_exe,
 };
 
 /// 소유 장부 한 줄(원본 `OwnershipRecord`).
@@ -61,6 +64,7 @@ struct SupervisorState {
     token: Option<String>,
     pending_runs: Vec<u64>,
     ledger_path: Option<String>,
+    released_processes: Vec<ReleasedProcess>,
 }
 
 pub async fn supervisor_main() -> u8 {
@@ -96,7 +100,11 @@ pub async fn supervisor_main() -> u8 {
                     Err(_) => continue,
                 };
                 let request_token = match &request {
-                    Request::Init { token, .. } | Request::Run { token, .. } | Request::Abort { token, .. } | Request::Close { token, .. } => token.clone(),
+                    Request::Init { token, .. }
+                    | Request::Run { token, .. }
+                    | Request::Abort { token, .. }
+                    | Request::Close { token, .. }
+                    | Request::Release { token, .. } => token.clone(),
                 };
                 {
                     let mut st = lock(&state);
@@ -104,6 +112,11 @@ pub async fn supervisor_main() -> u8 {
                         st.token = Some(request_token.clone());
                     }
                     if st.token.as_deref() != Some(request_token.as_str()) {
+                        continue;
+                    }
+                    if let Request::Release { processes, .. } = &request {
+                        // 감시자가 고정한 해제 목록만 보관하고 실행기에는 보내지 않는다(#8102).
+                        st.released_processes = processes.clone().unwrap_or_default();
                         continue;
                     }
                     if let Request::Run { id, .. } = &request {
@@ -210,8 +223,9 @@ pub async fn supervisor_main() -> u8 {
         Err(_) => (None, None),
     };
     let result_signal = signal.and_then(signal_name_of).or_else(|| signal_from_exit_code(code));
+    let released = lock(&state).released_processes.clone();
     if code == Some(0) && result_signal.is_none() {
-        reap_subreaper_children().await;
+        reap_subreaper_children(&released).await;
         return 0;
     }
     let (token, active) = {
@@ -226,7 +240,7 @@ pub async fn supervisor_main() -> u8 {
     }
     let what = result_signal.map_or_else(|| format!("code {}", code.map_or("unknown".to_string(), |c| c.to_string())), str::to_string);
     write_stdout_line(&serde_json::to_string(&Response::Retiring { token, message: format!("Shell runtime exited with {what}.") }).unwrap_or_default());
-    reap_subreaper_children().await;
+    reap_subreaper_children(&released).await;
     1
 }
 
@@ -250,7 +264,7 @@ fn retain_owned(owned: &mut HashMap<String, Process>, process: Process) {
 }
 
 struct Ledger {
-    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
     token: String,
     buffer: String,
     offset: u64,
@@ -262,7 +276,7 @@ impl Ledger {
     /// 장부의 새 줄을 읽어 인증하고 소유 프로세스에 보탠다. 추적이 깨졌으면 `false`(원본 `scanOwnership`).
     fn scan(&mut self, owned: &mut HashMap<String, Process>) -> bool {
         use std::io::{Read as _, Seek as _, SeekFrom};
-        let Ok(mut file) = std::fs::File::open(&self.path) else { return false };
+        let Some(file) = self.file.as_mut() else { return false };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
             return false;
         }
@@ -300,6 +314,15 @@ impl Ledger {
     }
 
     fn authenticate(&self, line: &str) -> Auth {
+        self.authenticate_with(line, Process::from_pid, Process::observe)
+    }
+
+    fn authenticate_with(
+        &self,
+        line: &str,
+        from_pid: impl Fn(i32) -> Option<Process>,
+        observe: impl Fn(i32) -> ProcessObservation,
+    ) -> Auth {
         let Ok(record) = serde_json::from_str::<LedgerRecord>(line) else { return Auth::Settled };
         if record.pid <= 0 {
             return Auth::Settled;
@@ -312,10 +335,15 @@ impl Ledger {
         if !ok {
             return Auth::Settled;
         }
-        match Process::from_pid(record.pid) {
+        match from_pid(record.pid) {
             Some(process) if process.incarnation() == record.incarnation => Auth::Owned(process),
-            // from_pid는 죽음과 조회 불가를 구분하지 못한다. 확인된 부재나 다른 incarnation만 기록을 끝낸다.
-            None if matches!(Process::observe(record.pid), ProcessObservation::Unknown { .. }) => Auth::Pending,
+            // from_pid는 죽음과 권한 거부/조회 불가를 구분하지 못한다(#7998).
+            // 확인된 부재나 다른 incarnation만 끝내고, 조회 불가나 같은 incarnation이 살아 있으면 보류한다.
+            None => match observe(record.pid) {
+                ProcessObservation::Unknown { .. } => Auth::Pending,
+                ProcessObservation::Present { incarnation } if incarnation == record.incarnation => Auth::Pending,
+                _ => Auth::Settled,
+            },
             _ => Auth::Settled,
         }
     }
@@ -333,11 +361,12 @@ pub async fn guardian_main() -> u8 {
     }
     let ledger_path = std::env::temp_dir().join(format!("gjc-shell-ownership-{}.jsonl", random_hex(16)));
     let token = random_hex(16);
-    if std::fs::OpenOptions::new().create_new(true).append(true).mode(0o600).open(&ledger_path).is_err() {
+    let Ok(ledger_file) = std::fs::OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&ledger_path) else {
         return 1;
-    }
-    let ledger = Arc::new(Mutex::new(Ledger { path: ledger_path.clone(), token: token.clone(), buffer: String::new(), offset: 0, pending_lines: Vec::new(), attempts: HashMap::new() }));
+    };
+    let ledger = Arc::new(Mutex::new(Ledger { file: Some(ledger_file), token: token.clone(), buffer: String::new(), offset: 0, pending_lines: Vec::new(), attempts: HashMap::new() }));
     let owned: Arc<Mutex<HashMap<String, Process>>> = Arc::default();
+    let released_processes: Arc<Mutex<HashMap<String, ReleasedProcess>>> = Arc::default();
 
     let Ok(exe) = worker_exe() else { return 1 };
     let mut command = Command::new(exe);
@@ -354,17 +383,73 @@ pub async fn guardian_main() -> u8 {
     let supervisor_pid = supervisor.id();
     let Some(supervisor_stdin) = supervisor.stdin.take() else { return 1 };
     let supervisor_stdin: Arc<AsyncMutex<Option<ChildStdin>>> = Arc::new(AsyncMutex::new(Some(supervisor_stdin)));
+    let cleaning = Arc::new(AsyncMutex::new(false));
+    let supervisor_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // 표준 입력 → 감독자(init에 장부 경로와 서명 키를 얹는다)
+    let retain_guardian_descendants = |owned: &Arc<Mutex<HashMap<String, Process>>>| {
+        if let Some(me) = Process::from_pid(std::process::id() as i32) {
+            let mut owned = lock(owned);
+            for process in process_subtree(me) {
+                retain_owned(&mut owned, process);
+            }
+        }
+    };
+
+    // 표준 입력 → 감독자(init에 장부 경로·키를 얹고, release는 소유 프로세스를 고정해 감독자로 넘긴다)
     {
         let supervisor_stdin = supervisor_stdin.clone();
+        let (ledger, owned, released_processes, cleaning) = (ledger.clone(), owned.clone(), released_processes.clone(), cleaning.clone());
         let (path, token) = (ledger_path.to_string_lossy().into_owned(), token.clone());
         tokio::spawn(async move {
+            let mut protocol_token: Option<String> = None;
             let mut lines = BufReader::new(tokio::io::stdin()).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let forwarded = match serde_json::from_str::<Request>(&line) {
                     Ok(Request::Init { token: request_token, options, .. }) => {
-                        serde_json::to_string(&Request::Init { token: request_token, options, ownership_ledger: Some(crate::shell_worker::LedgerWire { path: path.clone(), token: token.clone() }) }).unwrap_or(line)
+                        if protocol_token.is_none() {
+                            protocol_token = Some(request_token.clone());
+                        }
+                        serde_json::to_string(&Request::Init {
+                            token: request_token,
+                            options,
+                            ownership_ledger: Some(crate::shell_worker::LedgerWire { path: path.clone(), token: token.clone() }),
+                        })
+                        .unwrap_or(line)
+                    }
+                    Ok(Request::Release { token: request_token, .. }) => {
+                        if protocol_token.as_deref() != Some(request_token.as_str()) {
+                            continue;
+                        }
+                        let already_cleaning = cleaning.try_lock().map_or(true, |g| *g);
+                        if !already_cleaning {
+                            retain_guardian_descendants(&owned);
+                            let scan_ok = lock(&ledger).scan(&mut lock(&owned));
+                            if !scan_ok {
+                                if let Some(pid) = supervisor_pid {
+                                    kill_group(pid, libc::SIGKILL);
+                                    if let Ok(pid) = i32::try_from(pid) {
+                                        // SAFETY: 우리가 띄운 감독자에 SIGKILL.
+                                        unsafe {
+                                            libc::kill(pid, libc::SIGKILL);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            let sup_i32 = supervisor_pid.and_then(|p| i32::try_from(p).ok());
+                            let mut rel = lock(&released_processes);
+                            rel.retain(|_, rp| Process::from_pid(rp.pid).is_some_and(|p| p.incarnation() == rp.incarnation));
+                            for (key, proc_ref) in lock(&owned).iter() {
+                                if Some(proc_ref.pid()) == sup_i32 {
+                                    continue;
+                                }
+                                if Process::from_pid(proc_ref.pid()).is_some_and(|p| p.incarnation() == proc_ref.incarnation()) {
+                                    rel.insert(key.clone(), ReleasedProcess { pid: proc_ref.pid(), incarnation: proc_ref.incarnation() });
+                                }
+                            }
+                        }
+                        let snapshot: Vec<ReleasedProcess> = lock(&released_processes).values().cloned().collect();
+                        serde_json::to_string(&Request::Release { token: request_token, processes: Some(snapshot) }).unwrap_or(line)
                     }
                     _ => line,
                 };
@@ -379,12 +464,13 @@ pub async fn guardian_main() -> u8 {
         });
     }
 
-    let cleaning = Arc::new(AsyncMutex::new(false));
     let cleanup = {
-        let (ledger, owned, cleaning) = (ledger.clone(), owned.clone(), cleaning.clone());
+        let (ledger, owned, released_processes, cleaning, supervisor_exited) =
+            (ledger.clone(), owned.clone(), released_processes.clone(), cleaning.clone(), supervisor_exited.clone());
         let ledger_path = ledger_path.clone();
         move || {
-            let (ledger, owned, cleaning, ledger_path) = (ledger.clone(), owned.clone(), cleaning.clone(), ledger_path.clone());
+            let (ledger, owned, released_processes, cleaning, supervisor_exited, ledger_path) =
+                (ledger.clone(), owned.clone(), released_processes.clone(), cleaning.clone(), supervisor_exited.clone(), ledger_path.clone());
             async move {
                 // 같은 정리는 한 번만(두 번째 호출은 첫 정리가 끝나길 기다린다).
                 let mut done = cleaning.lock().await;
@@ -392,7 +478,9 @@ pub async fn guardian_main() -> u8 {
                     return;
                 }
                 let mut tracking_ok = lock(&ledger).scan(&mut lock(&owned));
-                if let Some(pid) = supervisor_pid {
+                if !supervisor_exited.load(std::sync::atomic::Ordering::SeqCst)
+                    && let Some(pid) = supervisor_pid
+                {
                     // 감독자가 아직 그룹 리더로 살아 있으므로 그룹 전체를 죽인다.
                     kill_group(pid, libc::SIGKILL);
                     if let Ok(pid) = i32::try_from(pid) {
@@ -402,19 +490,59 @@ pub async fn guardian_main() -> u8 {
                         }
                     }
                 }
+                let sup_i32 = supervisor_pid.and_then(|p| i32::try_from(p).ok());
                 for wave in 0..3 {
                     tokio::time::sleep(Duration::from_millis(if wave == 0 { 5 } else { 25 })).await;
-                    if let Some(me) = Process::from_pid(std::process::id() as i32) {
-                        let mut pending = me.children();
-                        let mut owned = lock(&owned);
-                        while let Some(process) = pending.pop() {
-                            pending.extend(process.children());
-                            retain_owned(&mut owned, process);
-                        }
-                    }
+                    retain_guardian_descendants(&owned);
                     tracking_ok = lock(&ledger).scan(&mut lock(&owned)) && tracking_ok;
-                    for process in lock(&owned).values() {
-                        process.kill_tree(Some(9));
+                    let owned_snapshot: Vec<Process> = lock(&owned).values().cloned().collect();
+                    let mut spared: HashSet<i32> = if let Some(shell_sid) = sup_i32 {
+                        let rel_vec: Vec<ReleasedProcess> = lock(&released_processes).values().cloned().collect();
+                        if rel_vec.is_empty() {
+                            HashSet::new()
+                        } else {
+                            let cands: Vec<ReleasedProcess> =
+                                owned_snapshot.iter().map(|p| ReleasedProcess { pid: p.pid(), incarnation: p.incarnation() }).collect();
+                            select_released_pids(
+                                &cands,
+                                &rel_vec,
+                                shell_sid,
+                                session_id_of,
+                                |pid| Process::from_pid(pid).map(|p| p.incarnation()),
+                            )
+                        }
+                    } else {
+                        HashSet::new()
+                    };
+                    // 원본 #7998: 게시된 공유 SDK 브로커와 그 자손은 제한 시간(1s) 안에 확인될 때만 살려 둔다.
+                    let owned_args: Vec<(i32, String, Vec<String>)> =
+                        owned_snapshot.iter().map(|p| (p.pid(), p.incarnation(), p.args())).collect();
+                    let broker_lookup = tokio::task::spawn_blocking(move || {
+                        find_spared_sdk_broker_pids(
+                            &owned_args,
+                            read_published_sdk_broker,
+                            |pid| {
+                                Process::from_pid(pid).map(|root| {
+                                    process_subtree(root).into_iter().map(|p| p.pid()).collect::<HashSet<i32>>()
+                                })
+                            },
+                            |pid| Process::from_pid(pid).map(|p| p.incarnation()),
+                        )
+                    });
+                    if let Ok(Ok(brokers)) =
+                        tokio::time::timeout(Duration::from_millis(SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS), broker_lookup).await
+                    {
+                        spared.extend(brokers);
+                    }
+                    for process in &owned_snapshot {
+                        if spared.contains(&process.pid()) {
+                            continue;
+                        }
+                        if spared.is_empty() {
+                            process.kill_tree(Some(9));
+                        } else {
+                            signal_owned_process_alone(process);
+                        }
                     }
                 }
                 let _ = std::fs::remove_file(&ledger_path);
@@ -438,6 +566,7 @@ pub async fn guardian_main() -> u8 {
     }
 
     let status = supervisor.wait().await;
+    supervisor_exited.store(true, std::sync::atomic::Ordering::SeqCst);
     cleanup().await;
     match status {
         Ok(s) => {
@@ -454,5 +583,51 @@ pub async fn guardian_main() -> u8 {
             }
         }
         Err(_) => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger_line(token: &str, pid: i32, incarnation: &str) -> String {
+        let signature = hex(&sign_ledger(token, &format!("{pid}:{incarnation}:")));
+        serde_json::to_string(&LedgerRecord { pid, incarnation: incarnation.into(), darwin_unique_id: None, signature }).unwrap()
+    }
+
+    #[test]
+    fn ownership_auth_keeps_live_same_incarnation_pending_when_from_pid_denies() {
+        let ledger = Ledger {
+            file: None,
+            token: "tok".into(),
+            buffer: String::new(),
+            offset: 0,
+            pending_lines: Vec::new(),
+            attempts: HashMap::new(),
+        };
+        let line = ledger_line("tok", 4242, "linux:100");
+        // from_pid가 권한 거부 등으로 None이어도 observe가 같은 incarnation Present면 Pending 유지(#7998).
+        assert!(matches!(
+            ledger.authenticate_with(&line, |_| None, |_| ProcessObservation::Present { incarnation: "linux:100".into() }),
+            Auth::Pending
+        ));
+        // 다른 incarnation이면 재사용된 PID이므로 Settled.
+        assert!(matches!(
+            ledger.authenticate_with(&line, |_| None, |_| ProcessObservation::Present { incarnation: "linux:200".into() }),
+            Auth::Settled
+        ));
+        // 확인된 부재(Absent)면 Settled.
+        assert!(matches!(ledger.authenticate_with(&line, |_| None, |_| ProcessObservation::Absent), Auth::Settled));
+        // Unknown이면 Pending.
+        assert!(matches!(
+            ledger.authenticate_with(&line, |_| None, |_| ProcessObservation::Unknown { reason_code: "permission_denied".into() }),
+            Auth::Pending
+        ));
+        // 서명이 틀리면 Settled.
+        let bad_sig = ledger_line("wrong", 4242, "linux:100");
+        assert!(matches!(
+            ledger.authenticate_with(&bad_sig, |_| None, |_| ProcessObservation::Present { incarnation: "linux:100".into() }),
+            Auth::Settled
+        ));
     }
 }

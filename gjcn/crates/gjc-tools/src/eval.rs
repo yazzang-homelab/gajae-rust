@@ -13,7 +13,7 @@ use futures::future::BoxFuture;
 use gjc_core::{AgentTool, Concurrency, ToolContext, ToolError, ToolResult, UserContentBlock};
 use serde_json::{Map, Value, json};
 
-use crate::eval_bridge::{BackendResult, CellRun, EVAL_HEAD_BYTES, EVAL_MAX_COLUMNS, EVAL_TAIL_BYTES, ToolLookup};
+use crate::eval_bridge::{BackendResult, CellRun, EVAL_HEAD_BYTES, EVAL_MAX_COLUMNS, EVAL_TAIL_BYTES, NestedToolScope, ScopedToolLookup, ToolLookup};
 use crate::eval_js::JsBackend;
 use crate::eval_py_exec::{PyBackend, PyRun};
 use crate::meta::ResultBuilder;
@@ -69,6 +69,7 @@ pub fn description_for(b: Backends) -> &'static str {
 
 pub struct EvalTool {
     lookup: ToolLookup,
+    scoped_lookup: Option<ScopedToolLookup>,
     js: Arc<JsBackend>,
     py: Arc<PyBackend>,
     settings: Backends,
@@ -79,7 +80,13 @@ pub struct EvalTool {
 impl EvalTool {
     pub fn new(lookup: ToolLookup, js: Arc<JsBackend>, py: Arc<PyBackend>, settings: Backends, session_file: Option<PathBuf>) -> Self {
         let description = description_for(resolve_backends(settings));
-        Self { lookup, js, py, settings, session_file, description }
+        Self { lookup, scoped_lookup: None, js, py, settings, session_file, description }
+    }
+
+    /// 원본 `getToolForExecution(name, { nestedToolScope })` 경로를 연결한다(선택).
+    pub fn with_scoped_lookup(mut self, scoped_lookup: ScopedToolLookup) -> Self {
+        self.scoped_lookup = Some(scoped_lookup);
+        self
     }
 }
 
@@ -155,8 +162,8 @@ impl AgentTool for EvalTool {
         let label = title.map_or_else(|| format!("running {language}"), str::to_string);
         Some(if cells.len() > 1 { format!("{label} (+{})", cells.len() - 1) } else { label })
     }
-    fn execute<'a>(&'a self, _tool_call_id: &'a str, args: Value, ctx: ToolContext) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
-        Box::pin(self.run(args, ctx))
+    fn execute<'a>(&'a self, tool_call_id: &'a str, args: Value, ctx: ToolContext) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(self.run(tool_call_id.to_string(), args, ctx))
     }
 }
 
@@ -201,7 +208,7 @@ impl EvalTool {
         Ok(())
     }
 
-    async fn run(&self, args: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
+    async fn run(&self, tool_call_id: String, args: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
         // 원본 `bashRestrictionBlocksEval`(eval.ts:147): bash 허용 목록·read-only 프로필이 켜진 세션은 셀 하나도 돌리기 전에 거절한다.
         if ctx.scope.as_ref().is_some_and(|s| {
             let r = s.bash_restriction();
@@ -209,6 +216,32 @@ impl EvalTool {
         }) {
             return Err(tool_error("Eval is unavailable while this session's bash allowlist or read-only profile is active."));
         }
+        // 원본 #6237/#7327: 이 eval 호출에 묶인 중첩 도구 범위. eval이 끝나거나 취소되면 중첩 호출도 함께 중단된다.
+        let nested_scope = NestedToolScope::new(tool_call_id, &ctx.cancel);
+        struct ScopeDropGuard(Arc<NestedToolScope>);
+        impl Drop for ScopeDropGuard {
+            fn drop(&mut self) {
+                self.0.close();
+            }
+        }
+        let _scope_guard = ScopeDropGuard(Arc::clone(&nested_scope));
+        let cell_lookup: ToolLookup = {
+            let base = self.lookup.clone();
+            let scoped = self.scoped_lookup.clone();
+            let scope = Arc::clone(&nested_scope);
+            Arc::new(move |name: &str| {
+                if name == "eval" || scope.is_closed() {
+                    return None;
+                }
+                if let Some(ref s) = scoped {
+                    s(name, Some(Arc::clone(&scope)))
+                } else {
+                    base(name)
+                }
+            })
+        };
+        let mut cell_ctx = ctx.clone();
+        cell_ctx.cancel = nested_scope.cancel.clone();
         let cwd = ctx.cwd.clone();
         let session_key = match &self.session_file {
             Some(f) => format!("session:{}:cwd:{}", f.display(), cwd.display()),
@@ -281,8 +314,8 @@ impl EvalTool {
                 session_key: if cell.python { format!("python:{session_key}") } else { session_key.clone() },
                 reset: cell.reset,
                 timeout: cell.timeout,
-                ctx: ctx.clone(),
-                lookup: self.lookup.clone(),
+                ctx: cell_ctx.clone(),
+                lookup: cell_lookup.clone(),
                 on_chunk: Arc::new(move |chunk| queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(chunk.to_string())),
             };
             let started = std::time::Instant::now();
@@ -452,5 +485,13 @@ mod tests {
         let raw = OutputSummary { total_lines: 100, total_bytes: 5000, output_lines: 40, output_bytes: 2000, truncated: true, ..Default::default() };
         let s = summarize_final("a\nb", &raw);
         assert_eq!((s.output_lines, s.output_bytes, s.total_lines, s.total_bytes), (2, 3, 62, 3003));
+    }
+
+    #[test]
+    fn eval_설명에_배치_도구_호출_안내가_포함된다() {
+        for desc in [DESC_BOTH, DESC_JS, DESC_PY] {
+            assert!(desc.contains("**Batching tool calls through eval:**"), "{desc}");
+            assert!(desc.contains("`eval` itself cannot be called from inside a cell"), "{desc}");
+        }
     }
 }

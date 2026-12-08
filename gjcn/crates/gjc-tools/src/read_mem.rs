@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     DEFAULT_LIMIT, DisplayMode, MAX_COLUMNS, RANGE_LEADING_CONTEXT_LINES, RANGE_TRAILING_CONTEXT_LINES, RECEIPT_BYTES, RECEIPT_LINES, ToolResult, display_content, format_directional_footer,
-    format_oversized_line_warning, format_receipt_footer, format_text_with_mode, range_bound, render_read_window, render_window_with,
+    format_receipt_footer, format_text_with_mode, range_bound, render_read_window, render_window_with,
 };
 use crate::meta::{Direction as MetaDirection, ResultBuilder, TruncationOptions, WindowOptions};
 use crate::path::LineRange;
@@ -58,15 +58,15 @@ impl<'a> MemOpts<'a> {
     }
 }
 
-/// 원본 `resolveFileDisplayMode(session, { raw, immutable })`의 (hash, 줄 번호).
-pub(super) fn mode_for(display: DisplayMode, raw: bool, immutable: bool) -> (bool, bool) {
+/// 원본 `resolveFileDisplayMode(session, { raw, immutable })`의 줄 번호 여부.
+pub(super) fn mode_for(display: DisplayMode, raw: bool, immutable: bool) -> bool {
     if raw {
-        return (false, false);
+        return false;
     }
     if immutable {
-        return (false, display.immutable_numbers);
+        return display.immutable_numbers;
     }
-    (display.hash_lines, !display.hash_lines && display.line_numbers)
+    display.line_numbers
 }
 
 fn builder(details: Map<String, Value>, source: &Source) -> ResultBuilder {
@@ -91,7 +91,7 @@ fn wrap(text: String) -> String {
 
 /// 원본 `#buildInMemoryTextResult`.
 pub(super) fn build_text(text: &str, offset: Option<usize>, limit: Option<usize>, o: MemOpts<'_>, display: DisplayMode) -> ToolResult {
-    let (hash_eff, ln_eff) = mode_for(display, o.raw, o.immutable);
+    let numbers = mode_for(display, o.raw, o.immutable);
     let mut details = o.details;
     let all_lines: Vec<&str> = text.split('\n').collect();
     let total_lines = all_lines.len();
@@ -135,39 +135,23 @@ pub(super) fn build_text(text: &str, offset: Option<usize>, limit: Option<usize>
     let legacy_ceiling = o.result_byte_ceiling.or(oversized_head.then_some(budget_bytes));
     let window = relative_window.rebased(if receipt { 0 } else { isize::try_from(range_start).unwrap_or(isize::MAX) });
     let body_relative = o.metadata_body_relative || (offset.is_some() && direction != Direction::Head);
-    let mut metadata_window = if body_relative { relative_window.clone() } else { window.clone() };
-    let hash = hash_eff;
-    let numbers = ln_eff;
+    let metadata_window = if body_relative { relative_window.clone() } else { window.clone() };
     let max_columns = if o.raw { 0 } else { MAX_COLUMNS };
-    let body_raw = render_read_window(&window, false, false, max_columns);
-    let body_rendered = render_read_window(&window, hash, numbers, max_columns);
+    let body_raw = render_read_window(&window, false, max_columns);
+    let body_rendered = render_read_window(&window, numbers, max_columns);
     let raw_window = if preserve_prefix { format!("{protected_prefix}{body_raw}") } else { body_raw };
     let rendered_window = if preserve_prefix { format!("{protected_prefix}{body_rendered}") } else { body_rendered };
-    let partial_tail = window.partial_tail().cloned();
-    let partial_tail_warning = partial_tail.is_some() && hash && body_footer_path.is_some();
-    if partial_tail_warning {
-        metadata_window.output_lines_override = Some(0);
-        metadata_window.output_bytes_override = Some(0);
-    }
     let selected_content = window.segments().iter().map(|s| s.content.as_str()).collect::<Vec<_>>().join("\n");
     let shown_start = if preserve_prefix { 1 } else { window.head.as_ref().or(window.tail.as_ref()).map_or(start_line_display, |s| s.start_line) };
     details.insert("displayContent".into(), display_content(&raw_window, shown_start));
 
     let mut used_legacy = false;
-    let mut output_text = match (&partial_tail, partial_tail_warning) {
-        (Some(p), true) => format_oversized_line_warning(body_footer_path.unwrap_or_default(), p.start_line, p.source_line_bytes.unwrap_or(p.bytes), budget_bytes, total_lines),
-        _ => rendered_window,
-    };
+    let mut output_text = rendered_window;
     let mut truncation_result = None;
     if window.kind != WindowKind::Full && (!receipt || direction != Direction::Head) {
         let mut result = metadata_window.to_result(&selected_content);
         if !receipt && direction == Direction::Head {
             result.truncated = Some(true);
-        }
-        if partial_tail_warning {
-            result.output_lines = Some(0);
-            result.output_bytes = Some(0);
-            result.last_line_exceeds_limit = Some(true);
         }
         details.insert("truncation".into(), result.to_json());
         truncation_result = Some(result);
@@ -188,23 +172,15 @@ pub(super) fn build_text(text: &str, offset: Option<usize>, limit: Option<usize>
             let first_line = all_lines.get(start_line).copied().unwrap_or("");
             let first_line_bytes = first_line.len();
             let (snippet, _) = truncate_head_bytes_raw(first_line.as_bytes(), ceiling);
-            if hash {
-                output_text = format!(
-                    "[Line {start_line_display} is {}, exceeds {} limit. Hashline output requires full lines; cannot compute hashes for a truncated preview.]",
-                    crate::truncate::format_bytes(first_line_bytes),
-                    crate::truncate::format_bytes(ceiling)
-                );
-            } else {
-                output_text = format_text_with_mode(&snippet, start_line_display, false, numbers);
-            }
+            output_text = format_text_with_mode(&snippet, start_line_display, numbers);
             if snippet.is_empty() {
                 output_text = format!("[Line {start_line_display} is {}, exceeds {} limit. Unable to display a valid UTF-8 snippet.]", crate::truncate::format_bytes(first_line_bytes), crate::truncate::format_bytes(ceiling));
             }
             details.insert("displayContent".into(), display_content(&snippet, start_line_display));
         } else if used_legacy {
-            output_text = format_text_with_mode(&legacy.content, start_line_display, hash, numbers);
+            output_text = format_text_with_mode(&legacy.content, start_line_display, numbers);
         } else {
-            output_text = format_text_with_mode(&range_text, start_line_display, hash, numbers);
+            output_text = format_text_with_mode(&range_text, start_line_display, numbers);
         }
         truncation_result = Some(legacy);
     }
@@ -213,7 +189,6 @@ pub(super) fn build_text(text: &str, offset: Option<usize>, limit: Option<usize>
     let mut body_footer = None;
     if let Some(path) = body_footer_path
         && window.kind != WindowKind::Full
-        && !partial_tail_warning
     {
         let footer = if direction == Direction::Head {
             if receipt {
@@ -270,7 +245,7 @@ pub(super) fn build_text(text: &str, offset: Option<usize>, limit: Option<usize>
 
 /// 원본 `#buildInMemoryMultiRangeResult`.
 pub(super) fn build_multi(text: &str, ranges: &[LineRange], o: MemOpts<'_>, display: DisplayMode) -> ToolResult {
-    let (hash, numbers) = mode_for(display, o.raw, o.immutable);
+    let numbers = mode_for(display, o.raw, o.immutable);
     let mut details = o.details;
     let all_lines: Vec<&str> = text.split('\n').collect();
     let total_lines = all_lines.len();
@@ -298,13 +273,9 @@ pub(super) fn build_multi(text: &str, ranges: &[LineRange], o: MemOpts<'_>, disp
         let relative = select_read_window(&block_text, &block_lines, direction, block_max_lines, block_max_bytes);
         let window: ReadWindow = relative.rebased(isize::try_from(range.start - 1).unwrap_or(isize::MAX));
         has_partial |= window.has_partial_segment();
-        let mut block_output = render_window_with(&window, hash, numbers, max_columns, false, &mut column_truncated);
-        if let Some(partial) = window.partial_tail() {
-            block_output = if hash {
-                format_oversized_line_warning(&source_label, partial.start_line, partial.source_line_bytes.unwrap_or(partial.bytes), block_max_bytes, total_lines)
-            } else {
-                format!("{block_output}\n\n{}", format_directional_footer(&source_label, &window))
-            };
+        let mut block_output = render_window_with(&window, numbers, max_columns, false, &mut column_truncated);
+        if window.partial_tail().is_some() {
+            block_output = format!("{block_output}\n\n{}", format_directional_footer(&source_label, &window));
         }
         parts.push(block_output);
     }

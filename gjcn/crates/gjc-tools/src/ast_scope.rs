@@ -30,7 +30,7 @@ pub(crate) struct Scope {
 
 /// 원본 `normalizePathLikeInput`: 앞뒤 공백을 지우고 바깥 큰따옴표를 벗긴다.
 fn normalize_path_like_input(input: &str) -> String {
-    let trimmed = crate::hashline::js_trim(input);
+    let trimmed = crate::js_trim(input);
     match trimmed.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
         Some(inner) if trimmed.len() > 1 => inner.to_string(),
         _ => trimmed.to_string(),
@@ -83,7 +83,7 @@ fn join_relative_glob(base: &str, glob: &str) -> String {
 fn build_brace_union(patterns: &[String]) -> Option<String> {
     let mut unique: Vec<String> = Vec::new();
     for p in patterns {
-        let p = crate::hashline::js_trim(&p.replace('\\', "/")).to_string();
+        let p = crate::js_trim(&p.replace('\\', "/")).to_string();
         if !p.is_empty() && !unique.contains(&p) {
             unique.push(p);
         }

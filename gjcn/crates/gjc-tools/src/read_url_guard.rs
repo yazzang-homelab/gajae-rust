@@ -54,9 +54,19 @@ fn v6_matches(bytes: &[u8; 16], network: [u16; 8], prefix: usize) -> bool {
 }
 
 /// 원본 `isPrivateIPv6`: 전역 유니캐스트(2000::/3) 밖이거나 막은 범위면 비공개.
+/// NAT64 잘 알려진 접두(`64:ff9b::/96`, RFC 6052)는 내장 IPv4의 공개 여부로 판단하고,
+/// 지역용 NAT64 접두(`64:ff9b:1::/48`, RFC 8215)는 항상 막는다.
 fn is_private_v6(ip: Ipv6Addr) -> bool {
     let bytes = ip.octets();
     if bytes[..10].iter().all(|&b| b == 0) && bytes[10] == 0xff && bytes[11] == 0xff {
+        return is_private_v4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]));
+    }
+    // NAT64 local-use prefix (RFC 8215): always blocked.
+    if v6_matches(&bytes, [0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0], 48) {
+        return true;
+    }
+    // NAT64 well-known prefix (RFC 6052): extract embedded IPv4 and check if it is private.
+    if v6_matches(&bytes, [0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96) {
         return is_private_v4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]));
     }
     let blocked: [([u16; 8], usize); 6] = [
@@ -137,5 +147,22 @@ mod tests {
         assert_eq!(reason("ftp://example.com/x").as_deref(), Some("unsupported scheme ftp:"));
         assert_eq!(reason("https://8.8.8.8/x"), None);
         assert_eq!(reason("https://[2606:4700::1111]/x"), None);
+    }
+
+    #[test]
+    fn nat64_prefix_allows_public_ipv4_and_blocks_private_or_local_use() {
+        let ip = "private, loopback, link-local, or reserved IP literal";
+        // Public IPv4 embedded in well-known NAT64 prefix 64:ff9b::/96 -> allowed.
+        assert_eq!(reason("https://[64:ff9b::8.8.8.8]/x"), None);
+        assert_eq!(reason("https://[64:ff9b::0101:0101]/x"), None);
+        // Private / loopback / link-local / metadata IPv4 embedded in 64:ff9b::/96 -> blocked.
+        assert_eq!(reason("http://[64:ff9b::127.0.0.1]/x").as_deref(), Some(ip));
+        assert_eq!(reason("http://[64:ff9b::10.0.0.1]/x").as_deref(), Some(ip));
+        assert_eq!(reason("http://[64:ff9b::169.254.169.254]/latest").as_deref(), Some(ip));
+        assert_eq!(reason("http://[64:ff9b::192.168.1.1]/x").as_deref(), Some(ip));
+        assert_eq!(reason("http://[64:ff9b::100.64.0.1]/x").as_deref(), Some(ip));
+        // RFC 8215 local-use NAT64 prefix 64:ff9b:1::/48 -> always blocked even with public tail.
+        assert_eq!(reason("https://[64:ff9b:1::8.8.8.8]/x").as_deref(), Some(ip));
+        assert_eq!(reason("https://[64:ff9b:1:ffff::0808:0808]/x").as_deref(), Some(ip));
     }
 }
