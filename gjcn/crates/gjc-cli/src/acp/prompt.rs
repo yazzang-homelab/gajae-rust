@@ -89,11 +89,11 @@ pub fn skill_invocation(blocks: &[Value]) -> Option<(String, String)> {
     let text = single_text(blocks)?.trim();
     let rest = text.strip_prefix("/skill:")?;
     let name_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-    let name = &rest[..name_end];
+    let (name, args) = rest.split_at_checked(name_end)?;
     if name.is_empty() {
         return None;
     }
-    Some((name.to_string(), rest[name_end..].trim().to_string()))
+    Some((name.to_string(), args.trim().to_string()))
 }
 
 /// 원본 `isAcpProgressCommand`: `/progress`가 글 전체일 때만(인자가 붙으면 아니다).

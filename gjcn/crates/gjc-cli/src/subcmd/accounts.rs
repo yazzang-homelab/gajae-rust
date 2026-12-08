@@ -33,7 +33,7 @@ pub fn def() -> CommandDef {
         ArgDef::new("provider", "Provider id"),
         ArgDef::new(
             "selector",
-            "Account selector (bare email, id:, email:, or account:); prefer takes several in order, each optionally =<max used percent>",
+            "Account selector (bare email, id:, email:, account:, or org:); prefer takes several in order, each optionally =<max used percent>",
         )
         .multiple(),
     ];
@@ -443,6 +443,7 @@ fn selector_matches_removed_row(selector: &str, provider: &str, inventory: &[Inv
             && match parsed.kind {
                 "email" => field(row, "email").is_some_and(|e| js_trim(e).to_lowercase() == js_trim(&parsed.value).to_lowercase()),
                 "account" => field(row, "accountId") == Some(parsed.value.as_str()),
+                "org" => field(row, "organizationId").is_some_and(|o| js_trim(o).to_lowercase() == js_trim(&parsed.value).to_lowercase()),
                 _ => field(row, "projectId") == Some(parsed.value.as_str()),
             }
     })
@@ -650,7 +651,10 @@ fn reads_back_as(text: &str, kind: &str, value: &str) -> bool {
     startup_auth::parse_preference_account(text).is_some_and(|p| p.kind == kind && p.value == value)
 }
 
-/// 원본 `portablePreferenceAccount`: 다른 OAuth 행과 겹치지 않는 이메일, 아니면 계정 id. 숫자 행 id는 쓰지 않는다.
+/// 원본 `portablePreferenceAccount`(`f8db01fc6f` + `21d7af04ab`):
+/// 다른 OAuth 행과 겹치지 않는 이메일 → 계정 id → 활성 OAuth 행 중 유일한 조직 id(`org:<id>`).
+/// 이메일·계정 id는 비활성 행까지 포함해 유일성을 검사하고, 조직 id는 활성 행만 센다(`21d7af04ab`).
+/// 숫자 행 id는 영속 선호로 쓰지 않는다.
 fn portable_preference_account(row: &InventoryRow, provider_rows: &[InventoryRow]) -> Option<String> {
     let oauth: Vec<&InventoryRow> = provider_rows.iter().filter(|r| r.kind == "oauth").collect();
     if let Some(email) = field(row, "email") {
@@ -668,6 +672,19 @@ fn portable_preference_account(row: &InventoryRow, provider_rows: &[InventoryRow
         let written = format!("account:{account}");
         if reads_back_as(&written, "account", account) {
             return Some(written);
+        }
+    }
+    if let Some(org_raw) = field(row, "organizationId").map(js_trim).filter(|o| !o.is_empty()) {
+        let lower = org_raw.to_lowercase();
+        let active_matches = oauth
+            .iter()
+            .filter(|o| o.disabled_cause.is_none() && field(o, "organizationId").is_some_and(|v| js_trim(v).to_lowercase() == lower))
+            .count();
+        if active_matches == 1 {
+            let written = format!("org:{org_raw}");
+            if reads_back_as(&written, "org", org_raw) {
+                return Some(written);
+            }
         }
     }
     None
@@ -717,7 +734,7 @@ fn run_prefer(ctx: &Ctx, provider_arg: Option<&str>, accounts: &[String], flags:
         seen.push(id);
         let portable = provider_rows.iter().find(|r| r.id == id).and_then(|row| portable_preference_account(row, &provider_rows));
         let Some(portable) = portable else {
-            return Err(Fail::Accounts(format!("{account} has no unique email or account id to store as a preference; no preference was written.")));
+            return Err(Fail::Accounts(format!("{account} has no unique email, account id, or organization id to store as a preference; no preference was written.")));
         };
         resolved.push((portable, cap.filter(|c| *c != 100.0)));
     }
@@ -866,5 +883,36 @@ mod tests {
         assert_eq!(clean_reason("Bearer abc token=xyz\n ok").as_deref(), Some("Bearer [redacted] token=[redacted] ok"));
         assert_eq!(clean_reason(" \n").as_deref(), None);
         assert_eq!(clean_reason(&"x".repeat(300)).map(|s| s.len()), Some(256));
+    }
+
+    #[test]
+    fn 워크스페이스_다중_계정은_활성_조직_id로_이식_선호를_저장한다() {
+        let row1 = InventoryRow {
+            id: 1,
+            provider: "openai-codex".into(),
+            kind: "oauth".into(),
+            data: serde_json::json!({"email": "me@x.io", "accountId": "ws-1", "organizationId": "ws-1", "organizationName": "Personal"}),
+            disabled_cause: None,
+            revision: 1,
+        };
+        let row2 = InventoryRow {
+            id: 2,
+            provider: "openai-codex".into(),
+            kind: "oauth".into(),
+            data: serde_json::json!({"email": "me@x.io", "accountId": "ws-1", "organizationId": "ws-2", "organizationName": "Team"}),
+            disabled_cause: None,
+            revision: 1,
+        };
+        // Disabled sibling sharing ws-2 must NOT prevent storing org:ws-2 (21d7af04ab).
+        let row3_disabled = InventoryRow {
+            id: 3,
+            provider: "openai-codex".into(),
+            kind: "oauth".into(),
+            data: serde_json::json!({"email": "me@x.io", "accountId": "ws-1", "organizationId": "ws-2", "organizationName": "Team"}),
+            disabled_cause: Some("replaced by newer credential".into()),
+            revision: 1,
+        };
+        let all = vec![row1, row2.clone(), row3_disabled];
+        assert_eq!(portable_preference_account(&row2, &all).as_deref(), Some("org:ws-2"));
     }
 }

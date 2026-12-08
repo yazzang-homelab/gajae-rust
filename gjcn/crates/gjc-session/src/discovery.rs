@@ -41,18 +41,13 @@ fn parse_url(raw: &str) -> Option<Url> {
     Some(Url { scheme: scheme.to_lowercase(), host: host.to_lowercase(), path: path.to_string() })
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let name = host.rsplit_once(':').filter(|(h, p)| !h.ends_with(']') || p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
-    let name = name.trim_start_matches('[').trim_end_matches(']');
-    name == "localhost" || name == "::1" || name.starts_with("127.")
-}
-
-/// 원본 `resolveLoopbackOpenAIBaseUrl`.
+/// 원본 `resolveLoopbackOpenAIBaseUrl`: `http:`/`https:` 루프백 주소만 받아들이고, 아니면 고정 기본값으로 돌린다.
 pub(crate) fn loopback_base_url(value: Option<String>, fallback: &str) -> String {
     let candidate = value.map(|v| v.trim().to_string()).unwrap_or_default();
-    match parse_url(&candidate) {
-        Some(u) if (u.scheme == "http" || u.scheme == "https") && is_loopback_host(&u.host) => candidate,
-        _ => fallback.to_string(),
+    if gjc_ai::loopback_transport::is_loopback_endpoint_url(&candidate) {
+        candidate
+    } else {
+        fallback.to_string()
     }
 }
 

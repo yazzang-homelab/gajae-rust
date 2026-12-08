@@ -24,8 +24,8 @@ use crate::autorouting::{canonical_json, sha256_hex};
 pub const TIERS: [&str; 3] = ["fast", "balanced", "strong"];
 /// 원본 `AUTOROUTING_GENERATOR_VERSION`(`TIER_MAP_VERSION`과 같은 갱신이면 1).
 const GENERATOR_VERSION: u64 = 1;
-/// 원본 `computeMapFingerprint(CURATED_TIER_MAP)`(0.20.0 실측값). 라벨+3936 skip+version의 정준 JSON 지문.
-pub const MAP_FINGERPRINT: &str = "4db2caa409050d741a1862f004f9b158087320a273459517481f7b1b9a382d82";
+/// 원본 `computeMapFingerprint(CURATED_TIER_MAP)`(253a42a8 실측값). 라벨+skip+version의 정준 JSON 지문.
+pub const MAP_FINGERPRINT: &str = "5e138d39b0b846419fb9d87bc116b4a650cdca18f1e1172faab2338c0d99dde8";
 
 const SELECTOR_DESCRIPTION: &str = "provider/modelId with an optional valid thinking suffix (:minimal|low|medium|high|xhigh), no globs, no bare model ids, no pi/<role> role aliases.";
 
@@ -45,6 +45,7 @@ const LABELS: &[(&str, &[TierLabel])] = &[
     ("openai-codex/gpt-5.6-terra", &[(0, Some("low"), 2), (1, Some("medium"), 2)]),
     ("openai-codex/gpt-6-sol", &[(2, Some("high"), 1)]),
     ("openai-codex/gpt-6.1-sol", &[(2, Some("high"), 2)]),
+    ("openai-codex/gpt-6.2-sol", &[(2, Some("high"), 3)]),
     ("openai-codex/gpt-6.1-terra", &[(0, Some("medium"), 1), (1, Some("high"), 1)]),
     ("google/gemini-3.5-flash-lite", &[(0, None, 1)]),
     ("google/gemini-2.5-flash-lite", &[(0, None, 2)]),
@@ -55,6 +56,58 @@ const LABELS: &[(&str, &[TierLabel])] = &[
     ("xai/grok-4.5", &[(0, Some("low"), 1), (1, Some("medium"), 1), (2, Some("high"), 1)]),
     ("xai/grok-4.3", &[(0, Some("low"), 2), (1, Some("medium"), 2), (2, Some("high"), 2)]),
 ];
+
+/// 원본 `collectTierMapValidationIssues`(#8237): 모듈 로드 시점이 아니라 테스트·CI 경계에서 명시적으로 검증한다.
+#[allow(dead_code)]
+pub fn collect_tier_map_validation_issues(catalog: &[(String, String)]) -> Vec<(String, String)> {
+    let mut issues = Vec::new();
+    let catalog_keys: HashSet<String> = catalog.iter().map(|(p, i)| format!("{p}/{i}")).collect();
+    let mut seen_keys = HashSet::new();
+    for (key, assignments) in LABELS {
+        if !seen_keys.insert(*key) {
+            issues.push(((*key).to_string(), "Duplicate curated tier label key.".into()));
+        }
+        if !catalog_keys.contains(*key) {
+            issues.push(((*key).to_string(), "Curated tier label key is missing from catalog.".into()));
+        }
+        if assignments.is_empty() {
+            issues.push(((*key).to_string(), "Curated tier label must assign at least one tier.".into()));
+            continue;
+        }
+        let mut seen_tiers = HashSet::new();
+        for &(tier, effort, rank) in *assignments {
+            if tier >= TIERS.len() {
+                issues.push(((*key).to_string(), format!("Invalid tier index {tier}.")));
+                continue;
+            }
+            if !seen_tiers.insert(tier) {
+                issues.push(((*key).to_string(), format!("Duplicate tier assignment for {}.", TIERS[tier])));
+            }
+            if rank == 0 {
+                issues.push(((*key).to_string(), format!("Rank must be >= 1 for {}.", TIERS[tier])));
+            }
+            let selector = match effort {
+                Some(e) => format!("{key}:{e}"),
+                None => (*key).to_string(),
+            };
+            if !crate::host::config::valid_selector(&Value::from(selector.as_str())) {
+                issues.push(((*key).to_string(), format!("Invalid generated selector: {selector}")));
+            }
+        }
+    }
+    issues
+}
+
+/// 원본 `validateCuratedTierMap`(#8237): 명시적 호출 경계(테스트·게이트)에서만 실행한다.
+#[allow(dead_code)]
+pub fn validate_curated_tier_map(catalog: &[(String, String)]) -> Result<(), String> {
+    let issues = collect_tier_map_validation_issues(catalog);
+    if issues.is_empty() {
+        return Ok(());
+    }
+    let summary = issues.into_iter().map(|(k, d)| format!("{k}: {d}")).collect::<Vec<_>>().join("; ");
+    Err(format!("Invalid curated autorouting tier map: {summary}"))
+}
 
 fn get_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     let mut cur = value;
@@ -318,9 +371,8 @@ pub struct Service {
 
 /// 원본 `#smartRoutingSetup`: 기록 전역 setup이 유효하면 그것, 아니면 공급자 우선순위로 심는다.
 pub fn stored_or_default_setup(settings: &Settings, order: &[String]) -> Value {
-    let stored = settings.get("task.autorouting.setup");
-    if stored.is_some_and(crate::host::config::setup_valid) {
-        return stored.expect("검사됨").clone();
+    if let Some(stored) = settings.get("task.autorouting.setup").filter(|v| crate::host::config::setup_valid(v)) {
+        return stored.clone();
     }
     let mut setup = Map::new();
     setup.insert("schema".into(), Value::from(1));
@@ -440,7 +492,9 @@ impl Service {
             return Err(Fail::Message("No declared providers remain in the catalog; smart routing was not updated.".into()));
         }
         let mut draft = setup.clone();
-        draft.as_object_mut().expect("검사됨").insert("providers".into(), Value::Array(providers.iter().map(|p| Value::from(p.clone())).collect()));
+        if let Some(obj) = draft.as_object_mut() {
+            obj.insert("providers".into(), Value::Array(providers.iter().map(|p| Value::from(p.clone())).collect()));
+        }
         let preview = match self.preview(&draft) {
             Ok(p) => p,
             Err(message) => return Err(Fail::Message(message)),
@@ -479,9 +533,9 @@ impl Service {
 mod tests {
     use super::*;
 
-    /// 실측(0.20.0 TUI 적용 결과)의 64개 공급자 차례: 번들 → models.yml(mock) → grok-build → 발견(llama.cpp·omlx).
+    /// 실측(253a42a8)의 62개 공급자 차례: 번들(`google-antigravity`·`google-gemini-cli` 제외) → models.yml(mock) → grok-build → 발견(llama.cpp·omlx).
     fn providers() -> Vec<String> {
-        "alibaba-token-plan amazon-bedrock anthropic azure-openai bizrouter cerebras cloudflare-ai-gateway cursor deepinfra deepseek firepass fireworks fugu github-copilot gitlab-duo glm-zcode google google-antigravity google-gemini-cli google-vertex groq huggingface jetbrains-junie kilo kimi-code kiro litellm mara minimax minimax-cn minimax-code minimax-code-cn mistral moonshot nanogpt nvidia ollama-cloud openai openai-codex opencode opencode-go opencode-zen opengateway openrouter qianfan qwen-portal synthetic together venice vercel-ai-gateway xai xiaomi xiaomi-token-plan-ams xiaomi-token-plan-cn xiaomi-token-plan-sgp zai zenmux mock grok-build llama.cpp omlx"
+        "alibaba-token-plan amazon-bedrock anthropic azure-openai bizrouter cerebras cloudflare-ai-gateway cursor deepinfra deepseek firepass fireworks fugu github-copilot gitlab-duo glm-zcode google google-vertex groq huggingface jetbrains-junie kilo kimi-code kiro litellm mara minimax minimax-cn minimax-code minimax-code-cn mistral moonshot nanogpt nvidia ollama-cloud openai openai-codex opencode opencode-go opencode-zen opengateway openrouter qianfan qwen-portal synthetic together venice vercel-ai-gateway xai xiaomi xiaomi-token-plan-ams xiaomi-token-plan-cn xiaomi-token-plan-sgp zai zenmux mock grok-build llama.cpp omlx"
             .split(' ')
             .map(str::to_string)
             .collect()
@@ -571,14 +625,27 @@ mod tests {
 
     #[test]
     fn 실측_지문을_재현한다() {
-        // 0.20.0의 /routing apply가 쓴 provenance의 declaration·tiers 지문을 그대로 재현한다(모형 카탈로그 지문 제외).
+        // 253a42a8의 /routing apply가 쓴 provenance의 declaration·tiers 지문을 그대로 재현한다(모형 카탈로그 지문 제외).
         let catalog = catalog();
         let g = generate(&catalog, &serde_json::json!({"schema": 1, "providers": providers()})).unwrap();
         let prov = &g.provenance;
         assert_eq!(prov["source"]["mapFingerprint"], MAP_FINGERPRINT);
         assert_eq!(prov["source"]["generatorVersion"], 1);
-        assert_eq!(prov["declarationFingerprint"], "b6fe6b9e06427ab28c0511f06e318ff302706cea5925a22bffc8ebcd272b12e4");
-        assert_eq!(prov["tiersFingerprint"], "c17ae301d8e1d7d202ab6db5b7b824c1cb896d0d753da94c4ccc2499bd62d345");
+        assert_eq!(prov["declarationFingerprint"], "fb6f2273e031c53c9fd9edc65db692a24af83e23235383136aa9676143e03cb7");
+        assert_eq!(prov["tiersFingerprint"], "9539b9ef6b9d9486052dd7b96f4dac2fc47414fa073ce5274168d252bb8fab40");
+        let strong = g.tiers["strong"].as_array().unwrap();
+        assert!(strong.contains(&serde_json::json!("openai-codex/gpt-6.2-sol:high")));
+    }
+
+    #[test]
+    fn deferred_curated_tier_map_validates_against_bundled_catalog() {
+        let bundled: Vec<(String, String)> = gjc_session::catalog::bundled()
+            .iter()
+            .map(|m| (m.provider.clone(), m.id.clone()))
+            .collect();
+        assert_eq!(validate_curated_tier_map(&bundled), Ok(()));
+        // Missing catalog entries are flagged when explicitly validated.
+        assert!(!collect_tier_map_validation_issues(&[]).is_empty());
     }
 
     #[test]

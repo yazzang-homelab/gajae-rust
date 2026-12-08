@@ -234,6 +234,7 @@ fn provider(v: &Value) -> Value {
             ("baseUrl", plain),
             ("apiKey", plain),
             ("apiKeyEnv", plain),
+            ("credential", plain),
             ("api", plain),
             ("headers", plain),
             ("compat", compat),
@@ -295,10 +296,32 @@ fn location(path: &str) -> String {
 
 // ---- 읽기·쓰기 ----
 
+fn pin_absolute_path(path: &Path) -> std::path::PathBuf {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 원본 `#withModelsConfigLock`(`4472e21464`): `models.yml`의 읽기-수정-쓰기를 파일 잠금 안에서 수행해
+/// 공급자 설정·온보딩·동시 프리셋 쓰기가 서로 덮어쓰지 않게 직렬화한다.
+fn with_models_config_lock<T>(paths: &Paths, op: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    let file = pin_absolute_path(&paths.models_yml());
+    let parent = file.parent().unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| e.to_string())?;
+    let options = gjc_sdk_state::file_lock::FileLockOptions::default();
+    match gjc_sdk_state::file_lock::with_file_lock(&file, &options, || op(&file)) {
+        Ok(res) => res,
+        Err(err) if matches!(err.kind, gjc_sdk_state::file_lock::LockErrorKind::AcquireTimeout | gjc_sdk_state::file_lock::LockErrorKind::OrphanTransition) => {
+            Err("Model settings are being saved; try again in a moment.".to_string())
+        }
+        Err(err) => Err(err.message),
+    }
+}
+
 /// 원본 `#modelsConfigFile.tryLoad()`: 없으면 빈 설정(`createDefault()`), 읽히지 않거나 스키마·검증을 통과하지 못하면 `Err`.
-fn load_current(paths: &Paths) -> Result<Map<String, Value>, ()> {
-    let file = paths.models_yml();
-    let text = match std::fs::read_to_string(&file) {
+fn load_current(paths: &Paths, file: &Path) -> Result<Map<String, Value>, ()> {
+    let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(_) => return Err(()),
@@ -312,8 +335,7 @@ fn load_current(paths: &Paths) -> Result<Map<String, Value>, ()> {
 
 /// 원본 `#writeCheckedModelsConfig`: 부모 폴더(0700)를 만들고, 부모만 실제 경로로 풀어 파일 이름은 심링크를 따르지 않고(`O_NOFOLLOW`)
 /// 소유자 전용(0600)으로 통째로 쓴다.
-fn write_config(paths: &Paths, config: &Value) -> Result<(), String> {
-    let file = paths.models_yml();
+fn write_config(file: &Path, config: &Value) -> Result<(), String> {
     let parent = file.parent().unwrap_or(Path::new("."));
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| e.to_string())?;
     let parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
@@ -341,28 +363,35 @@ pub fn save(paths: &Paths, name: &str, definition: &Value) -> Result<(String, Op
     if let Some((path, message)) = profile_issue(definition) {
         return Err(format!("Custom model profile is invalid at {}: {message}", location(&path)));
     }
-    let Ok(mut current) = load_current(paths) else {
-        return Err(format!(
-            "Cannot create custom model profile because {} is invalid. Fix the existing config before saving a new preset.",
-            paths.models_yml().display()
-        ));
-    };
-    let profiles = current.entry("profiles").or_insert_with(|| Value::Object(Map::new()));
-    let map = profiles.as_object_mut().expect("검증된 profiles");
-    if map.contains_key(name) {
-        return Err(format!("Custom model profile already exists: {name}. Choose a unique preset id."));
-    }
-    map.insert(name.to_string(), definition.clone());
-    write_config(paths, &Value::Object(current))?;
-    Ok((name.to_string(), definition.get("display_name").and_then(Value::as_str).map(str::to_string)))
+    with_models_config_lock(paths, |file| {
+        let Ok(mut current) = load_current(paths, file) else {
+            return Err(format!(
+                "Cannot create custom model profile because {} is invalid. Fix the existing config before saving a new preset.",
+                file.display()
+            ));
+        };
+        let profiles = current.entry("profiles").or_insert_with(|| Value::Object(Map::new()));
+        let Some(map) = profiles.as_object_mut() else {
+            return Err(format!(
+                "Cannot create custom model profile because {} is invalid. Fix the existing config before saving a new preset.",
+                file.display()
+            ));
+        };
+        if map.contains_key(name) {
+            return Err(format!("Custom model profile already exists: {name}. Choose a unique preset id."));
+        }
+        map.insert(name.to_string(), definition.clone());
+        write_config(file, &Value::Object(current))?;
+        Ok((name.to_string(), definition.get("display_name").and_then(Value::as_str).map(str::to_string)))
+    })
 }
 
 /// 원본 `#loadCustomProfileForMutation`. `bundled`는 같은 이름의 내장·레지스트리 프리셋이 있는가.
-fn load_for_mutation(paths: &Paths, name: &str, action: &str, bundled: bool) -> Result<Map<String, Value>, String> {
-    let Ok(current) = load_current(paths) else {
+fn load_for_mutation(paths: &Paths, file: &Path, name: &str, action: &str, bundled: bool) -> Result<Map<String, Value>, String> {
+    let Ok(current) = load_current(paths, file) else {
         return Err(format!(
             "Cannot {action} custom model profile because {} is invalid. Fix the existing config before modifying presets.",
-            paths.models_yml().display()
+            file.display()
         ));
     };
     if current.get("profiles").and_then(|p| p.get(name)).is_none() {
@@ -384,11 +413,15 @@ pub fn rename(paths: &Paths, name: &str, display_name: &str, bundled: bool) -> R
     if display.is_empty() {
         return Err("Profile display name is required.".into());
     }
-    let mut current = load_for_mutation(paths, name, "rename", bundled)?;
-    let profile = current.get_mut("profiles").and_then(|p| p.get_mut(name)).and_then(Value::as_object_mut).expect("검증된 프로필");
-    profile.insert("display_name".into(), Value::String(display.to_string()));
-    write_config(paths, &Value::Object(current))?;
-    Ok(display.to_string())
+    with_models_config_lock(paths, |file| {
+        let mut current = load_for_mutation(paths, file, name, "rename", bundled)?;
+        let Some(profile) = current.get_mut("profiles").and_then(|p| p.get_mut(name)).and_then(Value::as_object_mut) else {
+            return Err(format!("Custom model profile does not exist: {name}."));
+        };
+        profile.insert("display_name".into(), Value::String(display.to_string()));
+        write_config(file, &Value::Object(current))?;
+        Ok(display.to_string())
+    })
 }
 
 /// 원본 `deleteCustomModelProfile`: 프리셋을 지우고, 남은 것이 없으면 `profiles` 키도 뺀다. 지운 정의를 돌려준다.
@@ -397,14 +430,20 @@ pub fn delete(paths: &Paths, name: &str, bundled: bool) -> Result<Value, String>
     if name.is_empty() {
         return Err("Profile name is required.".into());
     }
-    let mut current = load_for_mutation(paths, name, "delete", bundled)?;
-    let profiles = current.get_mut("profiles").and_then(Value::as_object_mut).expect("검증된 profiles");
-    let removed = profiles.shift_remove(name).expect("있는 프로필");
-    if profiles.is_empty() {
-        current.shift_remove("profiles");
-    }
-    write_config(paths, &Value::Object(current))?;
-    Ok(removed)
+    with_models_config_lock(paths, |file| {
+        let mut current = load_for_mutation(paths, file, name, "delete", bundled)?;
+        let Some(profiles) = current.get_mut("profiles").and_then(Value::as_object_mut) else {
+            return Err(format!("Custom model profile does not exist: {name}."));
+        };
+        let Some(removed) = profiles.shift_remove(name) else {
+            return Err(format!("Custom model profile does not exist: {name}."));
+        };
+        if profiles.is_empty() {
+            current.shift_remove("profiles");
+        }
+        write_config(file, &Value::Object(current))?;
+        Ok(removed)
+    })
 }
 
 #[cfg(test)]
@@ -488,5 +527,32 @@ mod tests {
         let err = save(&paths, "x", &def).unwrap_err();
         assert!(err.starts_with("Cannot create custom model profile because ") && err.ends_with(" is invalid. Fix the existing config before saving a new preset."), "{err}");
         assert_eq!(std::fs::read_to_string(&yml).unwrap(), "providers: 3\n");
+    }
+
+    #[test]
+    fn concurrent_profile_saves_serialize_under_file_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_agent_dir(tmp.path().join(".gjc").join("agent"));
+        let yml = paths.models_yml();
+        std::fs::create_dir_all(yml.parent().unwrap()).unwrap();
+        std::fs::write(
+            &yml,
+            "providers:\n  hub:\n    api: openai-completions\n    baseUrl: http://x/v1\n    credential: store\n    models:\n      - id: m\n",
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            for idx in 0..4 {
+                let p = paths.clone();
+                scope.spawn(move || {
+                    let def = json!({"required_providers": ["hub"], "display_name": format!("P{idx}"), "model_mapping": {"default": "hub/m"}});
+                    save(&p, &format!("p{idx}"), &def).unwrap();
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&yml).unwrap();
+        assert!(text.contains("credential: store"), "canonical preserves credential: store: {text}");
+        for idx in 0..4 {
+            assert!(text.contains(&format!("p{idx}:")), "missing p{idx} in {text}");
+        }
     }
 }

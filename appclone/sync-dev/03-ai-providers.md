@@ -130,7 +130,7 @@ Domain lead: `ai-providers-lead` (branch `sync/track-ai`, worktree `/home/leesy/
     - `normalize_base_url` + `build_anthropic_messages_url`: preserve signed `?query` on base URL when appending `/v1/messages` (trim slashes and `/v1` from path only, re-attach raw query ahead of `extraQuery`).
     - `x-should-retry: false` on HTTP responses AND HTTP-200 SSE error events stops both HTTP retries and stream/envelope retries (`lib.rs` + `retry.rs`).
     - `credits_required` / `usage credits are required` treated as Anthropic usage exhaustion (429) for account rotation (`retry.rs` + `session_retry.rs`).
-    - Foreign-credential thinking strip (#8100): on signing Anthropic endpoints (`!is_unsigned_endpoint(model)`), earlier same-model Claude turns minted under a different `credential_id` drop native thinking/redacted_thinking; latest turn with foreign `credential_id` triggers `latest_assistant_thinking_unreplayable` → `ThinkingRepair::All` rebuild.
+    - Credential attribution metadata (`#8100`, `e51b6f8d40`): `StreamOptions.credential_id` & `AssistantMessage.credential_id` carry attribution metadata only (never passed into provider wire requests; upstream explicitly rejected client-side foreign-credential Anthropic thinking dropping because Anthropic silently drops account-bound thinking server-side).
     - Post-compaction kept-turn thinking drop (#8258): `convert_messages` passes `drop_prefix_invalidated_thinking: !is_unsigned_endpoint(model)` into `transform_messages_with_options`, dropping native thinking/redacted_thinking from messages with `thinking_prefix_invalidated == true`.
 - [x] **Codex Responses Updates** (#7909/#7910, #7932, #7942, #8127, `a8818e1c2`, `2c830ffd5`):
   - `codex.rs`:
@@ -170,35 +170,28 @@ Domain lead: `ai-providers-lead` (branch `sync/track-ai`, worktree `/home/leesy/
     - `move_codex_instructions_to_input` applied in `remote_compaction.rs` for `openai-codex`.
   - `gjc-ai/prompts/composer-edit-discipline.md`: drop `carries no hashline anchors and ` (#8103).
 
-### 3.2 Wave 2 Modules (`gjc-session` + `gjc-cli`)
-- **Models & Catalog** (`gjc-session`):
-  - Update embedded `models.json` / `default_models.rs` / `catalog.rs` / `descriptor_*.rs`: add `agy`, `rapid-mlx`, `claude-fable-5-2`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gemini-4-carbon`; remove `google-antigravity`, `google-gemini-cli`, `eu.anthropic.claude-fable-5-1`; add Claude sibling family reference fallback (`find_anthropic_family_reference`); Rapid-MLX native catalog guard vs vLLM/SGLang; loopback direct discovery (`fetchDiscovery`); Bedrock `has_bedrock_eu_inference_profile` & profile-only Fable 5.2; `model_cache.rs` CAS provenance rewrite (#7754); `models.rs` pin relative `models.yml` path at creation (#8235), lazy `customReferenceMap` (#8245), credentialless provider registration on first load (#7795), discovery timeout read-only error fix (#8194), discovery input modalities (#7740/e9765ff54), serialize custom model-profile writes (#8219), authHeader request-model detachment (#8135).
-- **Resilient Model Presets** (`gjc-session/src/model_presets.rs`, `gjc-cli/src/subcmd/model_presets.rs`):
-  - Separate preset registry errors from `models.yml` config errors (#8262/#8263).
-  - Recover from unreadable registry state without manual cleanup (#8278).
-  - Verify signed rows independently of APIs supported by current build (#8279).
-  - Report CLI failures cleanly without crashing (#8276).
-  - Parse identical registry state copies once per pass (`51bcb553e`).
-- **Provider Presets & Onboarding** (`gjc-cli/src/subcmd/setup.rs`, `gjc-cli/src/provider_cmd.rs`):
-  - Add Standard Compute, UberLLM (#7725), Requesty (#7794), LLMTR (#8117), WorldRouter (#8255), TeamoRouter (#8038).
-  - Truthful credential-cleanup recovery (`f13e2baec`), `/provider status` does not name env key blocked by unavailable pin (`e4fcb2680`).
-- **Auth Storage & Multi-Workspace Accounts** (`gjc-session/src/auth_store.rs`, `startup_auth.rs`, `gjc-cli/src/account_inventory.rs`, `credential_*.rs`, `subcmd/accounts.rs`):
-  - Per-workspace OpenAI Codex credentials (`email (workspace name)`), `org:<workspace>` in `--credential`/`/credential`/`gjc accounts pin|prefer`, ignore disabled rows for org preference uniqueness (#7903), preserve workspace name on dedupe & lease refresh (#8007/#8011), Codex CLI `auth.json` workspace scoping.
-  - Surface credential delete failures (#8095).
-  - Stale global `auth.credentialPins` does not abort session startup (#8012/#8013).
-  - Return `(api_key, Option<i64> credential_id)` on lookup (#8100).
-  - Keep disabled OAuth credential until replacement authenticates (#7851).
-  - Reject header-incompatible keys as `invalid_key` (#8267).
-- **Compaction & Fallback** (`gjc-session/src/compaction.rs`, `gjc-cli/src/model_fallback.rs`):
-  - Drop `transcriptFile` emergency trigger (#8081).
-  - Keep Responses reasoning summaries `[Assistant reasoning summary]:`, drop all other thinking & redactedThinking, scrub `[Assistant thinking]:` legacy parts (#8205/#8253).
-  - Mark kept turns after compaction with `thinking_prefix_invalidated = true` (#8258).
-  - Compaction candidates use active profile's default, not global `modelRoles.default` (#8225).
-  - Preserve scrubbed provider failure reasons in compaction candidate errors (#8222).
-  - Concurrency-saturation 429 wait (`fallback.concurrencyWaitMs`, honour `Retry-After`, bounded polls, deadline before rotation).
-- **ACP Mode** (`gjc-cli/src/acp/{agent,mapper,prompt,session,state}.rs`):
-  - Prevent tool-result fallback corruption, non-streamed text truncation, and dropped final reasoning summaries (#8243).
-  - Reuse matching-mode model catalog in thinking config updates (#8246).
-  - Preserve bounded permission comment and valid kind on reverse outcomes (#8249).
-  - Stop refusing prompts the session host would run (#8256).
-  - Coordinate SDK adapter changes (#7728/#7867/#8122/single-owner step 6) with `@sdk-lead`.
+### 3.2 Wave 2 Modules (`gjc-session` + `gjc-cli`) — COMPLETED
+- [x] **Models & Catalog** (`gjc-session`):
+  - Updated embedded `models.json` / `model-profiles.json` / `default_models.rs` / `catalog.rs` / `model_policy.rs` / `descriptor_*.rs`: added `agy`, `rapid-mlx`, `claude-fable-5-2`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gemini-4-carbon`; removed `google-antigravity`, `google-gemini-cli`, `eu.anthropic.claude-fable-5-1`; added Claude sibling family reference fallback (`find_anthropic_family_reference`); Rapid-MLX native catalog guard vs vLLM/SGLang (`#7882`); loopback direct discovery (`#8208`); Bedrock `has_bedrock_eu_inference_profile` & profile-only Fable 5.2; `model_cache.rs` CAS provenance rewrite (`#7754`) + `python3` sqlite3 fallback; `models.rs` pin relative `models.yml` path at creation (`#8235`), lazy `customReferenceMap` (`#8245`), credentialless provider registration on first load (`#7795`), discovery timeout read-only error fix (`#8194`), discovery input modalities (`e9765ff54`), `credential: store` validation, serialized custom model-profile writes (`4472e21464`), authHeader request-model detachment (`#8135`), canonical equivalence memo & reload reuse (`#7709/#7972`).
+- [x] **Resilient Model Presets & Autorouting** (`gjc-session/src/{model_presets,profile_names}.rs`, `gjc-cli/src/{autorouting,routing_settings,subcmd/{model_presets,local_provider}}.rs`):
+  - Separated `models_config_error()` from `preset_registry_error()` (`#8262/#8263`).
+  - Recovered from unreadable registry state via verified backup + quarantine (`#8278`).
+  - Verified signed rows independently of APIs supported by current build (`#8279`).
+  - Reported CLI failures cleanly without `[Uncaught Exception]` (`#8276`).
+  - Parsed identical registry state copies once per pass (`51bcb553ec`).
+  - Updated autorouting curated tier map (`openai-codex/gpt-6.2-sol`), fingerprint (`5e138d39...`), and deferred tier-map validation (`#8237`).
+- [x] **Provider Presets & Onboarding** (`gjc-cli/data/provider-presets.json`, `gjc-cli/src/provider_cmd.rs`):
+  - Added Standard Compute, UberLLM (`#7725`), Requesty (`#7794`), LLMTR (`#8117`), WorldRouter (`#8255`), TeamoRouter (`#8038`) (18 presets total).
+  - Resolved relative `--models-path` once with `absolute_config_path` + `.yml`/`.yaml` validation (`provider-custom` ENOENT fix).
+  - Added `credential: store` schema support, loopback direct discovery (`#8208`), header-incompatible key rejection (`#8267`), `/provider status` blocked env key fix (`e4fcb26802`).
+- [x] **Auth Storage & Multi-Workspace Accounts** (`gjc-session/src/{auth_store,startup_auth,usage_fetch,usage_rank}.rs`, `gjc-cli/src/{account_inventory,credential_*,oauth_*,subcmd/accounts}.rs`):
+  - Per-workspace OpenAI Codex credentials (`email (workspace name)`), `org:<workspace>` in `--credential`/`/credential`/`gjc accounts pin|prefer`, ignore disabled rows for org preference uniqueness (`f8db01fc6f`), preserve workspace name on dedupe & lease refresh (`#8007/#8011`), `orgId` usage dedupe (`792513b08d`).
+  - Surfaced credential disable failures + 5-min in-process block (`#8095`, `7b1cb74080`), removed `google-antigravity`/`google-gemini-cli` usage/login (`#8197`), `save_oauth_removing_disabled` (`#7851`).
+  - Stale global `auth.credentialPins` marks provider fail-closed instead of aborting startup (`#8012/#8013`).
+  - `python3` stdlib `sqlite3` fallback in `AuthDb::sqlite` when `sqlite3` CLI is absent.
+- [x] **Compaction & Fallback** (`gjc-ai/src/session_retry.rs`, `gjc-session/src/compaction.rs`, `gjc-session/prompts/compaction-summary-context.md`, `gjc-cli/src/credential_rotation.rs`):
+  - Kept Responses reasoning summaries `[Assistant reasoning summary]:`, dropped all other thinking & redactedThinking, scrubbed `[Assistant thinking]:` legacy parts (`#8205/#8253`), added `mark_kept_turn_thinking` (`#8258`).
+  - Preserved scrubbed provider failure reasons in compaction candidate errors (`#8222`).
+  - Added `ConcurrencyWaitTracker` (`fallback.concurrencyWaitMs`, bounded 1–15s jitter, `Retry-After` deadlines) & `mark_failed_credential_with_concurrency_deadline` (`f6fc03be91`..`9839141c3a`).
+- [x] **ACP Mode** (`gjc-cli/src/acp/{agent,broker,link,mapper,mod,prompt,rpc,session,state}.rs`):
+  - Saved-history merge & snapshot pagination (`#7728`), `_gjc/sdk/control` output publication (`#7751`), connection-loss survival & lone-surrogate sanitization (`#7867/#7872`), lock-refusal & `data.operatorMessage`/`live_session` preservation, Single-Owner Step 6 in-place re-attach, `#8243` event/replay integrity, `#8246` thinking catalog reuse, `#8249` bounded permission comments & kind, `#8256` prompt admission & unknown preset availability.

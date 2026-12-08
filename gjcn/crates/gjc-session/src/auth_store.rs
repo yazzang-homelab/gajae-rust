@@ -113,6 +113,43 @@ pub fn session_row(storage: &str) -> Option<i64> {
     session_rows().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(storage).copied()
 }
 
+/// 원본 `AuthStorage.#sessionCredentialUnavailable`(#8012/#8013, `e4fcb26802`):
+/// 전역 `auth.credentialPins`의 대상이 없거나 비활성일 때 세션 시작을 중단하지 않고
+/// 그 공급자만 fail-closed(선택된 자격 사용 불가)로 표시한다. 저장 공급자 이름 → 서식화된 선택자.
+pub fn unavailable_pins() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static UNAVAILABLE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    UNAVAILABLE.get_or_init(Default::default)
+}
+
+/// 공급자의 고정 자격을 사용 불가(fail-closed)로 표시한다(#8013).
+pub fn mark_pin_unavailable(storage: &str, selector: &str) {
+    unavailable_pins()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(storage.to_string(), selector.to_string());
+}
+
+/// 공급자에 사용 불가로 표시된 고정 선택자가 있으면 돌려준다(#8013, `e4fcb26802`).
+pub fn unavailable_pin(storage: &str) -> Option<String> {
+    unavailable_pins()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(storage)
+        .cloned()
+}
+
+/// 공급자의 사용 불가 고정 표시를 지운다.
+pub fn clear_unavailable_pin(storage: &str) {
+    unavailable_pins()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(storage);
+}
+
+/// 원본 `7b1cb74080`: 확정 OAuth 갱신 실패 뒤 디스크 비활성화 쓰기가 실패했을 때
+/// 다른 세션이 폐기된 자격을 피하도록 프로세스 안에서 5분간 막는 시간.
+pub const DEFINITIVE_DISABLE_FAILURE_BLOCK_MS: u64 = 5 * 60 * 1000;
+
 /// `--api-key`가 키를 정한 공급자(원본 `AuthStorage.hasRuntimeApiKey`, 저장 공급자 이름). 자격 회전이 건드리지 않는 고정이다.
 pub fn runtime_key_providers() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static KEYS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
@@ -163,14 +200,10 @@ pub fn blocked_until(storage: &str, kind: &str, row: i64, model: Option<&str>) -
         return None;
     }
     let Some(wanted) = model.map(|m| m.trim().to_lowercase()) else { return entries.iter().map(|e| e.until_ms).max() };
-    // 막힘 범위는 모델 id나 모델 계열(`opus`·`sonnet`·`haiku`)이다. Antigravity는 같은 할당량 풀의 모델에도 걸린다(그 모델 자체의 막힘이 없을 때).
-    let wanted_pool = if storage == "google-antigravity" { crate::usage_rank::antigravity_pool(&wanted) } else { None };
-    let exact = entries.iter().any(|e| e.model.as_ref().is_some_and(|m| m.to_lowercase() == wanted));
+    // 막힘 범위는 모델 id나 모델 계열(`opus`·`sonnet`·`haiku`)이다.
     let applies = |m: &str| {
         let scope = m.to_lowercase();
-        scope == wanted
-            || (matches!(scope.as_str(), "opus" | "sonnet" | "haiku") && wanted.contains(&scope))
-            || (wanted_pool.is_some() && !exact && crate::usage_rank::antigravity_pool(&scope) == wanted_pool)
+        scope == wanted || (matches!(scope.as_str(), "opus" | "sonnet" | "haiku") && wanted.contains(&scope))
     };
     entries.iter().filter(|e| e.model.as_deref().is_none_or(applies)).map(|e| e.until_ms).max()
 }
@@ -258,6 +291,55 @@ impl AuthDb {
         &self.path
     }
 
+    fn sqlite_python(&self, json: bool, sql: &str) -> Result<String, String> {
+        const PY_SCRIPT: &str = r#"
+import json, sqlite3, sys
+db_path, want_json = sys.argv[1], sys.argv[2] == "1"
+sql = sys.stdin.read()
+conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+try:
+    conn.execute("PRAGMA busy_timeout = 5000")
+    rows = None
+    buf = []
+    for line in sql.splitlines(True):
+        buf.append(line)
+        stmt = "".join(buf)
+        if sqlite3.complete_statement(stmt):
+            s = stmt.strip()
+            buf = []
+            if s:
+                cur = conn.execute(s)
+                if want_json and cur.description is not None:
+                    cols = [d[0] for d in cur.description]
+                    rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    rem = "".join(buf).strip()
+    if rem:
+        cur = conn.execute(rem)
+        if want_json and cur.description is not None:
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    if want_json and rows is not None:
+        print(json.dumps(rows))
+finally:
+    conn.close()
+"#;
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c")
+            .arg(PY_SCRIPT)
+            .arg(&self.path)
+            .arg(if json { "1" } else { "0" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("agent.db 쓰기에 sqlite3/python3 실행 파일이 필요하다: {e}"))?;
+        child.stdin.take().ok_or("python3 stdin")?.write_all(sql.as_bytes()).map_err(|e| format!("python3 입력: {e}"))?;
+        let out = child.wait_with_output().map_err(|e| format!("python3 실행: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("python3 sqlite3 실패: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     fn sqlite(&self, json: bool, sql: &str) -> Result<String, String> {
         let mut cmd = Command::new("sqlite3");
         cmd.arg("-batch").arg("-bail");
@@ -265,7 +347,11 @@ impl AuthDb {
             cmd.arg("-json");
         }
         cmd.arg(&self.path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("agent.db 쓰기에 sqlite3 실행 파일이 필요하다: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.sqlite_python(json, sql),
+            Err(e) => return Err(format!("agent.db 쓰기에 sqlite3 실행 파일이 필요하다: {e}")),
+        };
         let script = format!(".timeout 5000\n{sql}\n");
         child.stdin.take().ok_or("sqlite3 stdin")?.write_all(script.as_bytes()).map_err(|e| format!("sqlite3 입력: {e}"))?;
         let out = child.wait_with_output().map_err(|e| format!("sqlite3 실행: {e}"))?;
@@ -544,10 +630,57 @@ impl AuthDb {
         Ok(self.query(&sql)?.first().and_then(|r| r.get("n")?.as_i64()) == Some(1))
     }
 
-    /// 원본 `deleteAuthCredential`: 행 id로 비활성화(CAS가 어긋났지만 행이 여전히 시도한 갱신 토큰을 쥐고 있을 때).
+    /// 원본 `tryDisableAuthCredentialIfRevision`(#8095): 기대 `revision`이 일치하는 활성 행만 비활성화한다.
+    /// 행이 일치하지 않으면 `Ok(false)`, 디스크 쓰기 실패는 `Err`로 돌려준다(삼키지 않는다).
+    pub fn disable_if_revision(&self, id: i64, expected_revision: i64, cause: &str) -> Result<bool, String> {
+        let sql = format!(
+            "UPDATE auth_credentials SET disabled_cause = {}, revision = revision + 1, updated_at = {NOW_EPOCH} WHERE id = {id} AND revision = {expected_revision} AND disabled_cause IS NULL;\nSELECT changes() AS n;",
+            q(&normalize_disabled_cause(cause)),
+        );
+        Ok(self.query(&sql)?.first().and_then(|r| r.get("n")?.as_i64()) == Some(1))
+    }
+
+    /// 원본 `deleteAuthCredential`(#8095): 이미 비활성인 행은 건드리지 않고(`disabled_cause IS NULL`),
+    /// 쓰기 실패는 반드시 `Err`로 올린다.
     pub fn disable_by_id(&self, id: i64, cause: &str) -> Result<(), String> {
         let sql = format!("UPDATE auth_credentials SET disabled_cause = {}, revision = revision + 1, updated_at = {NOW_EPOCH} WHERE id = {id} AND disabled_cause IS NULL;", q(&normalize_disabled_cause(cause)));
         self.sqlite(false, &sql).map(|_| ())
+    }
+
+    /// 원본 `deleteAuthCredentialsForProvider`(#8095): 공급자의 모든 활성 행을 비활성화한다. 쓰기 실패는 `Err`.
+    pub fn disable_provider(&self, provider: &str, cause: &str) -> Result<(), String> {
+        let sql = format!(
+            "UPDATE auth_credentials SET disabled_cause = {}, revision = revision + 1, updated_at = {NOW_EPOCH} WHERE provider = {} AND disabled_cause IS NULL;",
+            q(&normalize_disabled_cause(cause)),
+            q(provider),
+        );
+        self.sqlite(false, &sql).map(|_| ())
+    }
+
+    /// 원본 `setOAuthOrganizationNameIfUnset`(`9f14f1b213`, #8011):
+    /// 갱신 임대가 이미 토큰을 커밋한 뒤, 다른 프로세스의 토큰 회전을 덮어쓰지 않고 한 트랜잭션 안에서
+    /// 현재 활성 OAuth 행이 같은 `organizationId`를 갖고 `organizationName`이 비어 있을 때만 이름을 채운다.
+    pub fn set_oauth_organization_name_if_unset(&self, id: i64, organization_id: &str, organization_name: &str) -> Result<bool, String> {
+        let name_trimmed = organization_name.trim();
+        let org_trimmed = organization_id.trim();
+        if name_trimmed.is_empty() || org_trimmed.is_empty() {
+            return Ok(false);
+        }
+        let sql = format!(
+            "BEGIN IMMEDIATE;\n\
+             UPDATE auth_credentials \
+             SET data = json_set(data, '$.organizationName', {name}), revision = revision + 1, updated_at = {NOW_EPOCH} \
+             WHERE id = {id} \
+               AND disabled_cause IS NULL \
+               AND credential_type = 'oauth' \
+               AND json_extract(data, '$.organizationId') = {org} \
+               AND COALESCE(TRIM(CAST(json_extract(data, '$.organizationName') AS TEXT)), '') = '';\n\
+             SELECT changes() AS n;\n\
+             COMMIT;",
+            name = q(name_trimmed),
+            org = q(org_trimmed),
+        );
+        Ok(self.query(&sql)?.first().and_then(|r| r.get("n")?.as_i64()) == Some(1))
     }
 
     /// 원본 `removeAuthCredentialsHard`(`/logout <공급자>`, `auth-storage.ts:8524`): 그 공급자의 행을 비활성 행까지 모두 지우고
@@ -604,11 +737,33 @@ impl AuthDb {
     }
 }
 
-/// 저장 OAuth 자격 → 요청에 쓰는 API 키 글자열(원본 `getOAuthApiKey`, `oauth/index.ts:528`).
-/// GitHub Copilot·Google 두 종·Kiro는 요청 시점에 메타데이터가 필요해 JSON, 나머지는 액세스 토큰 그대로.
+/// 원본 `AuthStorage.#withDuplicateOrganizationName`(`077c4674f6`, #8011):
+/// 레거시 Codex 행이 갱신으로 `organizationId`를 얻었을 때, 같은 신원 키의 다른 활성 행이 가진
+/// `organizationName`을 찾아 이어받는다(이름이 이미 있거나 `organizationId`가 없으면 `None`).
+pub fn find_duplicate_organization_name(provider: &str, entries: &[AuthRow], target_id: i64, updated: &Map<String, Value>) -> Option<String> {
+    if non_empty_trim(updated.get("organizationName")).is_some() {
+        return None;
+    }
+    non_empty_trim(updated.get("organizationId"))?;
+    let target_key = identity_key(provider, updated)?;
+    for entry in entries {
+        if entry.id == target_id || entry.kind != "oauth" {
+            continue;
+        }
+        let Ok(Value::Object(other)) = serde_json::from_str::<Value>(&entry.data) else { continue };
+        let Some(org_name) = non_empty_trim(other.get("organizationName")) else { continue };
+        if identity_key(provider, &other).as_deref() == Some(target_key.as_str()) {
+            return Some(org_name);
+        }
+    }
+    None
+}
+
+/// 저장 OAuth 자격 → 요청에 쓰는 API 키 글자열(원본 `getOAuthApiKey`, `oauth/index.ts:528`, #8197).
+/// GitHub Copilot·Kiro는 요청 시점에 메타데이터가 필요해 JSON, 나머지는 액세스 토큰 그대로.
 pub fn oauth_api_key(provider: &str, cred: &Value) -> Option<String> {
     let access = cred.get("access")?.as_str()?;
-    if !matches!(provider, "github-copilot" | "google-gemini-cli" | "google-antigravity" | "kiro") {
+    if !matches!(provider, "github-copilot" | "kiro") {
         return Some(access.to_string());
     }
     let mut m = Map::new();
@@ -740,6 +895,7 @@ mod tests {
 
     fn sqlite_ok() -> bool {
         Command::new("sqlite3").arg("--version").output().is_ok()
+            || Command::new("python3").args(["-c", "import sqlite3"]).status().is_ok_and(|s| s.success())
     }
 
     fn cred(v: Value) -> Map<String, Value> {
@@ -757,6 +913,30 @@ mod tests {
         assert_eq!(identity_key("kimi-code", &cred(json!({"access": "plain", "refresh": "r", "expires": 1}))), None);
         let codex = jwt(json!({"https://api.openai.com/profile": {"email": "Me@x.io"}, "https://api.openai.com/auth": {"chatgpt_account_id": "cg"}}));
         assert_eq!(identity_key("openai-codex", &cred(json!({"access": codex, "refresh": "r", "expires": 1}))).as_deref(), Some("email:me@x.io"));
+        // #8007: Codex workspace rows carry organizationId = accountId and get distinct identity keys per workspace.
+        assert_eq!(
+            identity_key("openai-codex", &cred(json!({"access": codex, "refresh": "r", "expires": 1, "accountId": "ws-1", "organizationId": "ws-1"}))).as_deref(),
+            Some("email:me@x.io|org:ws-1")
+        );
+        // #8011: refreshed legacy Codex row carries workspace name from duplicate named row of the same identity.
+        let named_row = AuthRow {
+            id: 2,
+            provider: "openai-codex".into(),
+            kind: "oauth".into(),
+            data: json!({"access": codex, "refresh": "r2", "expires": 2, "accountId": "ws-1", "organizationId": "ws-1", "organizationName": "Acme Team"}).to_string(),
+            identity_key: Some("email:me@x.io|org:ws-1".into()),
+            revision: 1,
+        };
+        let refreshed_legacy = cred(json!({"access": codex, "refresh": "r1", "expires": 3, "accountId": "ws-1", "organizationId": "ws-1"}));
+        assert_eq!(
+            find_duplicate_organization_name("openai-codex", &[named_row], 1, &refreshed_legacy).as_deref(),
+            Some("Acme Team")
+        );
+        // #8013: unavailable pin markers store and clear per storage provider.
+        mark_pin_unavailable("codex-test-pin", "id:99");
+        assert_eq!(unavailable_pin("codex-test-pin").as_deref(), Some("id:99"));
+        clear_unavailable_pin("codex-test-pin");
+        assert_eq!(unavailable_pin("codex-test-pin"), None);
     }
 
     #[test]

@@ -365,7 +365,9 @@ fn create_opencode_go_official_models() -> Vec<ModelObj> {
     let empty = ModelObj::new();
     let mut out = Vec::new();
     for id in IDS {
-        let meta = opencode_go_official(id).expect("공식 표와 id 목록은 항상 짝이 맞는다");
+        let Some(meta) = opencode_go_official(id) else {
+            continue;
+        };
         let (api, base) = opencode_resolve_api(id, &empty, OPENCODE_GO_BASE_PATH, opencode_go_override(id));
         out.push(obj(vec![
             ("id", Value::from(*id)),
@@ -476,13 +478,17 @@ fn models_dev_descriptors() -> Vec<DevDesc> {
     v[14].compat = Some(json!({"supportsDeveloperRole": false}));
     // 원본 순서는 xai → deepseek → deepinfra·xiaomi 4개는 deepinfra 뒤·minimax-coding-plan 앞이다.
     v.insert(9, deepseek);
-    let pos = v.iter().position(|x| x.key == "minimax-coding-plan").unwrap();
-    for (i, x) in xiaomi4.into_iter().enumerate() {
-        v.insert(pos + i, x);
+    if let Some(pos) = v.iter().position(|x| x.key == "minimax-coding-plan") {
+        for (i, x) in xiaomi4.into_iter().enumerate() {
+            v.insert(pos + i, x);
+        }
+    } else {
+        v.extend(xiaomi4);
     }
-    let copilot = v.iter_mut().find(|x| x.key == "github-copilot").unwrap();
-    // 원본 `OPENCODE_HEADERS`(`utils/oauth/github-copilot.ts:12`).
-    copilot.headers = Some(obj(vec![("User-Agent", Value::from("opencode/1.3.15"))]));
+    if let Some(copilot) = v.iter_mut().find(|x| x.key == "github-copilot") {
+        // 원본 `OPENCODE_HEADERS`(`utils/oauth/github-copilot.ts:12`).
+        copilot.headers = Some(obj(vec![("User-Agent", Value::from("opencode/1.3.15"))]));
+    }
     v
 }
 
@@ -582,12 +588,24 @@ fn dev_resolve_api(desc: &DevDesc, id: &str, raw: &ModelObj, base_url: &str) -> 
 fn dev_transform(key: &str, model: ModelObj, model_id: &str, raw: &ModelObj) -> Vec<ModelObj> {
     match key {
         "amazon-bedrock" => {
+            // #7778: Profile-only models emit only us. and global. inference profiles, never bare id.
+            if gjc_ai::model_family::is_bedrock_profile_only_model(model_id) {
+                let mut us_model = model.clone();
+                let us_id = format!("us.{model_id}");
+                us_model.insert("id".into(), Value::from(us_id.as_str()));
+                us_model.insert("name".into(), Value::from(to_model_name(raw.get("name"), &us_id)));
+                let mut global_model = model;
+                let global_id = format!("global.{model_id}");
+                global_model.insert("id".into(), Value::from(global_id.as_str()));
+                global_model.insert("name".into(), Value::from(to_model_name(raw.get("name"), &global_id)));
+                return vec![us_model, global_model];
+            }
             let cross = bedrock_cross_region_id(model_id);
             let mut bedrock = model;
             bedrock.insert("id".into(), Value::from(cross.as_str()));
             bedrock.insert("name".into(), Value::from(to_model_name(raw.get("name"), &cross)));
-            // Anthropic 계열은 EU 파생도 함께 낸다.
-            if model_id.starts_with("anthropic.claude-") {
+            // EU Geo 프로파일이 있는 Anthropic 계열만 EU 파생을 함께 낸다(Fable 5.1/5.2 제외).
+            if gjc_ai::model_family::has_bedrock_eu_inference_profile(model_id) {
                 let mut eu = bedrock.clone();
                 eu.insert("id".into(), Value::from(format!("eu.{model_id}")));
                 eu.insert("name".into(), Value::from(format!("{} (EU)", to_model_name(raw.get("name"), model_id))));
@@ -1672,6 +1690,21 @@ mod tests {
         // bedrock은 리전 접두 id + EU 파생을 낸다.
         let ids: Vec<&str> = models.iter().map(|m| st(m, "id")).filter(|i| i.contains("claude-sonnet")).collect();
         assert_eq!(ids, ["global.anthropic.claude-sonnet-4-5", "eu.anthropic.claude-sonnet-4-5"]);
+        // #7778: Fable 5.2는 us./global. 프로파일 전용(베어·EU 없음), Fable 5.1은 EU 없음.
+        let fable_payload = json!({
+            "amazon-bedrock": {"models": {
+                "anthropic.claude-fable-5-2": {"tool_call": true, "name": "Claude Fable 5.2", "limit": {"context": 1000000, "output": 128000}},
+                "anthropic.claude-fable-5-1": {"tool_call": true, "name": "Claude Fable 5.1", "limit": {"context": 1000000, "output": 128000}}
+            }}
+        });
+        let fable_models = map_models_dev_to_models(&fable_payload);
+        let fable_ids: Vec<&str> = fable_models.iter().map(|m| st(m, "id")).collect();
+        assert!(fable_ids.contains(&"us.anthropic.claude-fable-5-2"));
+        assert!(fable_ids.contains(&"global.anthropic.claude-fable-5-2"));
+        assert!(!fable_ids.contains(&"anthropic.claude-fable-5-2"));
+        assert!(!fable_ids.contains(&"eu.anthropic.claude-fable-5-2"));
+        assert!(fable_ids.contains(&"anthropic.claude-fable-5-1"));
+        assert!(!fable_ids.contains(&"eu.anthropic.claude-fable-5-1"));
         // 참조 지도는 더 큰 contextWindow를 고른다.
         let payload2 = json!({
             "xai": {"models": {"same-id": {"tool_call": true, "name": "S", "limit": {"context": 10, "output": 5}}}},

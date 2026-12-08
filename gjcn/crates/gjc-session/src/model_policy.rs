@@ -161,7 +161,7 @@ fn parse_known_model(model_id: &str) -> Parsed {
     let id = canonical_id(model_id);
     // Gemini
     let g = id.strip_suffix("-preview").unwrap_or(id);
-    if let Some(c) = re(&GEMINI, r"gemini-([0-9]+(?:\.[0-9]+){0,2})-(pro|flash|argon)\b").captures(g)
+    if let Some(c) = re(&GEMINI, r"gemini-([0-9]+(?:\.[0-9]+){0,2})-(pro|flash|argon|carbon)\b").captures(g)
         && let Some(version) = parse_semver(&c[1])
     {
         return Parsed::Gemini { kind: c[2].to_string(), version };
@@ -317,7 +317,16 @@ fn infer_anthropic_efforts(kind: &str, version: SemVer, m: &ModelObj) -> Vec<&'s
             return ANTHROPIC_HAIKU_5_5.to_vec();
         }
         if kind == "fable" {
-            return if api == "anthropic-messages" { DEFAULT_WITH_XHIGH.to_vec() } else { DEFAULT_REASONING.to_vec() };
+            // Fable 5.2+ on Anthropic Messages supports both xhigh and max; 5.0/5.1 support xhigh.
+            // Bedrock Converse lacks xhigh but supports max for Fable 5+.
+            if api == "anthropic-messages" {
+                return if gte(version, "5.2") {
+                    DEFAULT_WITH_XHIGH_AND_MAX.to_vec()
+                } else {
+                    DEFAULT_WITH_XHIGH.to_vec()
+                };
+            }
+            return DEFAULT_WITH_MAX.to_vec();
         }
         // Opus 4.7+·Sonnet 5는 Messages API에서 xhigh·max를 모두 둔다.
         let real_xhigh = api == "anthropic-messages" && ((kind == "opus" && gte(version, "4.7")) || (kind == "sonnet" && gte(version, "5.0")));
@@ -419,7 +428,7 @@ fn infer_supported_efforts(parsed: &Parsed, m: &ModelObj) -> Vec<&'static str> {
 
 fn infer_control_mode(m: &ModelObj, parsed: &Parsed) -> &'static str {
     match st(m, "api") {
-        "google-generative-ai" | "google-gemini-cli" | "google-vertex" => match parsed {
+        "google-generative-ai" | "google-vertex" => match parsed {
             Parsed::Gemini { version, .. } if gte(*version, "3.0") => "google-level",
             _ => "budget",
         },
@@ -479,9 +488,10 @@ fn infer_model_thinking(m: &ModelObj) -> Value {
     }
     let parsed = parse_known_model(st(m, "id"));
     let efforts = infer_supported_efforts(&parsed, m);
-    let (min, max) = (efforts[0], efforts[efforts.len() - 1]);
+    let min = efforts.first().copied().unwrap_or("minimal");
+    let max = efforts.last().copied().unwrap_or("high");
     let default = infer_default_effort(m, &parsed).filter(|d| efforts.contains(d));
-    let expanded = effort_index(max).unwrap_or(0) - effort_index(min).unwrap_or(0) + 1;
+    let expanded = effort_index(max).unwrap_or(0).saturating_sub(effort_index(min).unwrap_or(0)) + 1;
     let levels = (expanded != efforts.len()).then_some(efforts.as_slice());
     thinking_value(infer_control_mode(m, &parsed), min, max, default, levels)
 }
@@ -571,6 +581,14 @@ pub fn refresh_model_thinking(mut m: ModelObj) -> ModelObj {
     if !bo(&m, "reasoning") || !supports_reasoning_control(&m) {
         if !is_undef(&m, "thinking") {
             undef(&mut m, "thinking");
+        }
+        return m;
+    }
+    if st(&m, "api") == "antigravity-acp"
+        && let Some(t) = normalize_thinking(m.get("thinking").filter(|v| !v.is_null()))
+    {
+        if !thinkings_equal(m.get("thinking"), &t) {
+            m.insert("thinking".into(), t);
         }
         return m;
     }
@@ -990,14 +1008,32 @@ mod tests {
     }
 
     #[test]
-    fn fable_5_2는_anthropic_messages의_xhigh를_포함한_thinking을_받는다() {
+    fn fable_5_2는_anthropic_messages의_xhigh와_max를_포함한_thinking을_받는다() {
         let m = obj(json!({"id":"claude-fable-5-2","name":"Claude Fable 5.2","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://api.anthropic.com","reasoning":true,"input":["text","image"],"cost":{"input":5,"output":25,"cacheRead":0.5,"cacheWrite":6.25},"contextWindow":1000000,"maxTokens":128000}));
         let out = pass_model_list(&[Value::Object(m)]);
         let t = out[0].get("thinking").unwrap();
         assert_eq!(t.get("mode").and_then(Value::as_str), Some("anthropic-adaptive"));
-        assert_eq!((t["minLevel"].as_str(), t["maxLevel"].as_str()), (Some("minimal"), Some("xhigh")));
+        assert_eq!((t["minLevel"].as_str(), t["maxLevel"].as_str()), (Some("minimal"), Some("max")));
         // 이름은 정책이 `Claude`를 `Anthropic`으로 바꾼다.
         assert_eq!(out[0]["name"], "Anthropic Fable 5.2");
+        // Bedrock Fable 5.2는 xhigh 없이 max까지 지원한다.
+        let b = obj(json!({"id":"us.anthropic.claude-fable-5-2","name":"Claude Fable 5.2","api":"bedrock-converse-stream","provider":"amazon-bedrock","baseUrl":"https://bedrock-runtime.us-east-1.amazonaws.com","reasoning":true,"input":["text","image"],"cost":{"input":8,"output":40,"cacheRead":0.8,"cacheWrite":10},"contextWindow":1000000,"maxTokens":128000}));
+        let bout = pass_model_list(&[Value::Object(b)]);
+        let bt = bout[0].get("thinking").unwrap();
+        assert_eq!(bt["mode"].as_str(), Some("anthropic-adaptive"));
+        assert_eq!(bt["levels"], json!(["minimal", "low", "medium", "high", "max"]));
+    }
+
+    #[test]
+    fn gemini_4_carbon과_antigravity_acp_thinking을_처리한다() {
+        let carbon = obj(json!({"id":"gemini-4-carbon","name":"Gemini 4 Carbon","api":"google-generative-ai","provider":"google","baseUrl":"https://generativelanguage.googleapis.com/v1beta","reasoning":true,"input":["text","image"],"cost":{"input":2,"output":10,"cacheRead":0.1,"cacheWrite":0},"contextWindow":1048576,"maxTokens":32768}));
+        let out = pass_model_list(&[Value::Object(carbon)]);
+        let t = out[0].get("thinking").unwrap();
+        assert_eq!(t["mode"].as_str(), Some("google-level"));
+        assert_eq!((t["minLevel"].as_str(), t["maxLevel"].as_str()), (Some("low"), Some("high")));
+        let agy = obj(json!({"id":"gemini-4-neon","name":"Gemini 4 Neon","api":"antigravity-acp","provider":"agy","baseUrl":"acp://agy-cli","reasoning":true,"input":["text"],"thinking":{"mode":"effort","minLevel":"low","maxLevel":"high","levels":["low","high"]},"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":524288,"maxTokens":64000}));
+        let refreshed = refresh_model_thinking(agy);
+        assert_eq!(refreshed["thinking"]["levels"], json!(["low", "high"]));
     }
 
     #[test]
@@ -1037,16 +1073,16 @@ mod tests {
         assert!(parse_semver("4.11").is_none());
     }
 
-    /// 원본 0.20.0이 격리 HOME에서 `--list-models`로 남긴 `models.db`의 `static_fingerprint`(번들 조각의 지문).
+    /// 원본이 격리 HOME에서 `--list-models`로 남긴 `models.db`의 `static_fingerprint`(번들 조각의 지문).
     #[test]
     fn 번들_조각의_지문은_원본이_남긴_값과_같다() {
         let fp = |p: &str| {
             let bundled: Vec<Value> = bundled_models(p).into_iter().map(Value::Object).collect();
             crate::model_json::fingerprint_static(&pass_model_list(&bundled))
         };
-        assert_eq!(fp("anthropic"), "2huyoji7s6h1b");
+        assert_eq!(fp("anthropic"), "1ja3uzfuxyz8j");
         assert_eq!(fp("groq"), "2gah9lni5jnok");
         assert_eq!(fp("mistral"), "3cj55zhbbj7v3");
-        assert_eq!(fp("openai"), "1r4esgiqfbgkn");
+        assert_eq!(fp("openai"), "s1xqyg6e0t2f");
     }
 }

@@ -11,8 +11,8 @@ use crate::ModelRegistry;
 pub const BUILTIN_PROFILES_JSON: &str = include_str!("../data/model-profiles.json");
 /// 원본 `MODEL_PROFILE_DISCOVERY_QUERY`.
 pub const DISCOVERY_QUERY: &str = "models.profiles.list";
-/// 원본 `ModelProfileRegistryError`의 문구.
-pub const REGISTRY_ERROR_MESSAGE: &str = "The model profile registry is unavailable. Query models.profiles.list after fixing models.yml.";
+/// 원본 `ModelProfileRegistryError`의 문구(#8262/#8263).
+pub const REGISTRY_ERROR_MESSAGE: &str = "The model profile registry is unavailable. Query models.profiles.list after fixing models.yml or the model preset registry.";
 
 /// 원본 `LEGACY_MODEL_PROFILE_ALIASES`.
 const LEGACY_ALIASES: [(&str, &str); 2] = [("codex-standard", "codex-medium"), ("codex-sol61", "codex-pro")];
@@ -33,10 +33,15 @@ fn truncate_utf8(value: &str, max: usize) -> String {
 
 /// 원본 `diagnosticProfileEcho`: NFKC로 정규화하고 제어·서식 문자(`Cc`·`Cf`)의 연속을 공백 하나로 바꾼 뒤 256바이트로 자른다.
 fn diagnostic_echo(value: &str) -> String {
+    use std::sync::OnceLock;
     use unicode_normalization::UnicodeNormalization;
+    static CONTROLS: OnceLock<Option<regex::Regex>> = OnceLock::new();
     let normalized: String = value.nfkc().collect();
-    let controls = regex::Regex::new(r"[\p{Cc}\p{Cf}]+").expect("고정 정규식");
-    truncate_utf8(&controls.replace_all(&normalized, " "), REQUESTED_MAX_BYTES)
+    let cleaned = match CONTROLS.get_or_init(|| regex::Regex::new(r"[\p{Cc}\p{Cf}]+").ok()) {
+        Some(controls) => controls.replace_all(&normalized, " ").into_owned(),
+        None => normalized,
+    };
+    truncate_utf8(&cleaned, REQUESTED_MAX_BYTES)
 }
 
 /// 원본 `boundedAvailableProfiles`: 정렬한 이름을 차례로 담되, 세부 JSON이 2048바이트를 넘기게 하는 것은 건너뛴다.
@@ -96,16 +101,22 @@ pub fn resolve_alias<'a>(name: &'a str, has: &dyn Fn(&str) -> bool) -> &'a str {
     LEGACY_ALIASES.iter().find(|(old, new)| *old == name && has(new)).map_or(name, |(_, new)| new)
 }
 
-/// 원본 `validateModelProfileName`: 레지스트리 오류가 있으면 이름을 보기 전에 실패하고, 없는 이름이면 목록을 붙여 실패한다.
+/// 원본 `validateModelProfileName`(#8262/#8263): 별칭을 먼저 풀고 알려진 프로필이면 레지스트리 오류가 있어도 수락한다.
+/// 없는 이름일 때만 `registry_error`이면 레지스트리 오류, 아니면 알 수 없는 프로필 오류로 실패한다.
 pub fn validate(name: &str, ids: &[String], registry_error: bool) -> Result<String, ProfileError> {
-    if registry_error {
-        return Err(ProfileError::registry(Some(name)));
-    }
     let resolved = resolve_alias(name, &|candidate| ids.iter().any(|id| id == candidate));
     if !ids.iter().any(|id| id == resolved) {
+        if registry_error {
+            return Err(ProfileError::registry(Some(name)));
+        }
         return Err(ProfileError::unknown(name, ids));
     }
     Ok(resolved.to_string())
+}
+
+/// 원본 `projectModelProfileCatalog`(#8262/#8263): 레지스트리 오류가 있어도 표시할 프로필이 남아 있으면 목록을 돌려준다.
+pub fn should_reject_profile_catalog(ids: &[String], registry_error: bool) -> bool {
+    registry_error && ids.is_empty()
 }
 
 /// 내장 프로필의 이름들(표 차례).
@@ -155,11 +166,17 @@ mod tests {
     }
 
     #[test]
-    fn 레지스트리_오류는_이름보다_먼저다() {
-        let error = validate("a", &ids(&["a"]), true).unwrap_err();
+    fn 레지스트리_오류가_있어도_알려진_프로필은_수락하고_없는_이름만_거절한다() {
+        let known = ids(&["codex-pro", "a"]);
+        assert_eq!(validate("a", &known, true).unwrap(), "a");
+        assert_eq!(validate("codex-sol61", &known, true).unwrap(), "codex-pro");
+        let error = validate("missing", &known, true).unwrap_err();
         assert_eq!(error.code, "model_profile_registry_error");
         assert_eq!(error.message, REGISTRY_ERROR_MESSAGE);
-        assert_eq!(error.details, json!({"requestedProfile": "a", "availableProfiles": [], "discoveryQuery": DISCOVERY_QUERY}));
+        assert_eq!(error.details, json!({"requestedProfile": "missing", "availableProfiles": [], "discoveryQuery": DISCOVERY_QUERY}));
+        assert!(!should_reject_profile_catalog(&known, true));
+        assert!(should_reject_profile_catalog(&[], true));
+        assert!(!should_reject_profile_catalog(&[], false));
     }
 
     #[test]

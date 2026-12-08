@@ -11,8 +11,37 @@ use gjc_tools::path::{expand_path, lexical_normalize};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
-/// 원본 `ACP_TEXT_LIMIT`.
+/// 원본 `ACP_TEXT_LIMIT` (도구 미리보기 상한).
 const TEXT_LIMIT: usize = 4_000;
+/// 원본 `ACP_FINAL_TEXT_LIMIT` (`sdk/acp/final-text.ts`): 어시스턴트 응답 글 상한(100,000 UTF-16 단위).
+pub const FINAL_TEXT_LIMIT: usize = 100_000;
+
+/// 원본 `boundAcpFinalText`: UTF-16 단위 100,000자까지 보존한다(서로게이트 쌍 가운데서는 끊지 않는다).
+pub fn bound_final_text(value: &str) -> (String, bool) {
+    if utf16_len(value) <= FINAL_TEXT_LIMIT {
+        return (value.to_string(), false);
+    }
+    let mut out = String::new();
+    let mut units = 0;
+    for c in value.chars() {
+        let next = units + c.len_utf16();
+        if next > FINAL_TEXT_LIMIT {
+            break;
+        }
+        units = next;
+        out.push(c);
+    }
+    (out, true)
+}
+
+/// 원본 `normalizeReplayToolArguments` (#8243): 재생 중 문자열로 직렬화된 도구 인자를 JSON으로 푼다.
+pub fn normalize_replay_tool_arguments(value: Option<&Value>) -> Value {
+    match value {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.clone())),
+        Some(other) => other.clone(),
+    }
+}
 
 /// 한 메시지에서 글·생각을 이미 내보냈는가(원본 `MessageProgress`).
 #[derive(Default, Debug, Clone, Copy)]
@@ -298,13 +327,18 @@ fn readable_text(value: &Value) -> Option<String> {
     normalize_text(&value.to_string())
 }
 
-/// 원본 `extractToolCallContent`.
+/// 원본 `extractToolCallContent` (#8243).
 fn tool_call_content(value: &Value) -> Vec<Value> {
-    let mut content: Vec<Value> = content_blocks(value).map(|blocks| blocks.iter().filter_map(to_content).collect()).unwrap_or_default();
+    let rich: Vec<Value> = content_blocks(value).map(|blocks| blocks.iter().filter_map(to_content).collect()).unwrap_or_default();
+    let mut content = rich.clone();
     if let Some(id) = terminal_id(value)
         && !content.iter().any(|c| c["type"] == "terminal" && c["terminalId"] == id)
     {
         content.push(json!({"type": "terminal", "terminalId": id}));
+    }
+    // 구조화된 블록이 이미 결과를 담고 있으면 JSON/텍스트 폴백을 덧붙이지 않는다(이미지 base64 덤프·중복 방지).
+    if !rich.is_empty() {
+        return content;
     }
     match readable_text(value) {
         Some(text) if !has_equivalent_text(&content, &text) => content.push(text_content(&text)),
@@ -335,7 +369,9 @@ pub fn tool_call_start(tool_call_id: &str, tool: &str, args: &Value, intent: Opt
 
 fn assistant_text(message: &Value) -> String {
     let Some(blocks) = message.get("content").and_then(Value::as_array) else { return String::new() };
-    blocks.iter().filter_map(structured_text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
+    // 어시스턴트 응답 글은 도구 미리보기(4000자)로 자르지 않고 `bound_final_text`(100,000자)로 묶는다(#8243).
+    let joined = blocks.iter().filter_map(|b| string_prop(b, "text")).collect::<Vec<_>>().join("\n");
+    bound_final_text(&joined).0
 }
 
 fn message_chunk(kind: &str, text: &str) -> Value {
@@ -368,6 +404,17 @@ fn assistant_update(event: &Value, ctx: &mut Ctx) -> Vec<Value> {
                 ctx.progress.thought_emitted = true;
             }
             ("agent_thought_chunk", text)
+        }
+        // 델타 없이 끝에서만 도착한 추론 요약(`reasoning_summary_end`)을 놓치지 않는다(#8243).
+        Some("reasoning_summary_end") => {
+            if ctx.progress.thought_emitted {
+                return Vec::new();
+            }
+            let Some(summary) = inner.get("content").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                return Vec::new();
+            };
+            ctx.progress.thought_emitted = true;
+            ("agent_thought_chunk", summary.to_string())
         }
         Some("done") => {
             if ctx.progress.text_emitted {
@@ -569,5 +616,53 @@ mod tests {
         assert_eq!(out[1]["entries"][0]["status"], "completed");
         assert_eq!(out[1]["entries"][0]["_meta"]["gjcTodoStatus"], "abandoned");
         assert_eq!(out[1]["entries"][1]["status"], "pending");
+    }
+
+    #[test]
+    fn tool_result_structured_blocks_do_not_dump_fallback_json() {
+        // #8243: structured image block must not trigger JSON fallback dumping base64 as text.
+        let result = json!({"content": [{"type": "image", "data": "QUJDRA==", "mimeType": "image/png"}]});
+        let out = run(json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "read", "args": {}, "result": result}));
+        let content = out[0]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["content"]["type"], "image");
+        assert_eq!(content[0]["content"]["data"], "QUJDRA==");
+    }
+
+    #[test]
+    fn non_streamed_assistant_text_is_not_truncated_at_tool_preview_limit() {
+        // #8243: 6000-char non-streamed reply must not be cut at 4000-char tool preview limit.
+        let long_text = "a".repeat(6_000);
+        let msg = json!({"role": "assistant", "content": [{"type": "text", "text": long_text}]});
+        let out = run(json!({"type": "message_end", "message": msg}));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["content"]["text"].as_str().unwrap().len(), 6_000);
+        // Bound at 100_000 UTF-16 code units without splitting surrogate pairs.
+        let huge = "😀".repeat(60_000); // 120_000 UTF-16 code units
+        let (bounded, truncated) = bound_final_text(&huge);
+        assert!(truncated);
+        assert_eq!(utf16_len(&bounded), FINAL_TEXT_LIMIT);
+    }
+
+    #[test]
+    fn reasoning_summary_end_emits_thought_only_when_no_delta_was_emitted() {
+        // #8243: reasoning_summary_end without prior deltas emits agent_thought_chunk.
+        let mut progress = Progress::default();
+        let none = |_: &str| None;
+        let msg = json!({"role": "assistant"});
+        let mut ctx = Ctx { cwd: Path::new("/w"), tool_args: &none, progress: &mut progress };
+        let out = map_event(&json!({"type": "message_update", "message": msg, "assistantMessageEvent": {"type": "reasoning_summary_end", "content": "final summary"}}), &mut ctx);
+        assert_eq!(out, vec![json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "final summary"}})]);
+        assert!(ctx.progress.thought_emitted);
+        // Second summary end is suppressed because thought was already emitted.
+        let again = map_event(&json!({"type": "message_update", "message": msg, "assistantMessageEvent": {"type": "reasoning_summary_end", "content": "duplicate"}}), &mut ctx);
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn normalize_replay_tool_arguments_parses_json_strings() {
+        assert_eq!(normalize_replay_tool_arguments(Some(&json!(r#"{"path":"a.rs"}"#))), json!({"path": "a.rs"}));
+        assert_eq!(normalize_replay_tool_arguments(Some(&json!("not-json"))), json!("not-json"));
+        assert_eq!(normalize_replay_tool_arguments(None), json!({}));
     }
 }

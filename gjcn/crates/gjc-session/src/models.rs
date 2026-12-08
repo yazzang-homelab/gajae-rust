@@ -45,16 +45,17 @@ const KNOWN_APIS: [&str; 13] = [
     "bedrock-converse-stream",
     "google-generative-ai",
     "google-vertex",
-    "google-gemini-cli",
     "ollama-chat",
     "cursor-agent",
     "devin-acp",
+    "antigravity-acp",
     "kiro-codewhisperer-stream",
 ];
-const PROVIDER_KEYS: [&str; 18] = [
+const PROVIDER_KEYS: [&str; 19] = [
     "baseUrl",
     "apiKey",
     "apiKeyEnv",
+    "credential",
     "api",
     "headers",
     "compat",
@@ -293,6 +294,7 @@ pub fn provider_env_names(provider: &str) -> &'static [&'static str] {
         "tavily" => &["TAVILY_API_KEY"],
         "parallel" => &["PARALLEL_API_KEY"],
         "kagi" => &["KAGI_API_KEY"],
+        "keenable" => &["KEENABLE_API_KEY"],
         "kiro" => &["KIRO_API_KEY", "AWS_BEARER_TOKEN_KIRO"],
         "github-copilot" => &["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
         "anthropic" => &["ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
@@ -308,6 +310,7 @@ pub fn provider_env_names(provider: &str) -> &'static [&'static str] {
         "nanogpt" => &["NANO_GPT_API_KEY"],
         "lm-studio" => &["LM_STUDIO_API_KEY"],
         "omlx" => &["OMLX_API_KEY"],
+        "rapid-mlx" => &["RAPID_MLX_API_KEY"],
         "ollama" => &["OLLAMA_API_KEY"],
         "ollama-cloud" => &["OLLAMA_CLOUD_API_KEY"],
         "llama.cpp" => &["LLAMA_CPP_API_KEY"],
@@ -332,8 +335,6 @@ fn provider_base_url_env_keys(provider: &str) -> Vec<String> {
     let mut keys: Vec<String> = match provider {
         "anthropic" => vec!["ANTHROPIC_BASE_URL".into()],
         "google" => vec!["GOOGLE_BASE_URL".into(), "GEMINI_BASE_URL".into()],
-        "google-antigravity" => vec!["GOOGLE_ANTIGRAVITY_BASE_URL".into(), "GOOGLE_BASE_URL".into(), "GEMINI_BASE_URL".into()],
-        "google-gemini-cli" => vec!["GOOGLE_GEMINI_CLI_BASE_URL".into(), "GOOGLE_BASE_URL".into(), "GEMINI_BASE_URL".into()],
         "google-vertex" => vec!["GOOGLE_VERTEX_BASE_URL".into(), "GOOGLE_BASE_URL".into(), "GEMINI_BASE_URL".into()],
         "openai" => vec!["OPENAI_BASE_URL".into()],
         _ => Vec::new(),
@@ -416,6 +417,10 @@ struct ProviderAuth {
     api_key_env: Option<String>,
     /// `auth: none` — 자격 없이 쓰는 공급자(원본 `keylessProviders`, `model-registry.ts:4193`).
     auth_none: bool,
+    /// `authHeader` — true일 때 요청별 사본의 Authorization 헤더에 Bearer 토큰을 싣는다(#8135).
+    auth_header: Option<bool>,
+    /// `credential: store` — 저장 자격(agent.db) 사용 선언.
+    credential_store: bool,
 }
 
 /// `models.yml` 파싱 결과.
@@ -946,7 +951,17 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
     let mut base_url = opt_nonempty_str(p, "baseUrl", &path, issues).map(str::to_string);
     let provider_base_url = base_url.clone();
     let mut api_key = opt_nonempty_str(p, "apiKey", &path, issues).map(str::to_string);
+    let raw_api_key = api_key.clone();
     let mut api_key_env = opt_nonempty_str(p, "apiKeyEnv", &path, issues).map(str::to_string);
+    let raw_api_key_env = api_key_env.clone();
+    let credential = match p.get("credential") {
+        None => None,
+        Some(Value::String(s)) if s == "store" => Some("store"),
+        Some(_) => {
+            issues.add(&format!("{path}/credential"), "Invalid input: expected \"store\"");
+            None
+        }
+    };
     let api = opt_nonempty_str(p, "api", &path, issues).map(str::to_string);
     check_api(api.as_deref(), &path, issues);
     let provider_headers = opt_headers(p, "headers", &path, issues);
@@ -962,7 +977,7 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
     if p.contains_key("transport") && !pi_native {
         issues.add(&format!("{path}/transport"), "Invalid input: expected \"pi-native\"");
     }
-    opt_bool(p, "authHeader", &path, issues);
+    let auth_header = opt_bool(p, "authHeader", &path, issues);
     let provider_retention = opt_cache_retention(p, &path, issues);
     let provider_idle = opt_stream_idle_ms(p, &path, issues);
     let provider_rt = opt_request_transform(p, &path, issues);
@@ -971,6 +986,8 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
     // openaiCompat
     let mut compat_defaults: Option<Map<String, Value>> = None;
     let mut oc_base_url: Option<String> = None;
+    let mut oc_api_key: Option<String> = None;
+    let mut oc_api_key_env: Option<String> = None;
     let mut effective_api = api.clone();
     let mut has_openai_compat = false;
     if let Some(oc) = opt_object(p, "openaiCompat", &path, issues) {
@@ -986,9 +1003,11 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
             None => {}
         }
         if let Some(k) = opt_nonempty_str(oc, "apiKey", &ocp, issues) {
+            oc_api_key = Some(k.to_string());
             api_key.get_or_insert_with(|| k.to_string());
         }
         if let Some(k) = opt_nonempty_str(oc, "apiKeyEnv", &ocp, issues) {
+            oc_api_key_env = Some(k.to_string());
             api_key_env.get_or_insert_with(|| k.to_string());
         }
         effective_api.get_or_insert_with(|| "openai-completions".to_string());
@@ -1061,6 +1080,50 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
     let mut fail = |e: String| {
         sem.get_or_insert(e);
     };
+    if credential == Some("store") {
+        if raw_api_key.is_some() {
+            fail(format!(
+                "Provider {name}: \"credential: store\" cannot be combined with \"apiKey\"; \"credential: store\" already declares the credential."
+            ));
+        }
+        if raw_api_key_env.is_some() {
+            fail(format!(
+                "Provider {name}: \"credential: store\" cannot be combined with \"apiKeyEnv\"; \"credential: store\" already declares the credential."
+            ));
+        }
+        if auth.as_deref() == Some("oauth") {
+            fail(format!(
+                "Provider {name}: \"credential: store\" cannot be combined with \"auth: oauth\"; the store declaration already supplies an API key credential."
+            ));
+        }
+        if auth.as_deref() == Some("none") {
+            fail(format!(
+                "Provider {name}: \"credential: store\" requires authentication and cannot be combined with \"auth: none\"."
+            ));
+        }
+        if oc_api_key.is_some() {
+            fail(format!(
+                "Provider {name}: \"credential: store\" cannot be combined with \"openaiCompat.apiKey\"; the local OpenAI-compatible descriptor declares its own credential."
+            ));
+        }
+        if oc_api_key_env.is_some() {
+            fail(format!(
+                "Provider {name}: \"credential: store\" cannot be combined with \"openaiCompat.apiKeyEnv\"; the local OpenAI-compatible descriptor declares its own credential."
+            ));
+        }
+        if has_openai_compat {
+            fail(format!(
+                "Provider {name}: \"credential: store\" cannot be combined with \"openaiCompat\"; the local OpenAI-compatible descriptor marks the provider keyless, so the stored credential would not be enforced."
+            ));
+        }
+        let any_bedrock = api.as_deref() == Some("bedrock-converse-stream")
+            || model_values.iter().any(|m| m.get("api").and_then(Value::as_str) == Some("bedrock-converse-stream"));
+        if any_bedrock {
+            fail(format!(
+                "Provider {name}: \"credential: store\" is not supported with \"api: bedrock-converse-stream\" at provider or model level; that API resolves credentials from its AWS credential chain."
+            ));
+        }
+    }
     if pi_native && streaming_idle {
         fail(format!(
             "Provider {name}: \"streamIdleTimeoutMs\" is not supported with \"transport: pi-native\"; configure it on the auth-gateway's upstream model."
@@ -1073,6 +1136,7 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
             && provider_compat.is_none()
             && api_key.is_none()
             && api_key_env.is_none()
+            && credential != Some("store")
             && !disable_strict
             && !p.contains_key("requestTransform")
             && !p.contains_key("cacheRetention")
@@ -1082,7 +1146,7 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
             && !p.contains_key("discovery");
         if nothing {
             fail(format!(
-                "Provider {name}: must specify \"baseUrl\", \"headers\", \"apiKey\", \"compat\", \"requestTransform\", \"cacheRetention\", \"streamIdleTimeoutMs\", \"disableStrictTools\", \"modelOverrides\", \"discovery\", \"openaiCompat\", or \"models\""
+                "Provider {name}: must specify \"baseUrl\", \"headers\", \"apiKey\", \"compat\", \"requestTransform\", \"cacheRetention\", \"streamIdleTimeoutMs\", \"disableStrictTools\", \"modelOverrides\", \"discovery\", \"openaiCompat\", \"credential: store\", or \"models\""
             ));
         }
     } else {
@@ -1090,9 +1154,9 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
             fail(format!("Provider {name}: \"baseUrl\" is required when defining custom models."));
         }
         let uses_chain = api.as_deref() == Some("bedrock-converse-stream");
-        if !uses_chain && api_key.is_none() && api_key_env.is_none() && auth.as_deref().unwrap_or("apiKey") != "none" {
+        if !uses_chain && api_key.is_none() && api_key_env.is_none() && credential != Some("store") && auth.as_deref().unwrap_or("apiKey") != "none" {
             fail(format!(
-                "Provider {name}: custom models need a credential source, but none is configured. \"auth\" only selects the scheme (\"auth: apiKey\" does not supply a key). Fix by adding \"apiKeyEnv: <ENV_VAR>\" (recommended) or \"apiKey: <literal-key>\", or set \"auth: none\" if the endpoint is genuinely unauthenticated."
+                "Provider {name}: custom models need a credential source, but none is configured. \"auth\" only selects the scheme (\"auth: apiKey\" does not supply a key). Fix by adding \"apiKeyEnv: <ENV_VAR>\" (recommended) or \"apiKey: <literal-key>\", or set \"auth: none\" if the endpoint is genuinely unauthenticated. A key already stored by an earlier provider setup or \"auth login\" is declared with \"credential: store\"."
             ));
         }
     }
@@ -1105,7 +1169,13 @@ fn parse_provider(name: &str, pv: &Value, env: &CredentialEnv, issues: &mut Issu
 
     out.providers.insert(
         name.to_string(),
-        ProviderAuth { api_key: api_key.map(Secret::new), api_key_env, auth_none: auth.as_deref() == Some("none") },
+        ProviderAuth {
+            api_key: api_key.map(Secret::new),
+            api_key_env,
+            auth_none: auth.as_deref() == Some("none"),
+            auth_header,
+            credential_store: credential == Some("store"),
+        },
     );
     // 원본 `#loadCustomModels`(`model-registry.ts:4195~4245`)가 디스커버리 공급자를 만들 때 읽는 설정.
     out.configured.insert(
@@ -1445,7 +1515,16 @@ pub struct ModelRegistry {
     stored: Vec<StoredCredential>,
     /// `agent.db` 경로. 만료된 저장 OAuth 자격의 갱신(`set_oauth_refresh_hook`)이 쓴다. 파일 없이 만든 레지스트리는 비어 있다.
     agent_db: std::path::PathBuf,
-    /// models.yml 공급자별 디스커버리 원본 설정.
+    /// 생성 시 절대 경로로 고정한 `models.yml` 경로(#8235).
+    models_path: std::path::PathBuf,
+    /// 생성 시 절대 경로로 고정한 `models.db` 경로(#8235).
+    cache_db_path: std::path::PathBuf,
+    /// 자격 없이 쓰는 공급자 집합(`auth: none`·암묵 로컬·`allowUnauthenticated` 설명자, #7795).
+    keyless_providers: std::collections::HashSet<String>,
+    /// 직전 발견에 사용한 공급자별 키(오프라인 새로 고침 재사용, `e913626aac`).
+    provider_evidence_api_keys: HashMap<String, String>,
+    /// 직전 발견의 공급자별 `(auth_generation, endpoint)` 증거(`e913626aac`).
+    descriptor_discovery_evidence: HashMap<String, (String, String)>,
     /// models.yml 공급자별 디스커버리 원본 설정.
     configured: BTreeMap<String, ConfiguredSpec>,
     /// models.yml 공급자별 번들 모델 재정의(원본 `#providerOverrides`).
@@ -1550,18 +1629,28 @@ fn convert_cloud_models(provider: &str, models: impl IntoIterator<Item = crate::
     out
 }
 
+/// 상대 경로를 생성 시점의 `current_dir()` 기준 절대 경로로 고정한다(#8235).
+fn pin_absolute_path(path: &std::path::Path) -> std::path::PathBuf {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// 원본 `PROVIDER_DESCRIPTORS`의 순서(암묵 로컬 공급자와 아직 옮기지 않은 github-copilot·cursor·kiro 제외), 이어서 특수 공급자
-/// (`#specialProviderDescriptors`: google-antigravity·google-gemini-cli·openai-codex). 새로 고침은 `model_manager::is_refresh_provider`인 것만 한다.
-const CLOUD_DISCOVERY_ORDER: [&str; 50] = [
+/// (`#specialProviderDescriptors`: openai-codex). 새로 고침은 `model_manager::is_refresh_provider`인 것만 한다.
+const CLOUD_DISCOVERY_ORDER: [&str; 49] = [
     "anthropic", "alibaba-token-plan", "openai", "opencodex", "groq", "huggingface", "cerebras", "fireworks", "firepass", "fugu", "xai", "deepseek",
     "deepinfra", "mistral", "nvidia", "nanogpt", "opencode-zen", "opencode-go", "commandcode-goat", "openrouter", "kilo", "vercel-ai-gateway",
     "ollama-cloud", "cloudflare-ai-gateway", "kimi-code", "qwen-portal", "synthetic", "venice", "litellm", "vllm", "sglang", "moonshot", "qianfan",
     "together", "xiaomi", "xiaomi-token-plan-ams", "xiaomi-token-plan-cn", "xiaomi-token-plan-sgp", "zenmux", "opengateway", "bizrouter", "mara",
-    "zai", "glm-zcode", "jetbrains-junie", "devin", "google", "google-antigravity", "google-gemini-cli", "openai-codex",
+    "zai", "glm-zcode", "jetbrains-junie", "devin", "agy", "google", "openai-codex",
 ];
 
 /// 원본 설명자의 `allowUnauthenticated`(자격 없이도 찾는 공급자). 자격이 하나도 없으면 증거는 `credentialless:<id>`다.
-const KEYLESS_DESCRIPTORS: [&str; 4] = ["opencodex", "vllm", "sglang", "devin"];
+const KEYLESS_DESCRIPTORS: [&str; 5] = ["opencodex", "vllm", "sglang", "devin", "agy"];
+/// 암묵 로컬 공급자 5종(`#addImplicitDiscoverableProviders`).
+const IMPLICIT_LOCAL_PROVIDERS: [&str; 5] = ["ollama", "llama.cpp", "lm-studio", "omlx", "rapid-mlx"];
 
 /// 원본 `#mergeRegistryModelMetadata`(`model-registry.ts:3650`)를 한 공급자의 기본 목록에 적용한다.
 /// 같은 provider/id가 있으면 레지스트리 메타데이터가 이기고(api가 다르면 이름·비용·한도만), 요청 경로(baseUrl·헤더·OAuth 여부)는
@@ -1690,7 +1779,10 @@ impl ModelRegistry {
     }
 
     fn load_inner(paths: &Paths, env: CredentialEnv, with_settings: bool) -> Result<ModelRegistry, String> {
-        let file = paths.models_yml();
+        // 상대 경로는 생성 시점에 한 번만 절대 경로로 고정한다(#8235).
+        let file = pin_absolute_path(&paths.models_yml());
+        let cache_db_path = file.with_file_name("models.db");
+        let agent_db_path = pin_absolute_path(&paths.agent_db());
         // 원본 `parseModelsConfigSnapshot`·`#loadCustomModels`: models.yml이 깨졌으면 그 설정만 버리고 오류를 남긴다.
         // 인쇄 모드는 조용히 번들 모델로 돌고, 대화형은 시작 알림으로 보인다(`main.ts:2810`).
         let (text, read_error) = match std::fs::read_to_string(&file) {
@@ -1718,6 +1810,8 @@ impl ModelRegistry {
         if read_error.is_some() {
             registry.models_error = read_error;
         }
+        registry.models_path = file;
+        registry.cache_db_path = cache_db_path;
         if with_settings {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let settings = crate::settings::Settings::load(paths, &cwd);
@@ -1729,19 +1823,46 @@ impl ModelRegistry {
                 acc
             });
         }
+        // #7795: 첫 정적 적재 시점에 자격 없는 설명자 공급자를 등록해 오프라인·서브에이전트에서도 인증된 것으로 센다.
+        registry.register_credentialless_descriptor_providers();
         registry.registry = std::sync::Arc::new(crate::model_presets::load_accepted(paths.agent_dir()));
         let disabled = registry.disabled.clone();
-        registry.add_bundled(&paths.agent_db(), &disabled);
+        registry.add_bundled(&agent_db_path, &disabled);
         registry.load_cached_standard();
         registry.load_cached_configured();
         Ok(registry)
     }
 
+    /// 원본 `#registerCredentiallessDescriptorProviders`(#7795): `disabledProviders`와 `models.yml` 설정 공급자를 뺀
+    /// 자격 없는 설명자·암묵 로컬 공급자 및 `auth: none` 설정 공급자를 `keyless_providers`에 등록한다.
+    fn register_credentialless_descriptor_providers(&mut self) {
+        self.keyless_providers.clear();
+        for (provider, pa) in &self.providers {
+            if pa.auth_none && !self.disabled.iter().any(|d| d == provider) {
+                self.keyless_providers.insert(provider.clone());
+            }
+        }
+        for &provider in KEYLESS_DESCRIPTORS.iter().chain(IMPLICIT_LOCAL_PROVIDERS.iter()) {
+            if !self.disabled.iter().any(|d| d == provider) && !self.providers.contains_key(provider) {
+                self.keyless_providers.insert(provider.to_string());
+            }
+        }
+    }
+
+    /// 생성 시 절대 경로로 고정한 `models.yml` 경로(#8235).
+    pub fn models_path(&self) -> &std::path::Path {
+        &self.models_path
+    }
+
+    /// 생성 시 절대 경로로 고정한 `models.db` 경로(#8235).
+    pub fn cache_db_path(&self) -> &std::path::Path {
+        &self.cache_db_path
+    }
+
     /// 원본 `ModelRegistry.getActiveProviders()`(`model-registry.ts:7287`)의 정적 근사: 쓸 수 있는 모델이 하나라도 있는 공급자와 연결 종류.
-    /// 끈 공급자는 뺀다. `auth: none` 공급자와 자격 없는 로컬 공급자(ollama·llama.cpp·lm-studio·omlx)는 `credentialless`, 나머지는 `credential`.
+    /// 끈 공급자는 뺀다. `auth: none` 공급자와 자격 없는 로컬·설명자 공급자는 `credentialless`, 나머지는 `credential`.
     /// 같은 공급자가 둘이면 `credential`이 이기고, 공급자 id는 UTF-8 바이트 순서로 센다(`sdk/providers.ts` `projectActiveProviderDescriptors`).
     pub fn active_providers(&self) -> Vec<(String, &'static str)> {
-        const LOCAL: [&str; 4] = ["ollama", "llama.cpp", "lm-studio", "omlx"];
         let mut active: BTreeMap<String, &'static str> = BTreeMap::new();
         let providers = self.models.iter().map(|m| m.provider.as_str()).chain(self.unsupported.iter().map(|m| m.provider.as_str()));
         for provider in providers {
@@ -1749,7 +1870,11 @@ impl ModelRegistry {
                 continue;
             }
             let none = self.providers.get(provider).is_some_and(|p| p.auth_none);
-            let kind = if none || (LOCAL.contains(&provider) && !self.has_auth(provider)) { "credentialless" } else { "credential" };
+            let kind = if none || (self.keyless_providers.contains(provider) && !self.has_auth(provider)) {
+                "credentialless"
+            } else {
+                "credential"
+            };
             // 자격이 필요한 공급자는 자격이 풀려야 쓸 수 있다(원본 `#isModelAvailable`).
             if kind == "credential" && !self.has_auth(provider) {
                 continue;
@@ -1957,7 +2082,7 @@ impl ModelRegistry {
 
     /// 공급자 하나를 기다려 새로 고치고 찾은 모델을 합친다(원본 `refreshProvider`).
     fn refresh_provider(&mut self, provider: &str) {
-        let models_db = self.agent_db.with_file_name("models.db");
+        let models_db = self.resolved_cache_db_path();
         let overrides = self.override_index();
         let implicit: Vec<ConfiguredInput> = self.implicit_inputs().into_iter().filter(|i| i.provider == provider).collect();
         let configured: Vec<ConfiguredInput> = self.configured_inputs().into_iter().filter(|i| i.provider == provider).collect();
@@ -1968,13 +2093,21 @@ impl ModelRegistry {
         self.add_discovered(found);
     }
 
+    fn resolved_cache_db_path(&self) -> std::path::PathBuf {
+        if !self.cache_db_path.as_os_str().is_empty() {
+            self.cache_db_path.clone()
+        } else {
+            self.agent_db.with_file_name("models.db")
+        }
+    }
+
     /// 암묵 로컬 provider 찾기를 다른 스레드에서 돌릴 수 있게 떼어 낸다(원본 `refreshInBackground("online-if-uncached")`:
     /// 세션을 열 때 기다리지 않고 찾는다, `sdk/session.ts:767`). 돌려받은 결과는 [`ModelRegistry::add_discovered`]로 더한다.
     pub fn local_discovery(&self) -> impl FnOnce() -> Vec<ListedModel> + Send + 'static {
         let cloud = self.cloud_discovery_inputs();
         let configured = self.configured_inputs();
         let implicit = self.implicit_inputs();
-        let models_db = self.agent_db.with_file_name("models.db");
+        let models_db = self.resolved_cache_db_path();
         let overrides = self.override_index();
         move || {
             // 원본 `#discoverProviderModels`: 암묵·설정 공급자 모두 같은 새로 고침(`online-if-uncached` + 행 쓰기)을 돈다.
@@ -1993,14 +2126,99 @@ impl ModelRegistry {
         }
     }
 
-    /// 암묵 로컬 공급자 4종(ollama·llama.cpp·lm-studio·omlx)의 디스커버리 입력. 원본 `#addImplicitDiscoverableProviders`:
+    /// 직전 발견의 공급자 증거를 기록한다(오프라인 재적재 시 회전 계정 캐시 재사용용, `e913626aac`).
+    pub fn record_discovery_evidence(&mut self, provider: &str, api_key: Option<String>, auth_generation: String, endpoint: String) {
+        if let Some(key) = api_key {
+            self.provider_evidence_api_keys.insert(provider.to_string(), key);
+        } else {
+            self.provider_evidence_api_keys.remove(provider);
+        }
+        self.descriptor_discovery_evidence.insert(provider.to_string(), (auth_generation, endpoint));
+    }
+
+    /// 원본 `#offlineDiscoveryEvidenceKey`(`e913626aac`·`fb6c5c27f3`·`a9f72cb49e`·`0708237f80`):
+    /// 오프라인 새로 고침에서는 설정 키·핀이 없는 공급자에 한해 직전 게시 증거의 저장 키가 여전히 유효하고
+    /// 증거 세대가 일치할 때만 그 키를 재사용한다(회전 계정 캐시 드롭 방지).
+    pub fn offline_discovery_evidence_key(&self, provider: &str) -> Option<String> {
+        if self.config_api_key(provider).is_some() {
+            return None;
+        }
+        let storage = if provider == "openai-codex-device" { "openai-codex" } else { provider };
+        let has_pin = crate::auth_store::pins()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(storage);
+        if has_pin {
+            return None;
+        }
+        let (recorded_gen, _) = self.descriptor_discovery_evidence.get(provider)?;
+        let api_key = self.provider_evidence_api_keys.get(provider)?;
+        let still_stored = self
+            .stored
+            .iter()
+            .filter(|c| c.provider == provider)
+            .any(|row| self.stored_row_key(row).as_deref() == Some(api_key.as_str()));
+        if !still_stored {
+            return None;
+        }
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64);
+        let rows: Vec<(i64, &str, Value)> = self
+            .stored
+            .iter()
+            .filter(|c| c.provider == provider)
+            .map(|c| (c.id, c.kind.as_str(), serde_json::from_str::<Value>(&c.data).unwrap_or(Value::Null)))
+            .collect();
+        let env_key = provider_env_names(provider).iter().find_map(|n| self.env.get(n));
+        let current_gen = crate::model_manager::stored_auth_evidence(provider, &rows, api_key, &|name| self.env.get(name), env_key, now_ms)?;
+        if &current_gen == recorded_gen {
+            Some(api_key.clone())
+        } else {
+            None
+        }
+    }
+
+    /// 오프라인 새로 고침: 네트워크 없이 출처가 맞는 캐시만 반영한다(회전 계정 증거 재사용 + 루프백 vLLM/SGLang·Rapid-MLX 바인딩 캐시 강제).
+    pub fn refresh_offline(&mut self) {
+        use crate::model_manager::{ModelsDev, ReqwestHttp, Strategy, descriptor_provenance_for, discover_provider, local_identity_guard_version, normalize_discovery_evidence_endpoint};
+        let models_db = self.resolved_cache_db_path();
+        if models_db.as_os_str().is_empty() {
+            return;
+        }
+        let overrides = self.override_index();
+        let http: std::sync::Arc<dyn crate::model_manager::Http> = std::sync::Arc::new(ReqwestHttp);
+        let mut found = Vec::new();
+        for input in self.implicit_inputs().into_iter().chain(self.configured_inputs()) {
+            found.extend(configured_discovery::refresh_with_strategy(http.clone(), &models_db, &input, Strategy::Offline));
+        }
+        let dev = ModelsDev::global();
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        for d in self.cloud_discovery_inputs_for_strategy(Strategy::Offline) {
+            let endpoint = normalize_discovery_evidence_endpoint(d.base_url.as_deref().unwrap_or_default());
+            let expected = d.auth_evidence.as_deref().and_then(|e| descriptor_provenance_for(&d.provider, e, &endpoint, d.project_id.as_deref()));
+            if local_identity_guard_version(&d.provider, &endpoint).is_some() {
+                let bound = expected.as_deref().is_some_and(|exp| {
+                    crate::model_cache::read_model_cache(&d.provider, 24 * 60 * 60 * 1000, now_ms, &models_db, None)
+                        .is_some_and(|c| c.dynamic_model_ids.is_some() && c.dynamic_model_provenance.as_deref() == Some(exp))
+                });
+                if !bound {
+                    continue;
+                }
+            }
+            let models = discover_provider(http.clone(), dev, &models_db, &d, Strategy::Offline).unwrap_or_default();
+            found.extend(convert_cloud_models(&d.provider, models, &overrides));
+        }
+        self.add_discovered(found);
+    }
+
+    /// 암묵 로컬 공급자 5종(ollama·llama.cpp·lm-studio·omlx·rapid-mlx)의 디스커버리 입력. 원본 `#addImplicitDiscoverableProviders`:
     /// models.yml에 있거나 끈 공급자는 건너뛰고, `agent.db` 경로가 없는 레지스트리(시험·임베딩)도 건너뛴다.
     fn implicit_inputs(&self) -> Vec<ConfiguredInput> {
-        const SPECS: [(&str, &str, &str); 4] = [
+        const SPECS: [(&str, &str, &str); 5] = [
             ("ollama", "OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
             ("llama.cpp", "LLAMA_CPP_BASE_URL", "http://127.0.0.1:8080"),
             ("lm-studio", "LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1"),
             ("omlx", "OMLX_BASE_URL", "http://127.0.0.1:8080/v1"),
+            ("rapid-mlx", "RAPID_MLX_BASE_URL", "http://localhost:8000/v1"),
         ];
         if self.agent_db.as_os_str().is_empty() {
             return Vec::new();
@@ -2010,7 +2228,7 @@ impl ModelRegistry {
             if self.disabled.iter().any(|d| d == provider) || self.providers.contains_key(provider) {
                 continue;
             }
-            let resolved = if provider == "omlx" {
+            let resolved = if matches!(provider, "omlx" | "rapid-mlx") {
                 // 원본 `resolveProviderBaseUrlFromEnv`·`#addImplicitDiscoverableProviders` 모두 루프백만 믿는다.
                 crate::discovery::loopback_base_url(self.env.get(env_name), default)
             } else {
@@ -2063,22 +2281,26 @@ impl ModelRegistry {
     /// 키 지문이 비는 저장 자격(OAuth·저장 키)의 행은 맞지 않고, 저장 자격 없이 환경 키로 찾은 행만 맞는다(실측 groq).
     /// 특수 공급자(openai-codex)와 발견을 설정한 models.yml 공급자는 건너뛴다.
     fn load_cached_standard(&mut self) {
-        use crate::model_manager::{descriptor_provenance, env_auth_evidence, normalize_discovery_evidence_endpoint};
+        use crate::model_manager::{credentialless_evidence, descriptor_provenance_for, env_auth_evidence, normalize_discovery_evidence_endpoint};
         if self.agent_db.as_os_str().is_empty() {
             return;
         }
-        let models_db = self.agent_db.with_file_name("models.db");
+        let models_db = self.resolved_cache_db_path();
         let overrides = self.override_index();
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         for provider in CLOUD_DISCOVERY_ORDER {
-            if matches!(provider, "openai-codex" | "google-antigravity" | "google-gemini-cli") || self.configured.contains_key(provider) || self.stored.iter().any(|c| c.provider == provider) {
+            if provider == "openai-codex" || self.configured.contains_key(provider) || self.stored.iter().any(|c| c.provider == provider) {
                 continue;
             }
-            // 원본 생성자 시점에는 `#keylessProviders`가 아직 비어 있어 자격 없는 설명자(vllm 등)의 `credentialless:` 행은 맞지 않는다.
-            let Some(key) = provider_env_names(provider).iter().find_map(|n| self.env.get(n)).filter(|k| !k.is_empty()) else { continue };
-            let evidence = env_auth_evidence(&key);
+            let evidence = if let Some(key) = provider_env_names(provider).iter().find_map(|n| self.env.get(n)).filter(|k| !k.is_empty()) {
+                env_auth_evidence(&key)
+            } else if self.keyless_providers.contains(provider) && !self.has_auth(provider) {
+                credentialless_evidence(provider)
+            } else {
+                continue;
+            };
             let endpoint = normalize_discovery_evidence_endpoint(&self.provider_base_url_for_discovery(provider).unwrap_or_default());
-            let Some(expected) = descriptor_provenance(&evidence, &endpoint) else { continue };
+            let Some(expected) = descriptor_provenance_for(provider, &evidence, &endpoint, None) else { continue };
             let Some(cache) = crate::model_cache::read_model_cache(provider, 24 * 60 * 60 * 1000, now_ms, &models_db, None) else { continue };
             if cache.dynamic_model_ids.is_none() || cache.dynamic_model_provenance.as_deref() != Some(expected.as_str()) {
                 continue;
@@ -2102,7 +2324,7 @@ impl ModelRegistry {
         if inputs.is_empty() && implicit.is_empty() {
             return;
         }
-        let models_db = self.agent_db.with_file_name("models.db");
+        let models_db = self.resolved_cache_db_path();
         for input in inputs.iter().chain(&implicit) {
             let found = configured_discovery::cached_models(input, &models_db);
             self.merge_discovered(found, false);
@@ -2112,7 +2334,11 @@ impl ModelRegistry {
     /// 자격이 있는 공급자의 새로 고침 입력(원본 `#collectBuiltInModelManagerOptions`의 표준 공급자 갈래).
     /// models.yml에 적힌·끈 공급자와 `agent.db` 경로가 없는 레지스트리(시험·임베딩)는 건너뛴다.
     fn cloud_discovery_inputs(&self) -> Vec<crate::model_manager::ProviderDiscovery> {
-        use crate::model_manager::{ProviderDiscovery, env_auth_evidence, is_refresh_provider, stored_auth_evidence};
+        self.cloud_discovery_inputs_for_strategy(crate::model_manager::Strategy::Online)
+    }
+
+    fn cloud_discovery_inputs_for_strategy(&self, strategy: crate::model_manager::Strategy) -> Vec<crate::model_manager::ProviderDiscovery> {
+        use crate::model_manager::{ProviderDiscovery, Strategy, env_auth_evidence, is_refresh_provider, stored_auth_evidence};
         if self.agent_db.as_os_str().is_empty() {
             return Vec::new();
         }
@@ -2129,9 +2355,15 @@ impl ModelRegistry {
             {
                 continue;
             }
-            let keyless = KEYLESS_DESCRIPTORS.contains(&provider);
+            let keyless = self.keyless_providers.contains(provider);
             let base_url = self.provider_base_url_for_discovery(provider);
-            let api_key = self.provider_api_key(provider, false, None, None).filter(|k| !k.is_empty());
+            let api_key = if strategy == Strategy::Offline {
+                self.offline_discovery_evidence_key(provider)
+                    .or_else(|| self.provider_api_key(provider, false, None, None))
+            } else {
+                self.provider_api_key(provider, false, None, None)
+            }
+            .filter(|k| !k.is_empty());
             // 원본 `#collectBuiltInModelManagerOptions`: vllm의 로컬 토큰은 자격이 아니고, vllm·sglang은 주소가 없거나 루프백일 때만 자격 없이 찾는다.
             let authenticated = api_key.as_deref().is_some_and(|k| !(provider == "vllm" && k == "vllm-local"));
             let keyless_allowed = keyless
@@ -2169,17 +2401,6 @@ impl ModelRegistry {
                     }
                 })
                 .flatten();
-            // 원본 `#specialProviderDescriptors`의 구글 공급자: 키는 `extractGoogleOAuthToken`, 프로젝트는 `resolveGoogleOAuthProjectId`,
-            // 요청 주소는 `getProviderBaseUrl`이다. 증거 세대는 다듬기 전 값으로 셈한다.
-            if crate::descriptor_google::PROVIDERS.contains(&provider) {
-                let Some(token) = crate::descriptor_google::extract_oauth_token(&api_key) else { continue };
-                let oauth: Vec<&Value> = rows.iter().filter(|(_, kind, _)| *kind == "oauth").map(|(_, _, c)| c).collect();
-                let effective_oauth = self.config_api_key(provider).is_none() && !oauth.is_empty();
-                let project_id = crate::descriptor_google::resolve_project_id(&api_key, &token, effective_oauth, &oauth);
-                let fetch_endpoint = self.provider_base_url(provider);
-                out.push(ProviderDiscovery { provider: provider.to_string(), api_key: token, base_url, auth_evidence, account_id, project_id, fetch_endpoint });
-                continue;
-            }
             out.push(ProviderDiscovery { provider: provider.to_string(), api_key, base_url, auth_evidence, account_id, project_id: None, fetch_endpoint: None });
         }
         out
@@ -2197,10 +2418,14 @@ impl ModelRegistry {
     }
 
     /// 원본 `resolveProviderBaseUrlFromEnv`(`model-registry.ts:1182`): `PROVIDER_BASE_URL_ENV_ALIASES` + 일반
-    /// `<NAME>_BASE_URL`(공백 아닌 문자는 `_`). `omlx`는 루프백만 믿는다.
+    /// `<NAME>_BASE_URL`(공백 아닌 문자는 `_`). `omlx`·`rapid-mlx`는 루프백만 믿는다.
     fn provider_base_url_from_env(&self, provider: &str) -> Option<String> {
         let value = provider_base_url_env_keys(provider).iter().find_map(|k| self.env.get(k))?;
-        if provider == "omlx" { Some(crate::discovery::loopback_base_url(Some(value), "http://127.0.0.1:8080/v1")) } else { Some(value) }
+        match provider {
+            "omlx" => Some(crate::discovery::loopback_base_url(Some(value), "http://127.0.0.1:8080/v1")),
+            "rapid-mlx" => Some(crate::discovery::loopback_base_url(Some(value), "http://localhost:8000/v1")),
+            _ => Some(value),
+        }
     }
 
     /// 원본 `ModelRegistry.getProviderBaseUrl`(`model-registry.ts:7375`): 공급자 모델의 첫 `baseUrl`, 없으면 환경 주소.
@@ -2255,11 +2480,27 @@ impl ModelRegistry {
     /// models.yml 정적 모델과 같은 provider/id면 정적이 직접 적은 필드가 이긴다(`#mergeCustomModels`).
     fn merge_discovered(&mut self, found: Vec<ListedModel>, keep_unknown_limits: bool) {
         let overrides = self.override_index();
+        // #7971 (`8e1e7067da`): O(N) 인덱스 맵으로 병합 시 선형 탐색 제거.
+        let mut yml_index: HashMap<(String, String), usize> = HashMap::with_capacity(self.yml_count);
+        for (i, m) in self.models.iter().take(self.yml_count).enumerate() {
+            yml_index.entry((m.provider.clone(), m.id.clone())).or_insert(i);
+        }
+        let mut tail_model_index: HashMap<(String, String), usize> = HashMap::with_capacity(self.models.len().saturating_sub(self.yml_count));
+        for (offset, m) in self.models.iter().skip(self.yml_count).enumerate() {
+            tail_model_index.entry((m.provider.clone(), m.id.clone())).or_insert(self.yml_count + offset);
+        }
+        let mut bundled_index: HashMap<(String, String), usize> = HashMap::with_capacity(self.bundled_listing.len());
+        for (i, l) in self.bundled_listing.iter().enumerate() {
+            bundled_index.entry((l.provider.clone(), l.id.clone())).or_insert(i);
+        }
+        let mut discovered_keys: std::collections::HashSet<(String, String)> =
+            self.discovered.iter().map(|d| (d.provider.clone(), d.id.clone())).collect();
         for mut lm in found {
+            let key = (lm.provider.clone(), lm.id.clone());
             let configured = self.configured.contains_key(&lm.provider);
             if configured
-                && let Some((stat, spec, declared)) = self.static_specs.get(&(lm.provider.clone(), lm.id.clone())).cloned()
-                && let Some(slot) = self.models.iter().take(self.yml_count).position(|x| x.provider == lm.provider && x.id == lm.id)
+                && let Some((stat, spec, declared)) = self.static_specs.get(&key).cloned()
+                && let Some(&slot) = yml_index.get(&key)
                 && let Some(mut repl) = lm.model.clone()
             {
                 if keep_unknown_limits {
@@ -2271,13 +2512,13 @@ impl ModelRegistry {
                     configured_discovery::apply_override_to_model(&mut self.models[slot], &ov, declared);
                 }
                 // 원본 `#mergeCustomModels`는 정적 모델을 발견 목록의 그 자리에 바꿔 넣는다. 전체 목록 차례(`host_listing`)를 위해 자리만 남긴다.
-                if !self.discovered.iter().any(|d| d.provider == lm.provider && d.id == lm.id) {
+                if discovered_keys.insert(key) {
                     self.discovered.push(ListedModel::from_model(&self.models[slot]));
                 }
                 continue;
             }
             let refreshed = configured || crate::model_manager::is_refresh_provider(&lm.provider);
-            let pos = self.bundled_listing.iter().position(|l| l.provider == lm.provider && l.id == lm.id);
+            let pos = bundled_index.get(&key).copied();
             // 원본 `mergeDiscoveredModel`(`#resolveDiscoveredModelCatalog`): 발견 모델의 요청 주소는 공급자 재정의 주소가 이기고,
             // 재정의 헤더는 같은 모델이 아직 없을 때만 더한다. 그 뒤 `#finalizeModels`가 바뀐 주소로 thinking을 다시 판정한다.
             if refreshed
@@ -2305,21 +2546,34 @@ impl ModelRegistry {
                         m.max_tokens = lm.max_tokens;
                     }
                     if let Some(m) = &lm.model
-                        && let Some(slot) = self.models.iter_mut().skip(self.yml_count).find(|x| x.provider == lm.provider && x.id == lm.id)
+                        && let Some(&slot) = tail_model_index.get(&key)
                     {
-                        *slot = m.clone();
+                        self.models[slot] = m.clone();
                     }
                     self.bundled_listing[i] = lm;
                 }
                 (None, _) => {
                     if let Some(m) = &lm.model {
+                        tail_model_index.entry(key.clone()).or_insert(self.models.len());
                         self.models.push(m.clone());
                     }
+                    discovered_keys.insert(key.clone());
                     self.discovered.push(lm.clone());
+                    bundled_index.entry(key).or_insert(self.bundled_listing.len());
                     self.bundled_listing.push(lm);
                 }
             }
         }
+    }
+
+    /// 현재 카탈로그 스냅샷을 한 번만 만들어 여러 선택자 해석에 재사용한다(`8e1e7067da`).
+    pub fn catalog_snapshot(&self) -> Vec<ListedModel> {
+        self.host_listing()
+    }
+
+    /// 스냅샷에서 `(provider, id)`로 모델을 찾는다(`8e1e7067da`).
+    pub fn resolve_in_catalog<'a>(&self, catalog: &'a [ListedModel], provider: &str, id: &str) -> Option<&'a ListedModel> {
+        catalog.iter().find(|m| m.provider == provider && m.id == id)
     }
 
     /// 목록 표시용 전체: 해석 가능한 모델 + 전송 API가 3종 밖인 가용 모델.
@@ -2468,12 +2722,18 @@ impl ModelRegistry {
             provider_order: Vec::new(),
             stored: Vec::new(),
             agent_db: std::path::PathBuf::new(),
+            models_path: std::path::PathBuf::new(),
+            cache_db_path: std::path::PathBuf::new(),
+            keyless_providers: std::collections::HashSet::new(),
+            provider_evidence_api_keys: HashMap::new(),
+            descriptor_discovery_evidence: HashMap::new(),
             configured: parsed.configured,
             provider_overrides: parsed.provider_overrides,
             static_specs: parsed.static_specs,
             registry: Default::default(),
             models_error: None,
         };
+        registry.register_credentialless_descriptor_providers();
         // 원본 `#applyModelOverrides` + `#finalizeModels`(`model-registry.ts:3531~3532`): 정적 모델에도 덮어쓴다.
         registry.apply_model_overrides();
         Ok(registry)
@@ -2481,9 +2741,34 @@ impl ModelRegistry {
 
     /// 이미 만든 모델 목록으로 만든다(프로바이더 인증 설정 없음).
     pub fn from_models(models: Vec<Model>, env: CredentialEnv) -> ModelRegistry {
-        ModelRegistry { yml_count: models.len(), models, unsupported: Vec::new(), model_bindings: None, profiles: None, equivalence: None, providers: BTreeMap::new(), env, bundled_listing: Vec::new(), discovered: Vec::new(),
+        let mut registry = ModelRegistry {
+            yml_count: models.len(),
+            models,
+            unsupported: Vec::new(),
+            model_bindings: None,
+            profiles: None,
+            equivalence: None,
+            providers: BTreeMap::new(),
+            env,
+            bundled_listing: Vec::new(),
+            discovered: Vec::new(),
             disabled: Vec::new(),
-            provider_order: Vec::new(), stored: Vec::new(), agent_db: std::path::PathBuf::new(), configured: BTreeMap::new(), provider_overrides: BTreeMap::new(), static_specs: HashMap::new(), registry: Default::default(), models_error: None }
+            provider_order: Vec::new(),
+            stored: Vec::new(),
+            agent_db: std::path::PathBuf::new(),
+            models_path: std::path::PathBuf::new(),
+            cache_db_path: std::path::PathBuf::new(),
+            keyless_providers: std::collections::HashSet::new(),
+            provider_evidence_api_keys: HashMap::new(),
+            descriptor_discovery_evidence: HashMap::new(),
+            configured: BTreeMap::new(),
+            provider_overrides: BTreeMap::new(),
+            static_specs: HashMap::new(),
+            registry: Default::default(),
+            models_error: None,
+        };
+        registry.register_credentialless_descriptor_providers();
+        registry
     }
 
     pub fn all(&self) -> &[Model] {
@@ -2530,14 +2815,60 @@ impl ModelRegistry {
     pub fn preset_registry(&self) -> &crate::model_presets::Accepted {
         &self.registry
     }
+    /// `models.yml` 파싱·검증 오류만 돌려준다(#8262/#8263 오류 분리).
+    pub fn models_config_error(&self) -> Option<&str> {
+        self.models_error.as_deref()
+    }
+    /// 수락된 모델 프리셋 레지스트리 오류만 돌려준다(#8262/#8263 오류 분리).
+    pub fn preset_registry_error(&self) -> Option<String> {
+        self.registry
+            .error
+            .as_ref()
+            .map(|e| format!("Failed to load config file model-preset-registry, Registry error: {e}"))
+    }
     /// 원본 `getError()`: models.yml 오류, 없으면 수락된 프리셋 레지스트리 오류(`model-preset-registry`, `Registry` 단계).
     pub fn config_error(&self) -> Option<String> {
-        self.models_error.clone().or_else(|| {
-            self.registry
-                .error
-                .as_ref()
-                .map(|e| format!("Failed to load config file model-preset-registry, Registry error: {e}"))
-        })
+        self.models_error.clone().or_else(|| self.preset_registry_error())
+    }
+    /// 공급자가 `models.yml`에서 `credential: store`를 선언했는가.
+    pub fn declares_store_credential(&self, provider: &str) -> bool {
+        self.providers.get(provider).is_some_and(|p| p.credential_store)
+    }
+    /// 원본 `hasContextWindowOverride`(#8171): `models.yml`이 이 모델에 양수 `contextWindow` 재정의를 적었는가.
+    pub fn has_context_window_override(&self, provider: &str, id: &str) -> bool {
+        let lp = provider.to_lowercase();
+        let li = id.to_lowercase();
+        self.override_index()
+            .get(&lp)
+            .and_then(|o| o.get(&li))
+            .and_then(Value::as_object)
+            .and_then(|ov| ov.get("contextWindow"))
+            .and_then(Value::as_f64)
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+    }
+    /// 원본 `rendersAuthHeader`(#8135): 공급자가 `authHeader: true`이고 모델 자체에 `Authorization` 헤더가 없을 때 참.
+    pub fn renders_auth_header(&self, model: &Model) -> bool {
+        self.providers.get(&model.provider).is_some_and(|p| p.auth_header == Some(true))
+            && !model.headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+    }
+    /// 원본 `getRequestHeaders`(#8135): 공유 `Model`을 변경하지 않고 단일 요청용 헤더 사본을 돌려준다.
+    pub fn request_headers(&self, model: &Model, api_key: Option<&str>) -> BTreeMap<String, String> {
+        let mut headers = model.headers.clone();
+        if self.renders_auth_header(model)
+            && let Some(key) = api_key.filter(|k| !k.is_empty() && *k != "N/A")
+        {
+            headers.insert("Authorization".to_string(), format!("Bearer {key}"));
+        }
+        headers
+    }
+    /// 원본 요청별 사본 분리(#8135): `authHeader` 생성이 필요 없으면 원본 `Model` 참조를 그대로 돌려준다.
+    pub fn prepare_request_model<'a>(&self, model: &'a Model, api_key: Option<&str>) -> std::borrow::Cow<'a, Model> {
+        if !self.renders_auth_header(model) {
+            return std::borrow::Cow::Borrowed(model);
+        }
+        let mut cloned = model.clone();
+        cloned.headers = self.request_headers(model, api_key);
+        std::borrow::Cow::Owned(cloned)
     }
     /// 원본 `filterMaterializedRegistryProfiles`가 보는 모델 목록(`this.#models`)의 provider/id.
     /// 원본 레지스트리는 자격과 무관하게 번들 모델 전부를 들고 있으므로 번들 전체·grok-build·이 레지스트리의 모델에
@@ -2561,11 +2892,9 @@ impl ModelRegistry {
         keys
     }
     /// 프로필 가용성이 보는 공급자 인증(원본 `collectProfileAuthentication`: `kNoAuth` 또는 자격이 풀림).
-    /// `auth: none` 공급자와 자격 없는 로컬 공급자는 자격 없이 쓰므로 인증된 것으로 센다.
+    /// `auth: none` 공급자와 자격 없는 로컬·설명자 공급자는 자격 없이 쓰므로 인증된 것으로 센다(#7795).
     pub fn provider_authenticated(&self, provider: &str) -> bool {
-        const LOCAL: [&str; 4] = ["ollama", "llama.cpp", "lm-studio", "omlx"];
-        // 원본 `#keylessProviders`: 암묵 로컬 공급자와 `allowUnauthenticated` 설명자(vllm·sglang·opencodex).
-        self.providers.get(provider).is_some_and(|p| p.auth_none) || LOCAL.contains(&provider) || KEYLESS_DESCRIPTORS.contains(&provider) || self.has_auth(provider)
+        self.keyless_providers.contains(provider) || self.has_auth(provider)
     }
     /// 원본 `#effectiveProviderAuth`(`model-registry.ts:6752`)의 정적 근사: `key`(저장·환경·models.yml 키) | `oauth`(저장 OAuth만) | `keyless` | `unknown`.
     pub fn effective_credential(&self, provider: &str) -> &'static str {
@@ -2628,7 +2957,7 @@ impl ModelRegistry {
     /// 자리표시 `N/A`(`kNoAuth`)를 돌려준다. vllm의 로컬 토큰 `vllm-local`은 환경 키나 `N/A`로 바꾼다.
     pub fn api_key(&self, model: &Model) -> Option<String> {
         let key = self.provider_api_key(&model.provider, true, Some(&model.id), Some(&model.base_url));
-        if !KEYLESS_DESCRIPTORS.contains(&model.provider.as_str()) {
+        if !self.keyless_providers.contains(&model.provider) {
             return key;
         }
         if model.provider == "vllm" && key.as_deref() == Some("vllm-local") {
@@ -3555,23 +3884,23 @@ modelBindings:
     #[test]
     fn 닿지_않는_로컬_서버는_모델을_더하지_않는다() {
         let (_d, paths) = 시험_경로(None, None);
-        let mut r = ModelRegistry::load_with_env(&paths, env(&[("LLAMA_CPP_BASE_URL", "http://127.0.0.1:1"), ("OLLAMA_BASE_URL", "http://127.0.0.1:1"), ("LM_STUDIO_BASE_URL", "http://127.0.0.1:1/v1"), ("OMLX_BASE_URL", "http://127.0.0.1:1/v1")])).unwrap();
+        let mut r = ModelRegistry::load_with_env(&paths, env(&[("LLAMA_CPP_BASE_URL", "http://127.0.0.1:1"), ("OLLAMA_BASE_URL", "http://127.0.0.1:1"), ("LM_STUDIO_BASE_URL", "http://127.0.0.1:1/v1"), ("OMLX_BASE_URL", "http://127.0.0.1:1/v1"), ("RAPID_MLX_BASE_URL", "http://127.0.0.1:1/v1")])).unwrap();
         r.discover_local();
-        assert!(r.all().is_empty(), "닿지 않는 서버에서는 아무것도 더하지 않는다");
+        assert!(r.all().iter().all(|m| !IMPLICIT_LOCAL_PROVIDERS.contains(&m.provider.as_str())), "닿지 않는 로컬 서버에서는 아무것도 더하지 않는다");
     }
 
     #[test]
     fn 암묵_공급자는_models_yml이나_끈_목록이면_건너뛴다() {
         let (_d0, paths0) = 시험_경로(None, None);
         let r0 = ModelRegistry::load_with_env(&paths0, env(&[])).unwrap();
-        assert_eq!(r0.implicit_inputs().len(), 4);
+        assert_eq!(r0.implicit_inputs().len(), 5);
         let yml = "providers:\n  ollama:\n    baseUrl: http://x\n    api: openai-responses\n    apiKey: k\n    models: [{id: m}]\n";
         let (_d, paths) = 시험_경로(Some(yml), None);
         let r = ModelRegistry::load_with_env(&paths, env(&[])).unwrap();
-        assert_eq!(r.implicit_inputs().len(), 3, "models.yml의 ollama는 건너뛴다");
+        assert_eq!(r.implicit_inputs().len(), 4, "models.yml의 ollama는 건너뛴다");
         let (_d2, paths2) = 시험_경로(None, Some("disabledProviders:\n  - llama.cpp\n"));
         let r2 = ModelRegistry::load_with_env(&paths2, env(&[])).unwrap();
-        assert_eq!(r2.implicit_inputs().len(), 3, "끈 공급자는 건너뛴다");
+        assert_eq!(r2.implicit_inputs().len(), 4, "끈 공급자는 건너뛴다");
         // env 주소는 그대로 discovery 입력에 반영된다.
         let (_d3, paths3) = 시험_경로(None, None);
         let r3 = ModelRegistry::load_with_env(&paths3, env(&[("LLAMA_CPP_BASE_URL", "http://127.0.0.1:9/p/")])).unwrap();
@@ -3730,5 +4059,112 @@ modelBindings:
         // CLI 선택이 보는 전체 목록(`host_listing`)에도 실린다.
         let picked = r.resolve_cli(None, "openai/gpt-4o-mini").unwrap().0;
         assert_eq!(picked.request_transform.as_ref().and_then(|t| t.extra_body.clone()).and_then(|b| b.get("foo").cloned()), Some(serde_json::json!(3)));
+    }
+
+    #[test]
+    fn credentialless_descriptor_providers_registered_on_first_load_and_respect_config() {
+        let (_d, paths) = 시험_경로(None, None);
+        let r = ModelRegistry::load_with_env(&paths, env(&[])).unwrap();
+        for p in ["devin", "agy", "opencodex", "vllm", "sglang", "rapid-mlx"] {
+            assert!(r.provider_authenticated(p), "{p} should be keyless on cold load");
+        }
+        // Disabled provider is excluded from keyless registration.
+        let (_d2, paths2) = 시험_경로(None, Some("disabledProviders:\n  - devin\n"));
+        let r2 = ModelRegistry::load_with_env(&paths2, env(&[])).unwrap();
+        assert!(!r2.provider_authenticated("devin"));
+        // Configured provider in models.yml keeps its own auth mode (apiKey requires creds).
+        let yml = "providers:\n  devin:\n    baseUrl: http://127.0.0.1:9/v1\n    api: openai-completions\n    apiKeyEnv: MISSING_DEVIN_KEY\n    models: [{id: m}]\n";
+        let (_d3, paths3) = 시험_경로(Some(yml), None);
+        let r3 = ModelRegistry::load_with_env(&paths3, env(&[])).unwrap();
+        assert!(!r3.provider_authenticated("devin"), "configured provider keeps its configured auth mode");
+    }
+
+    #[test]
+    fn credential_store_validation_and_combinations() {
+        let ok_yml = "providers:\n  hub:\n    baseUrl: https://hub.example/v1\n    credential: store\n    api: openai-completions\n    models: [{id: m}]\n";
+        let reg = ModelRegistry::from_yaml(ok_yml, env(&[])).unwrap();
+        assert!(reg.declares_store_credential("hub"));
+        assert!(!reg.declares_store_credential("other"));
+
+        let only_store = "providers:\n  hub:\n    credential: store\n";
+        assert!(ModelRegistry::from_yaml(only_store, env(&[])).is_ok());
+
+        let bad_cases = [
+            ("apiKey: k", "cannot be combined with \"apiKey\""),
+            ("apiKeyEnv: K", "cannot be combined with \"apiKeyEnv\""),
+            ("auth: oauth", "cannot be combined with \"auth: oauth\""),
+            ("auth: none", "cannot be combined with \"auth: none\""),
+            ("api: bedrock-converse-stream", "bedrock-converse-stream"),
+        ];
+        for (extra, expected) in bad_cases {
+            let yml = format!("providers:\n  hub:\n    baseUrl: https://hub.example/v1\n    credential: store\n    {extra}\n");
+            let err = ModelRegistry::from_yaml(&yml, env(&[])).unwrap_err();
+            assert!(err.contains(expected), "extra={extra} err={err}");
+        }
+    }
+
+    #[test]
+    fn relative_paths_are_pinned_absolute_at_registry_creation() {
+        let rel = Paths::with_agent_dir(std::path::PathBuf::from("nonexistent-rel-agent-dir-for-test"));
+        let r = ModelRegistry::load_with_env(&rel, env(&[])).unwrap();
+        assert!(r.models_path().is_absolute(), "models_path must be pinned absolute: {:?}", r.models_path());
+        assert!(r.cache_db_path().is_absolute(), "cache_db_path must be pinned absolute: {:?}", r.cache_db_path());
+        assert_eq!(r.cache_db_path().file_name().and_then(|s| s.to_str()), Some("models.db"));
+    }
+
+    #[test]
+    fn auth_header_renders_on_detached_request_copy_only() {
+        let yml = "providers:\n  hub:\n    baseUrl: https://hub.example/v1\n    api: openai-completions\n    apiKey: sk-live\n    authHeader: true\n    models:\n      - {id: plain}\n      - {id: explicit, headers: {Authorization: 'Bearer caller-owned'}}\n";
+        let r = ModelRegistry::from_yaml(yml, env(&[])).unwrap();
+        let plain = r.find("hub", "plain").unwrap();
+        assert!(r.renders_auth_header(plain));
+        assert!(!plain.headers.contains_key("Authorization"), "shared model must remain clean");
+        let req_a = r.prepare_request_model(plain, Some("tok-a"));
+        let req_b = r.prepare_request_model(plain, Some("tok-b"));
+        assert_eq!(req_a.headers.get("Authorization").map(String::as_str), Some("Bearer tok-a"));
+        assert_eq!(req_b.headers.get("Authorization").map(String::as_str), Some("Bearer tok-b"));
+        assert!(!plain.headers.contains_key("Authorization"));
+
+        let explicit = r.find("hub", "explicit").unwrap();
+        assert!(!r.renders_auth_header(explicit));
+        let borrowed = r.prepare_request_model(explicit, Some("tok-a"));
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(borrowed.headers.get("Authorization").map(String::as_str), Some("Bearer caller-owned"));
+    }
+
+    #[test]
+    fn has_context_window_override_and_antigravity_acp_api_work() {
+        let yml = "providers:\n  agy:\n    baseUrl: https://agy.local\n    auth: none\n    api: antigravity-acp\n    modelOverrides:\n      gemini-4-neon: {contextWindow: 500000}\n    models:\n      - {id: gemini-4-neon}\n";
+        let r = ModelRegistry::from_yaml(yml, env(&[])).unwrap();
+        assert!(r.has_context_window_override("agy", "gemini-4-neon"));
+        assert!(!r.has_context_window_override("agy", "other"));
+        assert_eq!(r.find("agy", "gemini-4-neon").map(|m| m.api), Some(Api::AntigravityAcp));
+    }
+
+    #[test]
+    fn offline_discovery_evidence_key_reuses_unpinned_and_skips_config_or_pin() {
+        let mut r = ModelRegistry::from_yaml("", env(&[])).unwrap();
+        r.stored = vec![StoredCredential {
+            id: 1,
+            provider: "anthropic".into(),
+            kind: "api_key".into(),
+            data: r#"{"type":"api_key","key":"sk-stored-1"}"#.into(),
+        }];
+        let rows = vec![(1, "api_key", serde_json::json!({"type": "api_key", "key": "sk-stored-1"}))];
+        let ev = crate::model_manager::stored_auth_evidence("anthropic", &rows, "sk-stored-1", &|_| None, None, 0.0).unwrap();
+        r.record_discovery_evidence("anthropic", Some("sk-stored-1".into()), ev, "https://api.anthropic.com".into());
+        assert_eq!(r.offline_discovery_evidence_key("anthropic").as_deref(), Some("sk-stored-1"));
+
+        // Pinning any row for the provider disables offline reuse.
+        crate::auth_store::pins().lock().unwrap().insert("anthropic".into(), 1);
+        assert_eq!(r.offline_discovery_evidence_key("anthropic"), None);
+        crate::auth_store::pins().lock().unwrap().remove("anthropic");
+
+        // Adding a config API key disables offline reuse.
+        r.providers.insert("anthropic".into(), ProviderAuth {
+            api_key: Some(Secret::new("sk-config")),
+            ..Default::default()
+        });
+        assert_eq!(r.offline_discovery_evidence_key("anthropic"), None);
     }
 }

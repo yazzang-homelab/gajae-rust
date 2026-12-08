@@ -209,9 +209,11 @@ pub struct ConfiguredInput {
     pub headers: Vec<(String, String)>,
     pub compat: Option<Map<String, Value>>,
     cfg: DiscoveryCfg,
-    /// 원본 `providerConfig.discovery.type`. 설정 공급자는 `openai-models-list`, 암묵 로컬 공급자는
-    /// `ollama`·`llama.cpp`·`lm-studio`·`omlx`다(출처 지문의 `discoveryType`과 조회기 분기에 쓴다).
+    /// 원본 `providerConfig.discovery.type`. 설정 공급자는 `openai-models-list` 또는 `rapid-mlx`, 암묵 로컬 공급자는
+    /// `ollama`·`llama.cpp`·`lm-studio`·`omlx`·`rapid-mlx`다(출처 지문의 `discoveryType`과 조회기 분기에 쓴다).
     discovery_type: String,
+    /// Set only by the registry's own implicit Rapid-MLX probe, never by models.yml.
+    implicit_probe: bool,
     model_overrides: Map<String, Value>,
     api_key: Option<String>,
     keyless: bool,
@@ -219,6 +221,51 @@ pub struct ConfiguredInput {
     auth_evidence: Option<String>,
     resolved_headers: BTreeMap<String, String>,
     request_transform: Option<gjc_core::RequestTransform>,
+}
+
+impl ConfiguredInput {
+    pub fn discovery_type(&self) -> &str {
+        &self.discovery_type
+    }
+
+    pub fn is_implicit_probe(&self) -> bool {
+        self.implicit_probe
+    }
+
+    pub fn requires_wire_admission(&self) -> bool {
+        self.discovery_type == "rapid-mlx" && self.implicit_probe
+    }
+}
+
+/// Structured discovery error preserving timeout/transport codes while scrubbing secrets (#8194).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryError {
+    pub name: String,
+    pub message: String,
+    pub code: Option<String>,
+    pub transport_code: Option<String>,
+}
+
+impl DiscoveryError {
+    pub fn scrubbed(&self, secrets: &[&str]) -> Self {
+        Self {
+            name: self.name.clone(),
+            message: scrub_discovery_error(&self.message, secrets),
+            code: self.code.clone(),
+            transport_code: self.transport_code.clone(),
+        }
+    }
+}
+
+/// Scrub resolved credential material from a discovery failure message (#8194).
+pub fn scrub_discovery_error(message: &str, secrets: &[&str]) -> String {
+    let mut scrubbed = message.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            scrubbed = scrubbed.replace(secret, "[REDACTED]");
+        }
+    }
+    scrubbed
 }
 
 impl std::fmt::Debug for ConfiguredInput {
@@ -256,12 +303,13 @@ pub fn dominant_openai_family_api(model_apis: &[Option<String>]) -> Option<Strin
     best.map(|b| b.0.to_string())
 }
 
-fn parse_cfg(v: Option<&Value>) -> Option<DiscoveryCfg> {
+fn parse_cfg(v: Option<&Value>) -> Option<(String, DiscoveryCfg)> {
     let mut cfg = DiscoveryCfg::default();
-    let Some(Value::Object(o)) = v else { return Some(cfg) };
-    if o.get("type").and_then(Value::as_str) != Some("openai-models-list") {
-        return None;
-    }
+    let Some(Value::Object(o)) = v else { return Some(("openai-models-list".to_string(), cfg)) };
+    let discovery_type = match o.get("type").and_then(Value::as_str) {
+        Some(t @ ("openai-models-list" | "rapid-mlx")) => t.to_string(),
+        _ => return None,
+    };
     if let Some(Value::Object(map)) = o.get("apiByModelPrefix") {
         cfg.api_by_model_prefix = map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
     }
@@ -269,7 +317,7 @@ fn parse_cfg(v: Option<&Value>) -> Option<DiscoveryCfg> {
     let list = |k: &str| o.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
     cfg.output_modalities = list("outputModalities");
     cfg.input_modalities = list("inputModalities");
-    Some(cfg)
+    Some((discovery_type, cfg))
 }
 
 /// 설정 공급자에서 디스커버리 입력을 만든다. 디스커버리 대상이 아니면 `None`.
@@ -284,7 +332,7 @@ pub fn build_input(provider: &str, spec: &ConfiguredSpec, env: InputEnv) -> Opti
     if spec.discovery.is_none() && !implicit {
         return None;
     }
-    let cfg = parse_cfg(spec.discovery.as_ref())?;
+    let (discovery_type, cfg) = parse_cfg(spec.discovery.as_ref())?;
     let base = spec.base_url.clone().or(env.fallback_base_url);
     let base_url = normalize_models_list_base_url(base.as_deref());
     let auth_evidence = if env.keyless {
@@ -309,12 +357,13 @@ pub fn build_input(provider: &str, spec: &ConfiguredSpec, env: InputEnv) -> Opti
         keyless: env.keyless,
         auth_evidence,
         resolved_headers: env.resolved_headers,
-        discovery_type: "openai-models-list".to_string(),
+        discovery_type,
+        implicit_probe: false,
         request_transform: spec.request_transform.clone(),
     })
 }
 
-/// 암묵 로컬 공급자 4종의 디스커버리 입력. 원본 `#addImplicitDiscoverableProviders`(`model-registry.ts:3993`)의
+/// 암묵 로컬 공급자 5종(ollama·llama.cpp·lm-studio·omlx·rapid-mlx)의 디스커버리 입력. 원본 `#addImplicitDiscoverableProviders`(`model-registry.ts:3993`)의
 /// 공급자 설정에 `#effectiveDiscoveryProviderConfig`(5110)의 주소 정규화까지 적용한 결과다 — `resolved_base`는
 /// env·기본값까지 해석한 주소 원문이다(호출자가 `OLLAMA_BASE_URL` 등을 읽어 준다).
 ///
@@ -325,7 +374,7 @@ pub fn implicit_input(provider: &str, resolved_base: &str, api_key: Option<Strin
     let (api, base_url) = match provider {
         "ollama" => ("openai-responses", crate::discovery::ollama_base(resolved_base)),
         "llama.cpp" => ("openai-responses", crate::discovery::llama_base(resolved_base)),
-        "lm-studio" | "omlx" => ("openai-completions", normalize_models_list_base_url(Some(resolved_base))),
+        "lm-studio" | "omlx" | "rapid-mlx" => ("openai-completions", normalize_models_list_base_url(Some(resolved_base))),
         _ => return None,
     };
     Some(ConfiguredInput {
@@ -336,6 +385,7 @@ pub fn implicit_input(provider: &str, resolved_base: &str, api_key: Option<Strin
         compat: None,
         cfg: DiscoveryCfg::default(),
         discovery_type: provider.to_string(),
+        implicit_probe: provider == "rapid-mlx",
         model_overrides: Map::new(),
         api_key: api_key.filter(|k| !k.is_empty()),
         keyless: credentialless,
@@ -413,6 +463,10 @@ pub fn fingerprint(input: &ConfiguredInput, auth_evidence: &str) -> Option<Strin
     }
     if let Some(i) = &input.cfg.input_modalities {
         ctx.insert("inputModalities".into(), string_array_sorted(i));
+    }
+    if input.discovery_type == "rapid-mlx" {
+        let policy = if input.implicit_probe { "identity-required" } else { "operator-selected" };
+        ctx.insert("rapidMlxAdmission".into(), Value::from(policy));
     }
     Some(model_manager::sha256_hex(&format!("gajae:model-discovery-provenance\0{}", js_stringify(&Value::Object(ctx)))))
 }
@@ -548,10 +602,10 @@ fn reference_map() -> &'static HashMap<String, ModelObj> {
 
 /// 원본 `getCustomReferenceCandidateIds`(`model-registry.ts:1946`).
 fn reference_candidates(model_id: &str) -> Vec<String> {
-    static MINIMAX: OnceLock<Regex> = OnceLock::new();
-    let re = MINIMAX.get_or_init(|| Regex::new(r"(?i)^minimax-m(\d+(?:\.\d+)*)$").expect("정규식"));
+    static MINIMAX: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = MINIMAX.get_or_init(|| Regex::new(r"(?i)^minimax-m(\d+(?:\.\d+)*)$").ok());
     let trimmed = model_id.trim().to_string();
-    let mut queue: Vec<String> = match re.captures(&trimmed) {
+    let mut queue: Vec<String> = match re.as_ref().and_then(|r| r.captures(&trimmed)) {
         Some(c) => vec![format!("MiniMax-M{}", &c[1]), trimmed.clone()],
         None => vec![trimmed.clone()],
     };
@@ -597,25 +651,25 @@ pub fn custom_reference(model_id: &str) -> Option<&'static ModelObj> {
 
 /// 원본 `detectDiscoveredApiFamily`(`ai/src/utils/discovery/openai-compatible.ts:89`).
 pub fn detect_api_family(id: &str, owned_by: &str) -> Option<&'static str> {
-    static RES: OnceLock<[Regex; 4]> = OnceLock::new();
+    static RES: OnceLock<[Option<Regex>; 4]> = OnceLock::new();
     let r = RES.get_or_init(|| {
         [
-            Regex::new(r"(?i)\banthropic\b").expect("정규식"),
-            Regex::new(r"(?i)\b(openai|open-ai)\b").expect("정규식"),
-            Regex::new(r"(?i)(^|[/:])claude[-.]").expect("정규식"),
-            Regex::new(r"(?i)(^|[/:])(gpt[-.]?|o[1-9]|codex|text-|chatgpt|davinci|dall-e|gpt-image|whisper|tts-)").expect("정규식"),
+            Regex::new(r"(?i)\banthropic\b").ok(),
+            Regex::new(r"(?i)\b(openai|open-ai)\b").ok(),
+            Regex::new(r"(?i)(^|[/:])claude[-.]").ok(),
+            Regex::new(r"(?i)(^|[/:])(gpt[-.]?|o[1-9]|codex|text-|chatgpt|davinci|dall-e|gpt-image|whisper|tts-)").ok(),
         ]
     });
-    if r[0].is_match(owned_by) {
+    if r[0].as_ref().is_some_and(|re| re.is_match(owned_by)) {
         return Some("anthropic-messages");
     }
-    if r[1].is_match(owned_by) {
+    if r[1].as_ref().is_some_and(|re| re.is_match(owned_by)) {
         return Some("openai-completions");
     }
-    if r[2].is_match(id) {
+    if r[2].as_ref().is_some_and(|re| re.is_match(id)) {
         return Some("anthropic-messages");
     }
-    if r[3].is_match(id) {
+    if r[3].as_ref().is_some_and(|re| re.is_match(id)) {
         return Some("openai-completions");
     }
     None
@@ -652,6 +706,23 @@ fn resolve_model_api(provider_api: &str, cfg: &DiscoveryCfg, model_id: &str, own
 fn admits_modalities(allowed: Option<&Vec<String>>, advertised: Option<&Value>) -> bool {
     let Some(allowed) = allowed else { return true };
     advertised.and_then(Value::as_array).is_some_and(|a| !a.is_empty() && a.iter().all(|m| m.as_str().is_some_and(|s| allowed.iter().any(|x| x == s))))
+}
+
+/// 원본 `advertisedDiscoveryInput`(`e9765ff542`): `input_modalities` 또는 `capabilities.input_modalities`에서
+/// 모델이 광고한 입력 모달리티를 읽는다(비어 있거나 문자열 배열이 아니면 `None`으로 참조 모델에 폴백).
+fn advertised_discovery_input(item: &Map<String, Value>) -> Option<Value> {
+    let advertised = item
+        .get("input_modalities")
+        .and_then(Value::as_array)
+        .or_else(|| item.get("capabilities").and_then(Value::as_object).and_then(|c| c.get("input_modalities")).and_then(Value::as_array))?;
+    if advertised.is_empty() || !advertised.iter().all(Value::is_string) {
+        return None;
+    }
+    if advertised.iter().any(|m| m.as_str() == Some("image")) {
+        Some(serde_json::json!(["text", "image"]))
+    } else {
+        Some(serde_json::json!(["text"]))
+    }
 }
 
 const EFFORT_ORDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
@@ -694,8 +765,9 @@ fn endpoint_reasoning_effort(item: &Map<String, Value>, supports: bool) -> Optio
         return None;
     }
     let supported: Vec<&str> = EFFORT_ORDER.iter().copied().filter(|l| mapped.iter().any(|(m, _)| m == l)).collect();
-    let min = supported[0];
-    let max = supported[supported.len() - 1];
+    let (Some(&min), Some(&max)) = (supported.first(), supported.last()) else {
+        return None;
+    };
     let mut default_level: Option<&str> = None;
     if let Some(d) = &default_effort
         && let Some((m, _)) = mapped.iter().find(|(_, o)| o == d)
@@ -703,7 +775,13 @@ fn endpoint_reasoning_effort(item: &Map<String, Value>, supports: bool) -> Optio
     {
         default_level = Some(m);
     }
-    let default_level = default_level.unwrap_or(if supported.contains(&"medium") { "medium" } else { supported[supported.len() / 2] });
+    let default_level = default_level.unwrap_or_else(|| {
+        if supported.contains(&"medium") {
+            "medium"
+        } else {
+            supported.get(supported.len() / 2).copied().unwrap_or(min)
+        }
+    });
     let mut thinking = Map::new();
     thinking.insert("mode".into(), Value::from("effort"));
     thinking.insert("minLevel".into(), Value::from(min));
@@ -763,7 +841,14 @@ fn discover_models_list(http: &dyn Http, input: &ConfiguredInput) -> Result<Vec<
     {
         headers.push(("Authorization".into(), format!("Bearer {key}")));
     }
-    let resp = http.get(url.as_str(), &headers, MODELS_LIST_TIMEOUT, Some(MAX_BODY))?;
+    let no_redirect = matches!(input.discovery_type.as_str(), "rapid-mlx" | "vllm" | "sglang");
+    let hardened_local = no_redirect && gjc_ai::loopback_transport::is_loopback_endpoint_url(&base_url);
+    let timeout = if hardened_local { Duration::from_millis(500) } else { MODELS_LIST_TIMEOUT };
+    let resp = if no_redirect {
+        http.get_no_redirect(url.as_str(), &headers, timeout, Some(MAX_BODY))?
+    } else {
+        http.get(url.as_str(), &headers, timeout, Some(MAX_BODY))?
+    };
     if !(200..300).contains(&resp.status) {
         return Err(format!("HTTP {} from {}", resp.status, input.provider));
     }
@@ -776,6 +861,9 @@ fn discover_models_list(http: &dyn Http, input: &ConfiguredInput) -> Result<Vec<
         let Some(item) = item.as_object() else { continue };
         let Some(raw_id) = item.get("id").and_then(Value::as_str).filter(|s| catalog::is_safe_model_id(s)) else { continue };
         if !admits_modalities(input.cfg.output_modalities.as_ref(), item.get("output_modalities")) || !admits_modalities(input.cfg.input_modalities.as_ref(), item.get("input_modalities")) {
+            continue;
+        }
+        if input.discovery_type == "rapid-mlx" && input.implicit_probe && !gjc_ai::model_family::is_rapid_mlx_catalog_record(item) {
             continue;
         }
         let id = raw_id.trim().to_string();
@@ -809,7 +897,12 @@ fn discover_models_list(http: &dyn Http, input: &ConfiguredInput) -> Result<Vec<
         m.insert("baseUrl".into(), Value::from(base_url.as_str()));
         m.insert("reasoning".into(), Value::Bool(omlx || has_endpoint || reference.and_then(|r| r.get("reasoning")).and_then(Value::as_bool).unwrap_or(false)));
         set_opt(&mut m, "thinking", if omlx { Some(serde_json::json!({"mode": "effort", "minLevel": "low", "maxLevel": "high", "defaultLevel": "medium"})) } else if let Some(e) = &endpoint { Some(e.0.clone()) } else { reference.and_then(|r| r.get("thinking")).filter(|v| !v.is_null()).cloned() });
-        m.insert("input".into(), reference.and_then(|r| r.get("input")).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| serde_json::json!(["text"])));
+        m.insert(
+            "input".into(),
+            advertised_discovery_input(item)
+                .or_else(|| reference.and_then(|r| r.get("input")).filter(|v| !v.is_null()).cloned())
+                .unwrap_or_else(|| serde_json::json!(["text"])),
+        );
         set_opt(&mut m, "output", reference.and_then(|r| r.get("output")).filter(|v| !v.is_null()).cloned());
         m.insert("cost".into(), reference.and_then(|r| r.get("cost")).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| serde_json::json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0})));
         m.insert("contextWindow".into(), num(context_window as f64));
@@ -1123,16 +1216,37 @@ fn implicit_bearer(input: &ConfiguredInput) -> Option<&str> {
     input.api_key.as_deref().filter(|k| !input.keyless && *k != "lm-studio-local" && *k != "N/A")
 }
 
-/// 원본 `#discoverProviderModels`(`model-registry.ts:4771`)를 `online-if-uncached`로 돈다. 지문이 없으면 `online`이다.
-/// 키가 없는 공급자(자격 필요)는 조회하지 않고 쓸 수 있는 캐시 모델만 돌려준다(원본 `unauthenticated`).
-/// 조회기는 `discovery_type`으로 고른다(원본 `#discoverModelsByProviderType`): `ollama`·`llama.cpp`는 전용 조회기,
-/// 나머지는 OpenAI `/models` 목록이다.
-pub fn refresh(http: Arc<dyn Http>, models_db: &Path, input: &ConfiguredInput) -> Vec<ListedModel> {
+/// 원본 `#discoverProviderModels`(`model-registry.ts:4771`)를 전략에 따라 돈다.
+/// `Strategy::Offline`일 때: 재사용 가능 출처가 없거나, 암묵 `rapid-mlx` 프로브처럼 와이어 입장이 필요한데
+/// 현재 출처와 일치하는 캐시 행이 없으면 캐시 행을 게시하지 않고 빈 목록을 돌려준다(#7882).
+pub fn refresh_with_strategy(http: Arc<dyn Http>, models_db: &Path, input: &ConfiguredInput, requested_strategy: Strategy) -> Vec<ListedModel> {
     if !input.keyless && input.api_key.is_none() {
         return to_listed(post_process(read_cached(input, models_db), input, false), input);
     }
     let reusable = expected_provenance(input);
-    let strategy = if reusable.is_some() { Strategy::OnlineIfUncached } else { Strategy::Online };
+    if requested_strategy == Strategy::Offline {
+        let Some(expected) = reusable.as_deref() else {
+            return Vec::new();
+        };
+        if input.requires_wire_admission() {
+            let admitted = model_cache::read_model_cache(&input.provider, CACHE_TTL_MS, model_manager::now_ms(), models_db, None)
+                .is_some_and(|c| c.dynamic_model_ids.is_some() && c.dynamic_model_provenance.as_deref() == Some(expected));
+            if !admitted {
+                return Vec::new();
+            }
+        }
+    }
+    let strategy = match requested_strategy {
+        Strategy::Offline => Strategy::Offline,
+        Strategy::Online => Strategy::Online,
+        Strategy::OnlineIfUncached => {
+            if reusable.is_some() {
+                Strategy::OnlineIfUncached
+            } else {
+                Strategy::Online
+            }
+        }
+    };
     let provenance = reusable.unwrap_or_else(|| format!("gajae:non-cacheable-configured:{}", uuid::Uuid::new_v4()));
     let fetch = {
         let http = http.clone();
@@ -1159,6 +1273,14 @@ pub fn refresh(http: Arc<dyn Http>, models_db: &Path, input: &ConfiguredInput) -
     };
     let resolution = model_manager::resolve_provider_models(&options, strategy);
     to_listed(post_process(resolution.models, input, false), input)
+}
+
+/// 원본 `#discoverProviderModels`(`model-registry.ts:4771`)를 `online-if-uncached`로 돈다. 지문이 없으면 `online`이다.
+/// 키가 없는 공급자(자격 필요)는 조회하지 않고 쓸 수 있는 캐시 모델만 돌려준다(원본 `unauthenticated`).
+/// 조회기는 `discovery_type`으로 고른다(원본 `#discoverModelsByProviderType`): `ollama`·`llama.cpp`는 전용 조회기,
+/// 나머지는 OpenAI `/models` 목록이다.
+pub fn refresh(http: Arc<dyn Http>, models_db: &Path, input: &ConfiguredInput) -> Vec<ListedModel> {
+    refresh_with_strategy(http, models_db, input, Strategy::OnlineIfUncached)
 }
 
 /// 설정 공급자를 모두 새로 고친다(공급자마다 한 스레드, 원본 `Promise.all`).
@@ -1679,5 +1801,72 @@ mod tests {
         assert!(row.authoritative && row.fresh && row.models.is_empty());
         assert_eq!(row.dynamic_model_ids.as_deref().map(<[String]>::len), Some(0));
         assert_eq!(row.dynamic_model_provenance.as_deref(), expected_provenance(&i).as_deref());
+    }
+
+    #[test]
+    fn advertised_input_modalities_drive_discovered_model_input() {
+        let body = r#"{"data":[
+            {"id":"top-level-vision","input_modalities":["text","image"]},
+            {"id":"nested-vision","capabilities":{"input_modalities":["text","image"]}},
+            {"id":"text-only-override","input_modalities":["text"]},
+            {"id":"invalid-empty","input_modalities":[]},
+            {"id":"invalid-non-string","input_modalities":["text",42]}
+        ]}"#;
+        let (base, _, _) = mock(move |_| (200, body.to_string()));
+        let i = input("openai-completions", &format!("{base}/v1"), "k");
+        let got = discover_models_list(&ReqwestHttp, &i).unwrap();
+        let by = |id: &str| got.iter().find(|m| st(m, "id") == id).unwrap();
+        assert_eq!(by("top-level-vision")["input"], serde_json::json!(["text", "image"]));
+        assert_eq!(by("nested-vision")["input"], serde_json::json!(["text", "image"]));
+        assert_eq!(by("text-only-override")["input"], serde_json::json!(["text"]));
+        assert_eq!(by("invalid-empty")["input"], serde_json::json!(["text"]));
+        assert_eq!(by("invalid-non-string")["input"], serde_json::json!(["text"]));
+    }
+
+    #[test]
+    fn rapid_mlx_implicit_requires_identity_while_explicit_trusts_operator() {
+        let body = r#"{"data":[
+            {"id":"mlx-community/Qwen3.5-4B-MLX-4bit","context_window":32768,"reasoning_parser":"qwen3"},
+            {"id":"bare-vllm-model","owned_by":"vllm"}
+        ]}"#;
+        let (base, _, _) = mock(move |_| (200, body.to_string()));
+        let implicit = implicit_input("rapid-mlx", &base, None, true).unwrap();
+        assert!(implicit.requires_wire_admission());
+        let implicit_got = discover_models_list(&ReqwestHttp, &implicit).unwrap();
+        assert_eq!(implicit_got.iter().map(|m| st(m, "id")).collect::<Vec<_>>(), vec!["mlx-community/Qwen3.5-4B-MLX-4bit"]);
+
+        let explicit_spec = ConfiguredSpec {
+            discovery: Some(serde_json::json!({"type": "rapid-mlx"})),
+            ..spec(Some("openai-completions"), Some(&format!("{base}/v1")), &[])
+        };
+        let explicit = build_input("rapid-mlx", &explicit_spec, InputEnv { keyless: true, ..Default::default() }).unwrap();
+        assert!(!explicit.requires_wire_admission());
+        let explicit_got = discover_models_list(&ReqwestHttp, &explicit).unwrap();
+        assert_eq!(explicit_got.iter().map(|m| st(m, "id")).collect::<Vec<_>>(), vec!["mlx-community/Qwen3.5-4B-MLX-4bit", "bare-vllm-model"]);
+        assert_ne!(expected_provenance(&implicit), expected_provenance(&explicit));
+
+        // Offline refresh with implicit probe refuses a cache written under operator-selected provenance.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("models.db");
+        let http: Arc<dyn Http> = Arc::new(ReqwestHttp);
+        assert_eq!(refresh(http.clone(), &db, &explicit).len(), 2);
+        assert!(refresh_with_strategy(http, &db, &implicit, Strategy::Offline).is_empty());
+    }
+
+    #[test]
+    fn scrub_discovery_error_redacts_secrets_and_preserves_codes() {
+        let err = DiscoveryError {
+            name: "TimeoutError".into(),
+            message: "request to https://api.example.com?key=sk-secret-123 timed out using tok-999".into(),
+            code: Some("ETIMEDOUT".into()),
+            transport_code: Some("TIMEOUT".into()),
+        };
+        let scrubbed = err.scrubbed(&["sk-secret-123", "", "tok-999"]);
+        assert_eq!(scrubbed.name, "TimeoutError");
+        assert_eq!(scrubbed.code.as_deref(), Some("ETIMEDOUT"));
+        assert_eq!(scrubbed.transport_code.as_deref(), Some("TIMEOUT"));
+        assert!(!scrubbed.message.contains("sk-secret-123"));
+        assert!(!scrubbed.message.contains("tok-999"));
+        assert!(scrubbed.message.contains("[REDACTED]"));
     }
 }

@@ -85,12 +85,24 @@ impl Selector {
         match self.kind {
             "id" => id.to_string() == self.value,
             "email" => oauth && field("email").is_some_and(|e| e.to_lowercase() == self.value.to_lowercase()),
+            // `f8db01fc6f`: `org:` 선호는 조직 id만(대소문자 무시, 표시 이름은 받지 않음) 일치시킨다.
+            "org" => {
+                let wanted = self.value.trim().to_lowercase();
+                oauth && !wanted.is_empty() && field("organizationId").is_some_and(|o| o.trim().to_lowercase() == wanted)
+            }
             _ => oauth && field("accountId") == Some(self.value.as_str()),
         }
     }
 
-    /// 원본 `#findCredentialBySelector`: 그 공급자의 저장 행 가운데 처음 맞는 행.
+    /// 원본 `#findPreferredCredential` / `#findCredentialBySelector`:
+    /// `org:`는 그 공급자의 활성 OAuth 행 중 정확히 하나만 일치할 때 지정하고(0개나 2개 이상이면 `None`),
+    /// 나머지는 처음 맞는 행을 돌려준다(`f8db01fc6f`).
     pub fn designated<'a>(&self, rows: &'a [StoredCredential], provider: &str) -> Option<&'a StoredCredential> {
+        if self.kind == "org" {
+            let mut matched = rows.iter().filter(|r| r.provider == provider && self.matches(r));
+            let first = matched.next()?;
+            return matched.next().is_none().then_some(first);
+        }
         rows.iter().find(|r| r.provider == provider && self.matches(r))
     }
 }
@@ -276,11 +288,18 @@ pub fn parse_persisted_selector(raw: &str) -> Option<Selector> {
     None
 }
 
-/// 원본 `parsePreferenceAccount`: 맨 이메일·`email:`·`account:`. 숫자 행 id는 저장소 신원에 묶이므로 받지 않는다.
+/// 원본 `parsePreferenceAccount`(`f8db01fc6f`): 맨 이메일·`email:`·`account:`·`org:<조직 id>`.
+/// 숫자 행 id는 저장소 신원에 묶이므로 받지 않는다.
 pub fn parse_preference_account(raw: &str) -> Option<Selector> {
     let t = raw.trim();
     if let Some(s) = parse_persisted_selector(t) {
         return (s.kind != "id").then_some(s);
+    }
+    if let Some(org) = t.strip_prefix("org:")
+        && !org.is_empty()
+        && !org.chars().any(char::is_whitespace)
+    {
+        return Some(Selector { kind: "org", value: org.to_string() });
     }
     (is_email_body(t) && !t.split('@').next().unwrap_or_default().contains(':')).then(|| Selector { kind: "email", value: t.to_string() })
 }
@@ -317,7 +336,8 @@ pub fn parse_preference_list(v: &Yaml) -> Option<Vec<Preference>> {
     let mut out = Vec::new();
     for item in raw {
         let entry = parse_preference_entry(item)?;
-        let key = format!("{}:{}", entry.selector.kind, if entry.selector.kind == "email" { entry.selector.value.to_lowercase() } else { entry.selector.value.clone() });
+        let case_insensitive = matches!(entry.selector.kind, "email" | "org");
+        let key = format!("{}:{}", entry.selector.kind, if case_insensitive { entry.selector.value.to_lowercase() } else { entry.selector.value.clone() });
         if !seen.insert(key) {
             return None;
         }
@@ -506,8 +526,21 @@ mod tests {
         assert_eq!(parse_persisted_selector("account:x y"), None);
         assert_eq!(parse_persisted_selector("a@b.c"), None);
         assert_eq!(parse_preference_account("a@b.c"), Some(Selector { kind: "email", value: "a@b.c".into() }));
+        assert_eq!(parse_preference_account("org:ws-123"), Some(Selector { kind: "org", value: "ws-123".into() }));
+        assert_eq!(parse_preference_account("org:Acme Team"), None);
         assert_eq!(parse_preference_account("id:3"), None);
         assert_eq!(parse_preference_account("project:p"), None);
+        assert_eq!(run("auth:\n  credentialPreferences:\n    openai-codex: [org:WS-1, org:ws-1]\n").unwrap_err(), "invalid-credential-preferences.");
+        // `org:` preference designates only when exactly one active OAuth row holds that organizationId.
+        let r1 = StoredCredential { id: 1, provider: "openai-codex".into(), kind: "oauth".into(), data: r#"{"email":"a@b.c","organizationId":"ws-1","organizationName":"Personal"}"#.into() };
+        let r2 = StoredCredential { id: 2, provider: "openai-codex".into(), kind: "oauth".into(), data: r#"{"email":"a@b.c","organizationId":"ws-2","organizationName":"Team"}"#.into() };
+        let r3 = StoredCredential { id: 3, provider: "openai-codex".into(), kind: "oauth".into(), data: r#"{"email":"other@b.c","organizationId":"ws-2"}"#.into() };
+        let sel1 = parse_preference_account("org:WS-1").unwrap();
+        let sel2 = parse_preference_account("org:ws-2").unwrap();
+        let sel_name = parse_preference_account("org:Personal").unwrap();
+        assert_eq!(sel1.designated(&[r1.clone(), r2.clone()], "openai-codex").map(|r| r.id), Some(1));
+        assert_eq!(sel_name.designated(&[r1.clone(), r2.clone()], "openai-codex"), None, "display name must not match org: preference");
+        assert_eq!(sel2.designated(&[r1, r2, r3], "openai-codex"), None, "ambiguous org: must designate nothing");
     }
 
     #[test]

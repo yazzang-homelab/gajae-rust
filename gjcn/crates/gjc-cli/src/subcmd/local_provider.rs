@@ -51,18 +51,17 @@ pub fn run(def: &CommandDef, argv: &[String], io: &mut Io) -> Result<(), CliPars
             return Ok(());
         }
     };
-    let client = gjc_ai::default_client();
     match action.as_str() {
         "status" | "diagnose" => {
-            let result = runtime.block_on(status(&client, &args));
+            let result = runtime.block_on(status(&args));
             print_status(io, &args, &result);
         }
         "discover" | "models" => {
-            let result = runtime.block_on(discover(&client, &args));
+            let result = runtime.block_on(discover(&args));
             print_discover(io, &args, &result);
         }
         _ => {
-            let result = runtime.block_on(smoke(&client, &args));
+            let result = runtime.block_on(smoke(&args));
             print_smoke(io, &args, &result);
         }
     }
@@ -508,7 +507,7 @@ struct StatusResult {
 }
 
 /// 원본 `runLocalProviderStatus`.
-async fn status(client: &reqwest::Client, args: &Args) -> StatusResult {
+async fn status(args: &Args) -> StatusResult {
     let config = match read_local_config(args.models_path.as_deref()) {
         Ok(c) => c,
         Err(f) => {
@@ -516,8 +515,9 @@ async fn status(client: &reqwest::Client, args: &Args) -> StatusResult {
             return StatusResult { ok: false, base_url: None, model: None, models: Vec::new(), checks };
         }
     };
+    let client = gjc_ai::loopback_transport::discovery_client_for_url(&config.base_url);
     let mut checks = vec![Check::ok("config", "Found providers.local.openaiCompat without mutating config.".into())];
-    let (models, models_check) = diagnose_models(client, &config, args.timeout_ms).await;
+    let (models, models_check) = diagnose_models(&client, &config, args.timeout_ms).await;
     let models_ok = models_check.status == "ok";
     checks.push(models_check);
     let mut model = args.model.as_deref().map(str::trim).map(str::to_string);
@@ -532,7 +532,7 @@ async fn status(client: &reqwest::Client, args: &Args) -> StatusResult {
         }
         match model.as_deref() {
             None | Some("") => checks.push(Check::skipped("chat_stream", "Streaming chat smoke skipped because no model id was available.", Some("Pass --model with a loaded local model id."))),
-            Some(m) => checks.push(diagnose_chat_stream(client, &config, m, args.timeout_ms).await),
+            Some(m) => checks.push(diagnose_chat_stream(&client, &config, m, args.timeout_ms).await),
         }
     }
     let ok = checks.iter().all(|c| c.status != "error");
@@ -597,12 +597,13 @@ struct DiscoverResult {
 }
 
 /// 원본 `runLocalProviderDiscover`.
-async fn discover(client: &reqwest::Client, args: &Args) -> DiscoverResult {
+async fn discover(args: &Args) -> DiscoverResult {
     let config = match read_local_config(args.models_path.as_deref()) {
         Ok(c) => c,
         Err(f) => return DiscoverResult { base_url: None, models: Vec::new(), outcome: Err(f) },
     };
-    let (models, check) = diagnose_models(client, &config, args.timeout_ms).await;
+    let client = gjc_ai::loopback_transport::discovery_client_for_url(&config.base_url);
+    let (models, check) = diagnose_models(&client, &config, args.timeout_ms).await;
     match check.body {
         CheckBody::Failed(f) => DiscoverResult {
             base_url: Some(config.base_url),
@@ -672,22 +673,23 @@ struct SmokeResult {
 }
 
 /// 원본 `runLocalProviderSmoke`.
-async fn smoke(client: &reqwest::Client, args: &Args) -> SmokeResult {
+async fn smoke(args: &Args) -> SmokeResult {
     let config = match read_local_config(args.models_path.as_deref()) {
         Ok(c) => c,
         Err(f) => return SmokeResult { base_url: None, model: None, outcome: Err(f) },
     };
+    let client = gjc_ai::loopback_transport::discovery_client_for_url(&config.base_url);
     let explicit = args.model.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
     let model = match explicit {
         Some(m) => m,
-        None => match discover_first_model(client, &config, args.timeout_ms).await {
+        None => match discover_first_model(&client, &config, args.timeout_ms).await {
             Ok(m) => m,
             Err(t) => {
                 return SmokeResult { base_url: Some(config.base_url), model: args.model.clone(), outcome: Err(classify_thrown("chat_stream", &t, args.timeout_ms)) };
             }
         },
     };
-    let check = diagnose_chat_stream(client, &config, &model, args.timeout_ms).await;
+    let check = diagnose_chat_stream(&client, &config, &model, args.timeout_ms).await;
     let outcome = match check.body {
         CheckBody::Failed(f) | CheckBody::Config(f) => Err(f),
         CheckBody::Plain { message, .. } => Ok(message),
