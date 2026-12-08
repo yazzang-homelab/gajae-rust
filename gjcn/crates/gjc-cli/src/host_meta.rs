@@ -90,9 +90,9 @@ pub(super) fn owns_query(name: &str, broker: bool) -> bool {
     query_id(name).is_some_and(|q| QUERIES.contains(&q.as_str()) || (broker && BROKER_QUERIES.contains(&q.as_str())))
 }
 
-/// 원본 `runtime.capabilities`의 `operations`(0.20.0 실측: TUI 호스트 79종, 브로커 호스트 82종). 이 호스트는 모두 설치한다.
-/// 브로커 호스트는 여기에 `session.progress`를 더한다워크플로 게이트 저장소가 있는 브로커 호스트는 `ask.answer` 뒤에 `workflow.gate_answer`·`workflow.plan_approve`도 더한다.
-const CAPABILITY_OPERATIONS: [&str; 79] = [
+/// 원본 `runtime.capabilities`의 기본 제어 연산(C01..C60, 47종).
+/// 워크플로 게이트 저장소가 있는 브로커 호스트는 `ask.answer` 뒤에 `workflow.gate_answer`·`workflow.plan_approve`를 더한다.
+const CAPABILITY_CONTROLS: [&str; 47] = [
     "turn.prompt", "turn.steer", "turn.follow_up", "turn.abort", "turn.abort_and_prompt", "ask.answer", "skill.invoke", "mode.plan.set",
     "mode.goal.operate", "todo.replace", "model.set", "model.cycle", "thinking.set", "thinking.cycle", "permission_mode.set",
     "queue.steering_mode.set", "queue.follow_up_mode.set", "queue.tool_interrupt_policy.set", "compaction.run", "compaction.auto.set",
@@ -100,15 +100,10 @@ const CAPABILITY_OPERATIONS: [&str; 79] = [
     "service_tier.set", "tools.active.set", "queue.message.remove", "queue.message.move", "queue.message.update", "extension.set_enabled",
     "context.clear", "session.cwd.move", "retry.last", "retry.now", "bash.background", "model.profile.set", "turn.image.begin",
     "turn.image.append", "turn.image.finish", "turn.image.discard", "permission.channel.set", "permission.respond", "btw.ask",
-    "transcript.list", "transcript.body", "context.get", "goal.list/get", "todo.list", "diff.list_files", "diff.list_hunks", "diff.read_hunk",
-    "usage.get", "models.list/current", "skill.list/state", "workflow.gates.list", "config.list/get", "session.metadata", "session.stats",
-    "session.branch_candidates", "session.last_assistant", "runtime.capabilities", "auth.providers", "tools.list", "queue.messages.list",
-    "extensions.list", "resource.body", "artifact.read", "runtime.jobs.list", "turn.result", "models.profiles.list", "providers.list/active",
-    "session.checkpoint", "turn.steer_status", "permission.requests.list", "ask.requests.list",
 ];
 
-/// Wave 2 확장 일반(비보안-로컬) 연산 목록(`runtime.capabilities.operations`에 추가).
-const WAVE2_CAPABILITY_OPERATIONS: &[&str] = &[
+/// Wave 2 확장 일반(비보안-로컬) 제어 연산(C61..C83, `mcp.*`는 `mcp_manager_bound`일 때만 게시).
+const WAVE2_CAPABILITY_CONTROLS: &[&str] = &[
     "model.role.set",
     "model.select",
     "model.profile.select",
@@ -127,6 +122,20 @@ const WAVE2_CAPABILITY_OPERATIONS: &[&str] = &[
     "btw.submit",
     "btw.cancel",
     "btw.close",
+];
+
+/// 원본 `runtime.capabilities`의 기본 조회 연산(Q01..Q34, 32종).
+/// 브로커 호스트는 `turn.steer_status` 뒤에 `session.progress`를 더한다.
+const CAPABILITY_QUERIES: [&str; 32] = [
+    "transcript.list", "transcript.body", "context.get", "goal.list/get", "todo.list", "diff.list_files", "diff.list_hunks", "diff.read_hunk",
+    "usage.get", "models.list/current", "skill.list/state", "workflow.gates.list", "config.list/get", "session.metadata", "session.stats",
+    "session.branch_candidates", "session.last_assistant", "runtime.capabilities", "auth.providers", "tools.list", "queue.messages.list",
+    "extensions.list", "resource.body", "artifact.read", "runtime.jobs.list", "turn.result", "models.profiles.list", "providers.list/active",
+    "session.checkpoint", "turn.steer_status", "permission.requests.list", "ask.requests.list",
+];
+
+/// Wave 2 확장 일반(비보안-로컬) 조회 연산(Q35..Q49, `mcp.snapshot`은 `mcp_manager_bound`일 때만 게시).
+const WAVE2_CAPABILITY_QUERIES: &[&str] = &[
     "model.roles.get",
     "operator.read",
     "activity.snapshot",
@@ -139,26 +148,6 @@ const WAVE2_CAPABILITY_OPERATIONS: &[&str] = &[
     "diff.scopes",
     "diff.summary",
     "diff.file",
-];
-
-/// 보안 로컬 권한(`secure_local_authority`)이 활성일 때만 `runtime.capabilities.secureLocalOperations`에 게시되는 연산.
-const SECURE_LOCAL_CAPABILITY_OPERATIONS: &[&str] = &[
-    "auth.providers.status",
-    "auth.status",
-    "auth.start",
-    "auth.read",
-    "auth.answer",
-    "auth.cancel",
-    "auth.apiKey.store",
-    "auth.accounts.list",
-    "auth.accounts.remove",
-    "auth.import.discover",
-    "auth.import.apply",
-    "provider.presets.list",
-    "provider.endpoint.get",
-    "provider.preset.add",
-    "provider.custom.add",
-    "provider.endpoint.set",
 ];
 
 /// 발급해 둔 커서: 쥔 연결, 만료 시각, 처음의 스냅샷.
@@ -218,6 +207,8 @@ pub(super) struct Meta {
     pub(super) abort_attribution_order: VecDeque<String>,
     /// `mcp_tool_selection`을 이 호스트가 이미 적기로 했는가(세션 거울이 따라오기 전의 중복 방지).
     pub mcp_selection_written: bool,
+    /// 세션에 MCP 관리자가 바인딩되어 있는가(원본 `bound?.mcpManager !== undefined`, `session-client-controls.ts:78`).
+    pub mcp_manager_bound: bool,
     pub(super) cursors: HashMap<String, ActiveCursor>,
     /// 조회 판의 디스크 스냅샷(`host_snapshots.rs`).
     pub(super) snaps: super::snapshots::Snapshots,
@@ -743,18 +734,34 @@ impl State {
             }
             "Q18" => {
                 let broker = self.meta.broker;
+                let mcp_bound = self.meta.mcp_manager_bound;
                 let mut operations: Vec<&str> = Vec::new();
-                for operation in CAPABILITY_OPERATIONS.iter().copied() {
+                // 원본 `createSdkCapabilities`: 설치된 제어(C01..C92) 먼저, 이어서 설치된 조회(Q01..Q56).
+                for operation in CAPABILITY_CONTROLS.iter().copied() {
                     operations.push(operation);
-                    if broker && operation == "turn.steer_status" {
-                        operations.push("session.progress");
-                    }
                     // 워크플로 게이트 저장소가 있으면(브로커가 띄운 헤드리스 호스트) 원본 연산 표 차례(`ask.answer` 다음)로 두 제어가 더해진다.
                     if self.asks.gates().is_some() && operation == "ask.answer" {
                         operations.extend(["workflow.gate_answer", "workflow.plan_approve"]);
                     }
                 }
-                for operation in WAVE2_CAPABILITY_OPERATIONS.iter().copied() {
+                for operation in WAVE2_CAPABILITY_CONTROLS.iter().copied() {
+                    if operation.starts_with("mcp.") && !mcp_bound {
+                        continue;
+                    }
+                    if !gjc_sdk::protocol::is_secure_local_operation(operation) {
+                        operations.push(operation);
+                    }
+                }
+                for operation in CAPABILITY_QUERIES.iter().copied() {
+                    operations.push(operation);
+                    if broker && operation == "turn.steer_status" {
+                        operations.push("session.progress");
+                    }
+                }
+                for operation in WAVE2_CAPABILITY_QUERIES.iter().copied() {
+                    if operation.starts_with("mcp.") && !mcp_bound {
+                        continue;
+                    }
                     if !gjc_sdk::protocol::is_secure_local_operation(operation) {
                         operations.push(operation);
                     }
@@ -769,7 +776,17 @@ impl State {
                     "primaryControlSurface": surface,
                 }));
                 if self.secure_local_authority.is_some() {
-                    caps.insert("secureLocalOperations".into(), json!(SECURE_LOCAL_CAPABILITY_OPERATIONS));
+                    let secure_local: Vec<&str> = gjc_sdk::protocol::OPERATIONS
+                        .iter()
+                        .filter(|op| {
+                            matches!(
+                                op.kind,
+                                gjc_sdk::protocol::OperationKind::Control | gjc_sdk::protocol::OperationKind::Query
+                            ) && gjc_sdk::protocol::is_secure_local_operation(op.sdk_id)
+                        })
+                        .map(|op| op.sdk_id)
+                        .collect();
+                    caps.insert("secureLocalOperations".into(), json!(secure_local));
                 }
                 self.page(id, "capabilities", json!([Value::Object(caps)]))
             }

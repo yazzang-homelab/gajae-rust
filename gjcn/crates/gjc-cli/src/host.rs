@@ -4010,15 +4010,33 @@ mod tests {
         let authority = gjc_sdk::secure_local::get_secure_local_authority(paths.agent_dir()).unwrap();
         st.secure_local_authority = Some(authority.clone());
 
-        // runtime.capabilities separates secureLocalOperations from operations
+        // runtime.capabilities separates secureLocalOperations (17 ops incl. auth.login) from operations
+        // and gates mcp.* on mcp_manager_bound (matching upstream session-client-controls.ts:70-80)
         let caps = st.query("q", &frame(r#"{"type":"query_request","id":"q","query":"runtime.capabilities","input":{}}"#));
         let cap_obj = &caps["page"]["items"][0];
         let ops: Vec<&str> = cap_obj["operations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!ops.contains(&"auth.login"));
         assert!(!ops.contains(&"auth.providers.status"));
         assert!(!ops.contains(&"provider.endpoint.set"));
+        assert!(!ops.contains(&"mcp.snapshot"));
+        assert!(!ops.contains(&"mcp.suspend"));
+        assert!(!ops.contains(&"mcp.resume"));
+        assert!(!ops.contains(&"mcp.reconnect"));
         let sec_ops: Vec<&str> = cap_obj["secureLocalOperations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(sec_ops.len(), 17);
+        assert!(sec_ops.contains(&"auth.login"));
         assert!(sec_ops.contains(&"auth.providers.status"));
         assert!(sec_ops.contains(&"provider.endpoint.set"));
+        // With MCP manager bound, all 4 mcp.* operations appear
+        st.meta.mcp_manager_bound = true;
+        let caps_mcp = st.query("q_mcp", &frame(r#"{"type":"query_request","id":"q_mcp","query":"runtime.capabilities","input":{}}"#));
+        let ops_mcp: Vec<&str> = caps_mcp["page"]["items"][0]["operations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(ops_mcp.len(), ops.len() + 4);
+        assert!(ops_mcp.contains(&"mcp.snapshot"));
+        assert!(ops_mcp.contains(&"mcp.suspend"));
+        assert!(ops_mcp.contains(&"mcp.resume"));
+        assert!(ops_mcp.contains(&"mcp.reconnect"));
+        st.meta.mcp_manager_bound = false;
 
         // Unsigned secure-local request is rejected
         st.on_frame("c1", &frame(r#"{"type":"query_request","id":"q1","connectionId":"c1","query":"auth.providers.status","input":{}}"#));
