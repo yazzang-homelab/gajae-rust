@@ -411,6 +411,7 @@ mod tests {
             index_seq: seq,
             lifecycle_request_id: None,
             abort_capability: None,
+            close_capability: None,
             host_unregistered_reason: None,
             terminal_uncertain: false,
             forced_stale_release: false,

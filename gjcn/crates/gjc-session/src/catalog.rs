@@ -189,7 +189,7 @@ pub fn supports_reasoning_control(m: &Model) -> bool {
         }
         Api::OpenAiResponses | Api::OpenAiCodexResponses | Api::AzureOpenAiResponses => explicit.unwrap_or_else(|| is_audited_reasoning_transport(m)),
         // 원본은 위 분기에 안 걸린 전송은 모두 `true`.
-        Api::AnthropicMessages | Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::GrokCliResponses => true,
+        Api::AnthropicMessages | Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::GrokCliResponses | Api::AntigravityAcp => true,
     }
 }
 

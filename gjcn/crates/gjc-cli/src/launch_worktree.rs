@@ -1498,6 +1498,7 @@ mod tests {
             index_seq: 1.0,
             lifecycle_request_id: None,
             abort_capability: None,
+            close_capability: None,
             host_unregistered_reason: None,
             terminal_uncertain: false,
             forced_stale_release: false,
