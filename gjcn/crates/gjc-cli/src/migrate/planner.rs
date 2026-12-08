@@ -231,6 +231,18 @@ pub fn plan(results: &[AdapterResult], dest: &Destinations, force: bool) -> Plan
 
 /// 1b. 훅: 가져올 수 있는 사건이 있는 출처마다 생성 모듈 하나.
 fn plan_hooks(cx: &mut Ctx, results: &[AdapterResult]) {
+    enum HooksRoot {
+        Ok,
+        Unsafe,
+        Error(String),
+    }
+    let hooks_root = match std::fs::symlink_metadata(&cx.dest.hooks_dir) {
+        Ok(m) if !m.is_dir() || m.file_type().is_symlink() => HooksRoot::Unsafe,
+        Ok(_) => HooksRoot::Ok,
+        Err(e) if is_enoent(&e) => HooksRoot::Ok,
+        Err(e) => HooksRoot::Error(io_message(&e, "lstat", &cx.dest.hooks_dir)),
+    };
+
     for r in results {
         let importable: Vec<_> = r.hooks.iter().filter(|c| hook_module::is_supported(&c.event)).collect();
         for c in r.hooks.iter().filter(|c| !hook_module::is_supported(&c.event)) {
@@ -246,8 +258,47 @@ fn plan_hooks(cx: &mut Ctx, results: &[AdapterResult]) {
         }
         let Some(source) = importable.first().map(|c| c.source) else { continue };
         let destination = join(&cx.dest.hooks_dir, &[&format!("migrated-{}.ts", source.id())]);
-        let content = hook_module::render(source, &importable);
         let name = Some(basename(&destination));
+        match &hooks_root {
+            HooksRoot::Unsafe => {
+                if !cx.force {
+                    cx.actions.push(act(
+                        source,
+                        ItemType::Hook,
+                        name,
+                        Some(destination),
+                        Op::Skip,
+                        Status::SkippedExists,
+                        Some("hook destination root is not a real directory".into()),
+                    ));
+                } else {
+                    cx.actions.push(act(
+                        source,
+                        ItemType::Hook,
+                        name,
+                        Some(destination),
+                        Op::Fail,
+                        Status::FailedInvalidDestination,
+                        Some("hook destination root is not a real directory; refusing to write".into()),
+                    ));
+                }
+                continue;
+            }
+            HooksRoot::Error(msg) => {
+                cx.actions.push(act(
+                    source,
+                    ItemType::Hook,
+                    name,
+                    Some(destination),
+                    Op::Fail,
+                    Status::FailedIo,
+                    Some(format!("failed to inspect hooks directory: {msg}")),
+                ));
+                continue;
+            }
+            HooksRoot::Ok => {}
+        }
+        let content = hook_module::render(source, &importable);
         let exists = match lstat(&destination) {
             Stat::Absent => false,
             Stat::File => true,
@@ -264,7 +315,16 @@ fn plan_hooks(cx: &mut Ctx, results: &[AdapterResult]) {
                 continue;
             }
             Stat::Error(m) => {
-                cx.actions.push(act(source, ItemType::Hook, name, Some(destination), Op::Fail, Status::FailedIo, Some(format!("failed to inspect destination: {m}"))));
+                let is_parent_problem = m.contains("ENOTDIR") || m.contains("EACCES");
+                cx.actions.push(act(
+                    source,
+                    ItemType::Hook,
+                    name,
+                    Some(destination),
+                    Op::Fail,
+                    if is_parent_problem { Status::FailedInvalidDestination } else { Status::FailedIo },
+                    Some(if is_parent_problem { "hook destination ancestor is not a directory".into() } else { format!("failed to inspect destination: {m}") }),
+                ));
                 continue;
             }
         };
@@ -631,5 +691,58 @@ fn plan_agents(cx: &mut Ctx, results: &[AdapterResult]) {
             });
             planned.push((key, name.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::migrate::HookCandidate;
+
+    fn sample_dest(root: &Path, hooks_dir: &Path) -> Destinations {
+        Destinations {
+            mcp_config_path: root.join("mcp.json").to_string_lossy().into_owned(),
+            skills_dir: root.join("skills").to_string_lossy().into_owned(),
+            instructions_path: root.join("AGENTS.md").to_string_lossy().into_owned(),
+            commands_dir: root.join("commands").to_string_lossy().into_owned(),
+            agents_dir: root.join("agents").to_string_lossy().into_owned(),
+            hooks_dir: hooks_dir.to_string_lossy().into_owned(),
+        }
+    }
+
+    fn hook_result() -> AdapterResult {
+        AdapterResult {
+            hooks: vec![HookCandidate {
+                source: Source::ClaudeCode,
+                event: "PreToolUse".into(),
+                matcher: None,
+                command: "echo hi".into(),
+            }],
+            ..AdapterResult::default()
+        }
+    }
+
+    #[test]
+    fn unsafe_hooks_root_skips_without_force_and_fails_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_hooks = dir.path().join("hooks");
+        std::fs::write(&fake_hooks, "not a dir").unwrap();
+        let dest = sample_dest(dir.path(), &fake_hooks);
+        let res = vec![hook_result()];
+
+        let p_no_force = plan(&res, &dest, false);
+        assert_eq!(p_no_force.actions.len(), 1);
+        assert_eq!(p_no_force.actions[0].op, Op::Skip);
+        assert_eq!(p_no_force.actions[0].status, Status::SkippedExists);
+        assert_eq!(p_no_force.actions[0].reason.as_deref(), Some("hook destination root is not a real directory"));
+
+        let p_force = plan(&res, &dest, true);
+        assert_eq!(p_force.actions.len(), 1);
+        assert_eq!(p_force.actions[0].op, Op::Fail);
+        assert_eq!(p_force.actions[0].status, Status::FailedInvalidDestination);
+        assert_eq!(
+            p_force.actions[0].reason.as_deref(),
+            Some("hook destination root is not a real directory; refusing to write")
+        );
     }
 }

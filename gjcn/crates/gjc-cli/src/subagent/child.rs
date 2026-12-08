@@ -203,6 +203,7 @@ pub fn spawn(hub: Arc<Hub>, env: Arc<ChildEnv>, launch: Launch) {
         effective_model: String::new(),
         requested_model: None,
         model_fell_back: false,
+        model_fallback_reason: None,
         setup_failure: None,
         cancel: cancel.clone(),
         unacked: false,
@@ -269,11 +270,12 @@ async fn run(hub: Arc<Hub>, env: Arc<ChildEnv>, launch: Launch, dir: PathBuf, fi
     // 세션을 열기 전에 실제로 쓸 모델을 장부에 올린다(원본 `updateSubagentModel`: 도는 중의 조회에도 모델 줄이 나온다).
     let resolved = format!("{}/{}", decision.model.provider, decision.model.id);
     match &decision.fell_back {
-        Some(f) => hub.set_effective_model(&id, &f.effective, &f.requested, true),
-        None => hub.set_effective_model(&id, &resolved, &resolved, false),
+        Some(f) => hub.set_effective_model_with_reason(&id, &f.effective, &f.requested, true, Some("no_credentials")),
+        None => hub.set_effective_model_with_reason(&id, &resolved, &resolved, false, None),
     }
     // 선택자의 단계 → 에이전트 정의의 `thinking-level` → 기본값 순(원본 `effectiveThinkingLevel`).
     let level = decision.level.clone().or_else(|| launch.agent.thinking_level.clone()).unwrap_or_else(|| "medium".into());
+    // Subagent children remain exempt from single-owner session claims (design §13 L2, `cd2f946037`).
     let session = SessionManager::create_at(&file, &env.cwd);
     let effort = if decision.model.thinking.is_some() { Effort::parse(&level) } else { None };
     // 원본 `createSubagentSettings`: 자식 설정의 `serviceTier`는 `task.serviceTier`(`inherit`이면 부모 세션 등급, 없으면 `none`).
@@ -369,7 +371,17 @@ fn finish(hub: &Arc<Hub>, env: &Arc<ChildEnv>, launch: &Launch, dir: &std::path:
     let (status, raw, aborted, error) = result;
     // 원본은 설정 실패와 빈 출력(`rawOutput.length > 0` 아님)에는 산출물을 쓰지 않는다(`task/executor.ts` 2839–2868).
     let output = if setup_failure.is_some() || raw.is_empty() { None } else { write_output(dir, &id, &raw) };
-    let outcome = render::Outcome { id: id.clone(), agent: launch.agent.name.clone(), status, output, error, aborted, setup_failure, routing: routed.map(|(m, r)| (r.tier.clone(), format!("{}/{}", m.provider, m.id), r.note.clone())) };
+    let outcome = render::Outcome {
+        id: id.clone(),
+        agent: launch.agent.name.clone(),
+        status,
+        output,
+        error,
+        aborted,
+        setup_failure,
+        retry_failure: None,
+        routing: routed.map(|(m, r)| (r.tier.clone(), format!("{}/{}", m.provider, m.id), r.note.clone())),
+    };
     let text = render::task_summary(&[outcome], now_ms().saturating_sub(started));
     let record_status = if status == "completed" { Status::Completed } else { Status::Failed };
     // 알림을 먼저 올린 뒤 장부를 닫는다: 기다리던 `await`가 깨어 알림을 거둘 때 이미 줄에 서 있어야 한다.

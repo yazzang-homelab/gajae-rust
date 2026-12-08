@@ -1525,3 +1525,68 @@ fn json_byte_charging_and_otel_provider_mapping_and_api_key_resolution() {
     assert_eq!(resolved.api_key(), "sk-2");
     assert_eq!(resolved.credential_id(), Some(42));
 }
+
+#[tokio::test]
+async fn provider_resolved_tool_calls_skip_local_execution_and_aborted_placeholders() {
+    // 1. Completed message with only a provider-resolved tool call ends directly without running local tools.
+    let mut pr_call = ToolCall { id: "pr-1".into(), name: "count".into(), arguments: json!({"x": "1"}), ..Default::default() };
+    pr_call.provider_resolved = true;
+    let mut done_msg = assistant(vec![AssistantContent::ToolCall(pr_call.clone()), text("finished remotely")], StopReason::Stop);
+    done_msg.usage = Usage { input: 1, output: 1, total_tokens: 2, ..Default::default() };
+
+    let (h, ran) = counting_harness(vec![done_msg]);
+    let (out, events) = run(&h.cfg, Cancel::new()).await;
+    assert_eq!(out.reason, EndReason::Completed);
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert!(events.iter().all(|e| !matches!(e, AgentEvent::ToolExecutionStart { .. })));
+
+    // 2. Aborted message with a provider-resolved tool call does NOT synthesize an aborted placeholder ToolResult.
+    let mut err_msg = assistant(vec![AssistantContent::ToolCall(pr_call)], StopReason::Aborted);
+    err_msg.error_message = Some("interrupted".into());
+    let (h2, ran2) = counting_harness(vec![err_msg]);
+    let (out2, events2) = run(&h2.cfg, Cancel::new()).await;
+    assert_eq!(out2.reason, EndReason::Cancelled);
+    assert_eq!(ran2.load(Ordering::SeqCst), 0);
+    let turn_end_results = events2.iter().find_map(|e| match e {
+        AgentEvent::TurnEnd { tool_results, .. } => Some(tool_results.len()),
+        _ => None,
+    });
+    assert_eq!(turn_end_results, Some(0));
+}
+
+#[tokio::test]
+async fn aborted_assistant_message_preserves_credential_id_only_when_partial_arrived() {
+    // Case A: partial arrived before stream closed -> synthesized aborted message keeps credential_id.
+    let mut h_a = harness(vec![]);
+    h_a.cfg.options.credential_id = Some(77);
+    h_a.cfg.stream_fn = Arc::new(|_m, _c, opts, cancel| {
+        assert_eq!(opts.credential_id, Some(77));
+        let mut partial = AssistantMessage::empty("anthropic-messages", "anthropic", "m");
+        partial.credential_id = opts.credential_id;
+        cancel.cancel();
+        Box::pin(futures::stream::iter(vec![AssistantMessageEvent::Start { partial: Arc::new(partial) }]))
+    });
+    let (out_a, _) = run(&h_a.cfg, Cancel::new()).await;
+    let assistant_a = out_a.new_messages.iter().find_map(|m| match m {
+        Message::Assistant(a) => Some(a),
+        _ => None,
+    }).expect("assistant message");
+    assert_eq!(assistant_a.stop_reason, StopReason::Aborted);
+    assert_eq!(assistant_a.credential_id, Some(77));
+
+    // Case B: no partial ever arrived -> synthesized aborted message stays unattributed (credential_id: None).
+    let mut h_b = harness(vec![]);
+    h_b.cfg.options.credential_id = Some(77);
+    h_b.cfg.stream_fn = Arc::new(|_m, _c, opts, cancel| {
+        assert_eq!(opts.credential_id, Some(77));
+        cancel.cancel();
+        Box::pin(futures::stream::empty())
+    });
+    let (out_b, _) = run(&h_b.cfg, Cancel::new()).await;
+    let assistant_b = out_b.new_messages.iter().find_map(|m| match m {
+        Message::Assistant(a) => Some(a),
+        _ => None,
+    }).expect("assistant message");
+    assert_eq!(assistant_b.stop_reason, StopReason::Aborted);
+    assert_eq!(assistant_b.credential_id, None);
+}

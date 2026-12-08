@@ -402,6 +402,7 @@ struct LiveHooks {
     requeue_steering: Option<RequeueFn>,
     steering_admission_fence: Option<FenceFn>,
     canonical_event_processor: Option<CanonicalEventProcessor>,
+    credential_id: Option<Option<i64>>,
 }
 
 /// 실행 중에 바뀔 수 있는 요청 구성. 루프는 모델 요청과 도구 실행마다 여기를 먼저 본다
@@ -469,6 +470,15 @@ impl LiveConfig {
 
     fn steering_admission_fence(&self) -> Option<FenceFn> {
         self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).steering_admission_fence.clone()
+    }
+
+    /// Overrides the stored `credentialId` attributed to subsequent requests during this run (`#8100`).
+    pub fn set_credential_id(&self, credential_id: Option<i64>) {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).credential_id = Some(credential_id);
+    }
+
+    fn credential_id_override(&self) -> Option<Option<i64>> {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).credential_id
     }
 
     fn canonical_event_processor(&self) -> Option<CanonicalEventProcessor> {
@@ -661,10 +671,15 @@ impl Run<'_> {
 
     /// 이번 요청의 모델과 요청 옵션: 실행 가운데 바뀐 모델([`LiveState::model`])이 있으면 그것과 그 키.
     fn target(&self) -> (Model, StreamOptions) {
-        match self.live().model {
+        let cred_override = self.cfg.live.as_ref().and_then(|l| l.credential_id_override());
+        let (model, mut opts) = match self.live().model {
             Some((model, api_key)) => (*model, StreamOptions { api_key, ..self.cfg.options.clone() }),
             None => (self.cfg.model.clone(), self.cfg.options.clone()),
+        };
+        if let Some(cid) = cred_override {
+            opts.credential_id = cid;
         }
+        (model, opts)
     }
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
@@ -726,6 +741,7 @@ impl Run<'_> {
         // 호스트가 이 응답의 임시 이벤트를 거절했다(원본 `provisionalToolTransaction.reject()`).
         let mut rejected = false;
         let mut last: Option<AssistantMessage> = None;
+        let mut last_partial: Option<AssistantMessage> = None;
         let mut guard_aborted = false;
         // 도구 호출 인자 원문과 끝난 호출(끊긴 응답의 미완 호출에 `partialArgs`로 싣는다).
         let mut raw_args: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
@@ -733,6 +749,7 @@ impl Run<'_> {
         while let Some(ev) = stream.next().await {
             match ev {
                 AssistantMessageEvent::Start { partial } => {
+                    last_partial = Some((*partial).clone());
                     let start = AgentEvent::MessageStart { message: Message::Assistant((*partial).clone()) };
                     if published { self.emit(start) } else { staged.push(start) }
                 }
@@ -742,16 +759,20 @@ impl Run<'_> {
                 }
                 other => {
                     let Some(message) = partial_of(&other).map(std::sync::Arc::clone) else { continue };
+                    last_partial = Some((*message).clone());
+                    let has_provider_resolved = message.content.iter().any(|b| matches!(b, AssistantContent::ToolCall(c) if c.provider_resolved));
                     if self.cfg.reject_escaped_provisional
                         && let Some(AssistantContent::ToolCall(call)) = event_content_index(&other).and_then(|i| message.content.get(i))
+                        && !call.provider_resolved
                         && is_escaped_non_ascii_call(call)
                     {
                         rejected = true;
                         continue;
                     }
                     // 글·생각·도구 호출 이벤트가 나가는 순간 이 응답은 공개된 것이다: 이미 화면에 나간 호출은 조용히 다시 뽑지 않고
-                    // 호출별로 거절한다(원본 `commitCallbacksAndUpdates`).
-                    if !published && !defer_venice_deepseek_publish {
+                    // 호출별로 거절한다(원본 `commitCallbacksAndUpdates`). Provider-resolved tool calls already ran outside
+                    // this process (`#7798`), so publish them immediately rather than keeping them staged.
+                    if !published && (!defer_venice_deepseek_publish || has_provider_resolved) {
                         published = true;
                         for event in std::mem::take(&mut staged) {
                             // 원본은 시작 이벤트를 첫 내용 이벤트가 올 때 내보내며, 그때의 부분 메시지를 싣는다(실측: `message_start`의 content에 첫 블록이 이미 있다).
@@ -788,6 +809,9 @@ impl Run<'_> {
                         let mut aborted = (*message).clone();
                         aborted.stop_reason = StopReason::Aborted;
                         aborted.error_message = Some("Request was aborted".into());
+                        if aborted.credential_id.is_none() {
+                            aborted.credential_id = options.credential_id;
+                        }
                         // 원본 실측: 끊긴 응답의 시각은 스트림이 시작된 때가 아니라 끝난 때다(그래서 TTSR의 `discard`는 시각이 같은 응답을 찾지 못해 이력을 지우지 못한다).
                         aborted.timestamp = now_ms();
                         for (index, block) in aborted.content.iter_mut().enumerate() {
@@ -811,14 +835,22 @@ impl Run<'_> {
             }
         }
         // 종결 이벤트 없이 스트림이 끝난 경우(계약 위반)도 오류 메시지로 수습한다.
+        // A partial proves the request reached the provider with that credential (`#8100`);
+        // without one the request may never have been sent, so stay unattributed.
         let mut msg = last.unwrap_or_else(|| {
             let m = &model;
             let mut e = AssistantMessage::empty(m.api.as_str(), &m.provider, &m.id);
             let aborted = self.cancel.is_cancelled();
             e.stop_reason = if aborted { StopReason::Aborted } else { StopReason::Error };
             e.error_message = Some(if aborted { "Request was aborted".into() } else { "Provider stream ended without a terminal event".into() });
+            if let Some(partial) = &last_partial {
+                e.credential_id = partial.credential_id.or(options.credential_id);
+            }
             e
         });
+        if msg.credential_id.is_none() && last_partial.is_some() {
+            msg.credential_id = last_partial.as_ref().and_then(|p| p.credential_id).or(options.credential_id);
+        }
         promote_empty_response(&mut msg);
         // 응답이 끝났다(원본 `finishChatSpan`; 뒤따르는 중단·오류 덧씌우기는 집계에 들어가지 않는다).
         self.telemetry.end_chat(
@@ -837,6 +869,7 @@ impl Run<'_> {
         let tools = self.tools();
         for content in &mut msg.content {
             if let AssistantContent::ToolCall(call) = content
+                && !call.provider_resolved
                 && call.intent.is_none()
                 && let Some(tool) = tools.iter().find(|t| t.name() == call.name || t.custom_wire_name() == Some(call.name.as_str()))
             {
@@ -1727,7 +1760,9 @@ pub async fn agent_loop(prompts: Vec<Message>, history: Vec<Message>, cfg: &Loop
                 assistant.stop_reason = StopReason::Aborted;
             }
             // 호출 실행은 증거가 남은 복사본(`calls`)을 쓰고, `turn_end`로 나가는 메시지에서는 증거를 벗긴다.
-            let calls: Vec<ToolCall> = assistant.tool_calls().cloned().collect();
+            // Provider-executed tool calls (`#7798`) were already resolved outside this process,
+            // so never execute them locally or synthesize aborted placeholders for them.
+            let calls: Vec<ToolCall> = assistant.tool_calls().filter(|c| !c.provider_resolved).cloned().collect();
             strip_unicode_escape_evidence(&mut assistant);
 
             if matches!(assistant.stop_reason, StopReason::Error | StopReason::Aborted) {
