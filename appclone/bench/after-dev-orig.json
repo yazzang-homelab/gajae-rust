@@ -1,0 +1,88 @@
+{
+ "label": "gjc-dev (after)",
+ "cmd": [
+  "/home/leesy/projects/gajae-rust/.orig/gjc-dev"
+ ],
+ "host": "leesy-notebook",
+ "date": "2026-12-08T15:17:16+0900",
+ "scenarios": [
+  {
+   "scenario": "S1 단일 응답",
+   "turns": 0,
+   "target_lines": 200,
+   "runs": 7,
+   "ok_runs": 7,
+   "wall_ms": 7224.8,
+   "to_first_request_ms": 6406.2,
+   "tool_roundtrip_ms": null,
+   "after_last_response_ms": 710.0,
+   "tools_sent": 12,
+   "first_request_bytes": 51521,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S2 도구 1회",
+   "turns": 1,
+   "target_lines": 200,
+   "runs": 7,
+   "ok_runs": 7,
+   "wall_ms": 7676.5,
+   "to_first_request_ms": 6717.5,
+   "tool_roundtrip_ms": 246.7,
+   "after_last_response_ms": 721.3,
+   "tools_sent": 12,
+   "first_request_bytes": 51521,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S3 도구 8회",
+   "turns": 8,
+   "target_lines": 200,
+   "runs": 7,
+   "ok_runs": 7,
+   "wall_ms": 7726.7,
+   "to_first_request_ms": 6398.2,
+   "tool_roundtrip_ms": 84.3,
+   "after_last_response_ms": 486.5,
+   "tools_sent": 12,
+   "first_request_bytes": 51521,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  },
+  {
+   "scenario": "S4 도구 8회·큰 파일(2만 줄)",
+   "turns": 8,
+   "target_lines": 20000,
+   "runs": 7,
+   "ok_runs": 7,
+   "wall_ms": 8127.3,
+   "to_first_request_ms": 6036.1,
+   "tool_roundtrip_ms": 145.4,
+   "after_last_response_ms": 512.5,
+   "tools_sent": 12,
+   "first_request_bytes": 51521,
+   "sample": {
+    "stdout_bytes": 1491,
+    "stdout_tail": "92 word193 word194 word195 word196 word197 word198 word199 \n"
+   },
+   "failure_sample": null
+  }
+ ],
+ "resources_S3": {
+  "max_rss_mb": 580.8,
+  "cpu_user_s": 6.07,
+  "cpu_sys_s": 0.92,
+  "exit": 0
+ }
+}

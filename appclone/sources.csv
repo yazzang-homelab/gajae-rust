@@ -10,3 +10,4 @@ SRC8,appclone/recon/03-session-config-prompt.md,derived,2026-11-10,SRC1 기반 �
 SRC9,appclone/recon/04-tools.md,derived,2026-11-10,SRC1 기반 도구 계약
 SRC10,https://github.com/can1357/oh-my-pi @ v15.3.2 7acc631ce9233daf5547af09ca8ffe69cb357603 · a85bd5228d9f0f619deade1db78fa49420a721e1 · main 31ffee513f27a01bba7d4dfbe12bae239cdc646a,source(MIT) lineage,2026-11-23,gjc의 상류 계보(갈라진 지점 v15.3.2·Rust 재동기화 a85bd522·최신). 얕은 복제 omp-upstream(읽기 전용·실행 안 함). 동작 정본 아님(appclone/recon/omp-reuse.md)
 SRC11,appclone/recon/omp-reuse.md · omp-lineage.md · omp-lineage.csv,derived,2026-11-23,SRC1↔SRC10 줄 단위 계보 지도와 재사용 방침
+SRC12,https://github.com/Yeachan-Heo/gajae-code @ 253a42a8593c3b126661ab70f760f98f7d3a91c7,source(MIT),2026-12-08,"upstream/dev 동기화 정본 (gjc 0.22.5-dev; SRC1 대비 +1,472커밋, 2026-12-07T18:36:04Z)"

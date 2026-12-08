@@ -1,0 +1,281 @@
+{
+  "tool": "tuibench 0.1.0",
+  "binary": {
+    "path": "/home/leesy/projects/gajae-rust/.orig/gjcn-dev-release",
+    "size_bytes": 107171944
+  },
+  "args": [],
+  "terminal": {
+    "rows": 50,
+    "cols": 160
+  },
+  "runs": 3,
+  "summary_median": {
+    "startup.first_byte_ms": 5.9,
+    "startup.first_frame_ms": 291.6,
+    "startup.input_ready_ms": 291.5,
+    "startup.settled_ms": 4212.1,
+    "startup.cpu_s": 1.58,
+    "startup.rss_mb": 92.0,
+    "keys_idle.median_ms": 4.1,
+    "keys_idle.p95_ms": 7.1,
+    "streaming.enter_to_request_ms": 67.8,
+    "streaming.enter_to_first_token_painted_ms": 89.7,
+    "streaming.delta_to_paint.median_ms": 45.2,
+    "streaming.delta_to_paint.p95_ms": 82.8,
+    "streaming.delta_to_paint.max_ms": 97.8,
+    "streaming.max_output_gap_ms": 50.5,
+    "streaming.fps": 42.7,
+    "streaming.cpu_pct_of_one_core": 54.0,
+    "keys_while_streaming.median_ms": 11.3,
+    "exit.ms": 848.3
+  },
+  "per_run": [
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 9.8,
+        "first_frame_ms": 291.6,
+        "input_ready_ms": 291.5,
+        "settled_ms": 4212.1,
+        "bytes": 695801,
+        "frames": 129,
+        "cpu_s": 1.56,
+        "rss_mb": 92.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 4.1,
+        "p95_ms": 7.1,
+        "max_ms": 12.2
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "tool_cmd": null,
+        "tool_roundtrip_ms": null,
+        "turn_ms": 7261.3,
+        "enter_to_request_ms": 71.7,
+        "enter_to_first_token_painted_ms": 90.9,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 53.6,
+        "output_gaps_over_200ms": [],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 45.5,
+          "p95_ms": 83.2,
+          "max_ms": 101.8
+        },
+        "frames": 258,
+        "fps": 43.0,
+        "pty_bytes": 1148736,
+        "bytes_per_frame": 4452,
+        "cpu_s": 3.42,
+        "cpu_pct_of_one_core": 57.0,
+        "rss_mb": 94.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 13.8% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 3.0,
+        "p95_ms": 24.0,
+        "max_ms": 24.0
+      },
+      "after_turn_idle": {
+        "span_s": 1.2,
+        "cpu_pct_of_one_core": 6.0,
+        "max_output_gap_ms": 153.7
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 12.3,
+        "p95_ms": 21.8,
+        "max_ms": 29.3
+      },
+      "exit": {
+        "ms": 848.3,
+        "forced_kill": false
+      },
+      "total_rss_mb": 94.0
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 5.9,
+        "first_frame_ms": 254.6,
+        "input_ready_ms": 254.5,
+        "settled_ms": 4179.2,
+        "bytes": 659577,
+        "frames": 121,
+        "cpu_s": 2.0,
+        "rss_mb": 98.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 4.1,
+        "p95_ms": 5.3,
+        "max_ms": 6.6
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "tool_cmd": null,
+        "tool_roundtrip_ms": null,
+        "turn_ms": 6965.9,
+        "enter_to_request_ms": 55.2,
+        "enter_to_first_token_painted_ms": 74.5,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 37.1,
+        "output_gaps_over_200ms": [],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 45.2,
+          "p95_ms": 82.7,
+          "max_ms": 97.8
+        },
+        "frames": 256,
+        "fps": 42.7,
+        "pty_bytes": 1121790,
+        "bytes_per_frame": 4381,
+        "cpu_s": 2.32,
+        "cpu_pct_of_one_core": 39.0,
+        "rss_mb": 104.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 13.8% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.8,
+        "p95_ms": 6.4,
+        "max_ms": 6.4
+      },
+      "after_turn_idle": {
+        "span_s": 1.17,
+        "cpu_pct_of_one_core": 6.0,
+        "max_output_gap_ms": 153.5
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 11.3,
+        "p95_ms": 25.0,
+        "max_ms": 40.1
+      },
+      "exit": {
+        "ms": 858.5,
+        "forced_kill": false
+      },
+      "total_rss_mb": 108.0
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 5.9,
+        "first_frame_ms": 302.7,
+        "input_ready_ms": 302.7,
+        "settled_ms": 4212.8,
+        "bytes": 690820,
+        "frames": 127,
+        "cpu_s": 1.58,
+        "rss_mb": 92.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 4.4,
+        "p95_ms": 13.2,
+        "max_ms": 32.6
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "tool_cmd": null,
+        "tool_roundtrip_ms": null,
+        "turn_ms": 6999.0,
+        "enter_to_request_ms": 67.8,
+        "enter_to_first_token_painted_ms": 89.7,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 50.5,
+        "output_gaps_over_200ms": [],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 45.2,
+          "p95_ms": 82.8,
+          "max_ms": 93.7
+        },
+        "frames": 256,
+        "fps": 42.7,
+        "pty_bytes": 1111792,
+        "bytes_per_frame": 4342,
+        "cpu_s": 3.22,
+        "cpu_pct_of_one_core": 54.0,
+        "rss_mb": 94.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 13.8% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.9,
+        "p95_ms": 4.1,
+        "max_ms": 4.1
+      },
+      "after_turn_idle": {
+        "span_s": 1.17,
+        "cpu_pct_of_one_core": 6.0,
+        "max_output_gap_ms": 153.5
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 10.1,
+        "p95_ms": 20.9,
+        "max_ms": 35.2
+      },
+      "exit": {
+        "ms": 842.2,
+        "forced_kill": false
+      },
+      "total_rss_mb": 94.0
+    }
+  ]
+}
