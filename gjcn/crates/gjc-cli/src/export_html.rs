@@ -992,7 +992,7 @@ fn open_session(file: &Path) -> Result<SessionManager> {
     // 지원하지 않는 버전·헤더 오류도 원본은 같은 문구로 거부한다.
     SessionManager::open(file).map_err(|e| match e {
         gjc_session::SessionError::Io(_) => "Could not open session: read-failed".to_string(),
-        gjc_session::SessionError::Invalid(_) => malformed(),
+        _ => malformed(),
     })
 }
 
