@@ -27,7 +27,16 @@ pub trait Adapter {
 
 /// 원본 `defaultGcAdapters` 순서.
 pub fn adapters() -> Vec<Box<dyn Adapter>> {
-    let v: Vec<Box<dyn Adapter>> = vec![Box::new(HarnessLeases), Box::new(FileLocks), Box::new(TmuxSessions), Box::new(RegistryEntries), Box::new(LocalRoots)];
+    let v: Vec<Box<dyn Adapter>> = vec![
+        Box::new(HarnessLeases),
+        Box::new(FileLocks),
+        Box::new(TmuxSessions),
+        Box::new(RegistryEntries),
+        Box::new(LocalRoots),
+        Box::new(OwnedTempRoots(gjc_session::owned_temp_root::OwnedTempRootKind::ShellSnapshots)),
+        Box::new(OwnedTempRoots(gjc_session::owned_temp_root::OwnedTempRootKind::SdkSnapshots)),
+        Box::new(OwnedTempRoots(gjc_session::owned_temp_root::OwnedTempRootKind::PythonRunners)),
+    ];
     debug_assert_eq!(v.iter().map(|a| a.store()).collect::<Vec<_>>(), STORES.to_vec());
     v
 }
@@ -711,8 +720,7 @@ const GRACE_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
 const MAX_ENTRIES: usize = 20_000;
 
 fn local_parent() -> PathBuf {
-    let base = std::env::var("TMPDIR").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(os_tmpdir);
-    Path::new(&base).join("gjc-local")
+    gjc_session::owned_temp_root::resolve_temp_root(None, false).join("gjc-local")
 }
 
 fn mtime_ms(m: &fs::Metadata) -> f64 {
@@ -1055,4 +1063,129 @@ pub fn session_scope_usage(ctx: &Ctx) -> Option<Value> {
     };
     let _ = HashSet::<u8>::new();
     Some(json!({"status": status, "path": scope.to_string_lossy(), "total_bytes": bytes, "limit_bytes": SCOPE_LIMIT_BYTES as u64, "entries": entries, "truncated": truncated}))
+}
+
+// ───────────────────────── 소유 임시 루트(shell_snapshots / sdk_snapshots / python_runners) ─────────────────────────
+
+struct OwnedTempRoots(gjc_session::owned_temp_root::OwnedTempRootKind);
+
+fn owned_temp_root_record_to_rec(r: gjc_session::owned_temp_root::OwnedTempRootRecord) -> Rec {
+    let mut pairs = vec![
+        ("store", json!(r.store)),
+        ("id", json!(r.id)),
+        ("path", json!(r.path.to_string_lossy())),
+        ("status", json!(r.status)),
+        ("stale", json!(r.stale)),
+    ];
+    if let Some(pid) = r.pid {
+        pairs.push(("pid", json!(pid)));
+    }
+    if let Some(pid_status) = r.pid_status {
+        pairs.push(("pid_status", json!(pid_status)));
+    }
+    pairs.push(("reason", json!(r.reason)));
+    pairs.push(("removable", json!(r.removable)));
+    pairs.push(("action", json!(r.action)));
+    rec(pairs)
+}
+
+fn owned_temp_roots_collect_in(
+    kind: gjc_session::owned_temp_root::OwnedTempRootKind,
+    temp_root: &Path,
+) -> Collected {
+    let res = gjc_session::owned_temp_root::collect_owned_temp_roots(
+        kind,
+        temp_root,
+        &gjc_session::owned_temp_root::probe_pid_default,
+    );
+    let mut out = Collected::default();
+    for r in res.records {
+        out.records.push(owned_temp_root_record_to_rec(r));
+    }
+    for w in res.warnings {
+        out.warnings.push(store_error(&w.store, &w.scope, &w.message));
+    }
+    for e in res.errors {
+        out.errors.push(store_error(&e.store, &e.scope, &e.message));
+    }
+    out
+}
+
+impl Adapter for OwnedTempRoots {
+    fn store(&self) -> &'static str {
+        self.0.store_name()
+    }
+    fn collect(&self, _ctx: &Ctx) -> Result<Collected, String> {
+        let root = gjc_session::owned_temp_root::resolve_temp_root(None, false);
+        Ok(owned_temp_roots_collect_in(self.0, &root))
+    }
+    fn prune(&self, record: &Rec, _ctx: &Ctx) -> Result<Outcome, String> {
+        let Some(dir) = record.get("path").and_then(Value::as_str).filter(|d| !d.is_empty()) else {
+            return Ok(Outcome::Failed("Missing temp root path".into()));
+        };
+        Ok(match gjc_session::owned_temp_root::prune_owned_temp_root(
+            self.0,
+            Path::new(dir),
+            &gjc_session::owned_temp_root::probe_pid_default,
+        ) {
+            gjc_session::owned_temp_root::OwnedTempRootPruneOutcome::Removed => Outcome::Removed,
+            gjc_session::owned_temp_root::OwnedTempRootPruneOutcome::Skipped(s) => Outcome::Skipped(s),
+            gjc_session::owned_temp_root::OwnedTempRootPruneOutcome::Error(e) => Outcome::Failed(e),
+        })
+    }
+}
+
+#[cfg(test)]
+mod owned_temp_root_tests {
+    use super::*;
+    use gjc_session::owned_temp_root::{OwnedTempRootKind, current_owner_scope};
+
+    #[test]
+    fn collects_and_prunes_dead_same_scope_roots_while_keeping_live_and_unowned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scope = current_owner_scope().expect("linux owner scope available");
+        let self_pid = std::process::id();
+
+        // Guaranteed dead PID: 2_000_000_000 (or high unused pid) -> find a dead pid via probe
+        let dead_pid = (900_000u32..950_000u32)
+            .find(|&p| gjc_session::owned_temp_root::probe_pid_default(p) == gjc_session::owned_temp_root::PidProbeStatus::Dead)
+            .expect("find unused pid");
+
+        let dead_dir = tmp.path().join(format!("gjc-sdk-snapshots-{dead_pid}.{scope}-dead01"));
+        let live_dir = tmp.path().join(format!("gjc-sdk-snapshots-{self_pid}.{scope}-live01"));
+        let legacy_dir = tmp.path().join(format!("gjc-sdk-snapshots-{dead_pid}-legacy01"));
+        fs::create_dir_all(&dead_dir).unwrap();
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let collected = owned_temp_roots_collect_in(OwnedTempRootKind::SdkSnapshots, tmp.path());
+        assert!(collected.errors.is_empty());
+        assert_eq!(collected.records.len(), 3);
+
+        let dead_rec = collected.records.iter().find(|r| r["id"] == json!(dead_dir.file_name().unwrap().to_str().unwrap())).unwrap();
+        assert_eq!(dead_rec["status"], json!("dead"));
+        assert_eq!(dead_rec["stale"], json!(true));
+        assert_eq!(dead_rec["removable"], json!(true));
+        assert_eq!(dead_rec["action"], json!("would_remove"));
+
+        let live_rec = collected.records.iter().find(|r| r["id"] == json!(live_dir.file_name().unwrap().to_str().unwrap())).unwrap();
+        assert_eq!(live_rec["stale"], json!(false));
+        assert_eq!(live_rec["removable"], json!(false));
+
+        let legacy_rec = collected.records.iter().find(|r| r["id"] == json!(legacy_dir.file_name().unwrap().to_str().unwrap())).unwrap();
+        assert_eq!(legacy_rec["status"], json!("unowned"));
+        assert_eq!(legacy_rec["stale"], json!(false));
+
+        let adapter = OwnedTempRoots(OwnedTempRootKind::SdkSnapshots);
+        let dummy_ctx = Ctx {
+            cwd: tmp.path().to_path_buf(),
+            paths: gjc_session::Paths::from_env().unwrap(),
+        };
+        assert!(matches!(adapter.prune(dead_rec, &dummy_ctx).unwrap(), Outcome::Removed));
+        assert!(!dead_dir.exists());
+        assert!(matches!(adapter.prune(live_rec, &dummy_ctx).unwrap(), Outcome::Skipped(_)));
+        assert!(live_dir.exists());
+        assert!(matches!(adapter.prune(legacy_rec, &dummy_ctx).unwrap(), Outcome::Skipped(_)));
+        assert!(legacy_dir.exists());
+    }
 }
