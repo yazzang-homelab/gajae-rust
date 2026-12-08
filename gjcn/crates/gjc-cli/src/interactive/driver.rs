@@ -28,14 +28,40 @@ use super::editor::{Actions, CustomEditor};
 use super::status::StatusData;
 use super::term::SharedTerminal;
 
+/// Original composer draft preserved for unsent-turn refusal hand-back (text and images).
+#[derive(Clone, Debug, Default)]
+pub struct SubmittedDraft {
+    pub text: String,
+    pub images: Vec<gjc_core::message::ImageContent>,
+}
+
+/// In-flight extension `input` event submission guarded by session ID, branch generation, and interrupt count
+/// (`#8139`, `623a473e9b`, `#8065`).
+pub struct PendingInputSubmission {
+    pub draft_text: String,
+    pub text: String,
+    pub images: Vec<gjc_core::message::ImageContent>,
+    pub session_id: Option<String>,
+    pub branch_generation: u64,
+    pub is_follow_up: bool,
+    pub interrupts_before: u64,
+    pub rx: std::sync::mpsc::Receiver<crate::extension::InputOutcome>,
+}
+
+/// Per-session follow-up reservation tracking interrupts while an input transform runs (`#8065`).
+#[derive(Clone, Copy, Debug)]
+pub struct FollowUpClaim {
+    pub interrupts_before: u64,
+}
+
 /// 한 번 돈 결과: 메인 루프가 할 일.
 pub enum Flow {
     Continue,
     Exit,
     /// 쉬는 중에 낸 프롬프트: 새 실행을 연다.
-    Run(String, Vec<gjc_core::message::ImageContent>),
+    Run(String, Vec<gjc_core::message::ImageContent>, SubmittedDraft),
     /// 쉬는 중에 낸 스킬 명령: 앞의 것은 맥락에만 넣고 마지막 메시지로 실행을 연다.
-    RunSkill(Vec<gjc_core::message::Message>),
+    RunSkill(Vec<gjc_core::message::Message>, SubmittedDraft),
 }
 
 pub struct ActiveBash {
@@ -78,7 +104,7 @@ pub struct App {
     /// 확장 실행기(세션을 바꿔도 같은 것이 남는다). 대화형 시작에서 건다.
     pub extensions: Option<Arc<crate::extension::Extensions>>,
     /// 확장 `input` 처리기의 답을 기다리는 제출(원본 `submitText`가 `emitInput`을 기다리는 자리). 답이 오면 제출을 이어 간다.
-    pub pending_input: Option<(String, Vec<gjc_core::message::ImageContent>, std::sync::mpsc::Receiver<crate::extension::InputOutcome>)>,
+    pub pending_input: Option<PendingInputSubmission>,
     /// 입력창에 붙인 이미지(원본 `ctx.pendingImages`): 글의 `[image N]`이 N번째를 가리킨다. 제출하면 비운다.
     pub pending_images: Vec<gjc_core::message::ImageContent>,
     /// 확장 화면 알림(`ui.notify`·처리기 오류·미지원 API). 호스트 읽기 스레드가 보내고 `pump`가 그린다.
@@ -92,10 +118,18 @@ pub struct App {
     pub bash_no_context: bool,
     pub python_mode: bool,
     pub last_sigint: Option<Instant>,
-    /// 원본 `#steerConsumePending`: Esc가 steer를 조용히 이어받게 했다(다음 Esc가 줄을 입력창으로 되돌린다).
-    pub steer_consume_pending: bool,
     pub last_escape: Option<Instant>,
     pub draft_clear: Option<(Instant, String)>,
+    /// `#8162/#8163`: DEFAULT 모델 전환 작업이 진행 중인지(중복 전환 가드).
+    pub default_model_change_pending: bool,
+    /// 현재 열린 세션 ID(`#7865`·`#8065`·`#8139` 스코핑용).
+    pub current_session_id: Option<String>,
+    /// 현재 대화 가지 세대(`623a473e9b`·`#8139` 펜싱용: `/tree`·`/clear`·세션 전환마다 증가).
+    pub branch_generation: u64,
+    /// 세션별 중단(Esc/Ctrl+C) 횟수(`#8065` follow-up 중단 판정).
+    pub interrupt_counts: std::collections::HashMap<String, u64>,
+    /// 세션별 진행 중인 follow-up 예약(`#8065`).
+    pub follow_up_claims: std::collections::HashMap<String, FollowUpClaim>,
     pub next_welcome_tick: u64,
     /// 시작 애니메이션이 도는 동안만 16ms 간격으로 깨운다.
     pub welcome_animating: bool,
@@ -152,6 +186,35 @@ pub struct App {
 impl App {
     pub fn now_ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
+    }
+
+    /// Stable key identifying the active session for per-session tracking maps (`#7865`, `#8065`).
+    pub fn current_session_key(&self) -> String {
+        self.current_session_id
+            .clone()
+            .unwrap_or_else(|| "__ephemeral__".to_string())
+    }
+
+    /// Synchronize tracked session ID and bump branch generation after a session switch/fork/reset.
+    pub fn sync_session_tracking(&mut self, rt: &Runtime) {
+        let next_id = rt.session.as_ref().map(|s| s.session_id().to_string());
+        if self.current_session_id != next_id {
+            self.shared.steer_consume_session.borrow_mut().take();
+            self.current_session_id = next_id;
+        }
+        let session_gen = rt.session.as_ref().map_or(0, |s| s.branch_generation());
+        self.branch_generation = self.branch_generation.saturating_add(1).max(session_gen);
+    }
+
+    /// Bump branch generation in both `App` and the active `SessionManager` (`/tree`, `/clear`, etc.).
+    pub fn bump_branch_generation(&mut self, rt: &mut Runtime) {
+        if let Some(s) = rt.session.as_mut() {
+            s.invalidate_branch_generation();
+            let g = s.branch_generation();
+            self.branch_generation = self.branch_generation.saturating_add(1).max(g);
+        } else {
+            self.branch_generation = self.branch_generation.saturating_add(1);
+        }
     }
 
     /// 원본 `buildComposerPlaceholder`.
@@ -412,8 +475,12 @@ impl App {
         if self.welcome_animating {
             wait = wait.min(16);
         }
-        // 세션 목록을 읽는 스레드의 끝을 곧 알아채도록 짧게 깬다.
-        if self.sel.pending_sessions.is_some() || self.pending_recent.is_some() {
+        // 세션 목록·인계·확장 입력을 기다리는 스레드의 끝을 곧 알아채도록 짧게 깬다.
+        if self.sel.pending_sessions.is_some()
+            || self.sel.pending_handover.is_some()
+            || self.pending_input.is_some()
+            || self.pending_recent.is_some()
+        {
             wait = wait.min(4);
         }
         wait
@@ -543,7 +610,13 @@ impl App {
                         self.cancel.cancel();
                     }
                 }
-                closed = async { inbox.as_mut().expect("조건으로 지킨다").service().await }, if inbox.is_some() => {
+                closed = async {
+                    if let Some(rx) = inbox.as_mut() {
+                        rx.service().await
+                    } else {
+                        std::future::pending::<bool>().await
+                    }
+                }, if inbox.is_some() => {
                     self.inbox = inbox;
                     if closed {
                         self.exiting = true;

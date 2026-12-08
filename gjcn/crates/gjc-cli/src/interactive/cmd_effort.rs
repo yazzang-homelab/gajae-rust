@@ -32,10 +32,17 @@ pub(super) fn metadata(level: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn available_levels(rt: &Runtime) -> Vec<&'static str> {
-    let mut levels = vec!["inherit", "off"];
-    levels.extend(crate::host::meta::supported_efforts(&rt.cfg.model).unwrap_or_default());
+fn available_levels_for_model(model: &gjc_core::Model) -> Vec<&'static str> {
+    let mut levels = vec!["inherit"];
+    if gjc_ui::components::model_selector::model_supports_thinking_off(&model.id) {
+        levels.push("off");
+    }
+    levels.extend(crate::host::meta::supported_efforts(model).unwrap_or_default());
     levels
+}
+
+fn available_levels(rt: &Runtime) -> Vec<&'static str> {
+    available_levels_for_model(&rt.cfg.model)
 }
 
 /// `/effort`(인자 없음): 단계 선택기를 연다. 단계를 고르면 적용 범위(세션/기본값) 선택기로 넘어간다.
@@ -130,29 +137,87 @@ pub fn apply_level(app: &mut App, rt: &mut Runtime, level: &str) {
 
 /// 적용하고 `(요청 이름, 실제 단계)`를 돌려준다. 저장에 실패하면 `None`.
 pub(super) fn apply_thinking(app: &mut App, rt: &mut Runtime, level: &str, persist: bool) -> Option<(String, String)> {
-    let resolved = crate::host::meta::resolve_thinking(Some(&rt.cfg.model), level);
-    rt.cfg.options.reasoning = resolved.as_deref().and_then(gjc_core::Effort::parse);
-    // 원본 `setThinkingLevelForControl`이 적는 엔트리: 세션 범위는 `operatorIntent`가 붙은 하나(단계가 그대로이거나 inherit면 요청 단계로),
-    // 기본값 범위는 고른 단계 하나 뒤에 `inherit`를 하나 더 적는다(실측: 단계가 그대로인 경우만 확인).
-    let effective_level = if level == "inherit" { resolved.clone().unwrap_or_else(|| "off".into()) } else { level.to_string() };
-    let written = rt.session.as_mut().map(|s| {
-        if persist {
-            s.append_thinking_level_change(Some(&effective_level)).and_then(|_| s.append_thinking_level_change(Some("inherit")))
-        } else {
-            s.append_raw_entry("thinking_level_change", vec![("thinkingLevel", serde_json::json!(effective_level)), ("operatorIntent", serde_json::json!(true))])
+    match try_apply_thinking(app, rt, level, persist) {
+        Ok(pair) => Some(pair),
+        Err(msg) => {
+            app.shared.chat.borrow_mut().show_error(&msg);
+            None
         }
-    });
-    if let Some(Err(e)) = written {
-        app.shared.chat.borrow_mut().show_error(&format!("Failed to persist session entry: {e}"));
     }
-    if persist && let Err(e) = gjc_session::settings_write::set_global(&app.paths, "defaultThinkingLevel", serde_json::json!(level)) {
-        app.shared.chat.borrow_mut().show_error(&e);
-        return None;
+}
+
+/// 세션 제어 경로(`defaultThinkingLevel` 커밋 훅 포함)가 쓰는 적용 함수: 세션/설정 영속 실패 시 운영자 오류를 돌려준다.
+pub(super) fn try_apply_thinking(
+    app: &mut App,
+    rt: &mut Runtime,
+    level: &str,
+    persist: bool,
+) -> Result<(String, String), String> {
+    let level_for_model = if level == "off"
+        && !gjc_ui::components::model_selector::model_supports_thinking_off(&rt.cfg.model.id)
+    {
+        crate::host::meta::supported_efforts(&rt.cfg.model)
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or("low")
+    } else {
+        level
+    };
+    let resolved = crate::host::meta::resolve_thinking(Some(&rt.cfg.model), level_for_model);
+    let effective_level = if level_for_model == "inherit" {
+        resolved.clone().unwrap_or_else(|| "off".into())
+    } else {
+        level_for_model.to_string()
+    };
+    if let Some(s) = rt.session.as_mut() {
+        if persist {
+            if let Err(e) = s.append_thinking_level_change(Some(&effective_level)) {
+                return Err(super::ownership_ui::session_error_message(&e));
+            }
+            if let Err(e) = s.append_thinking_level_change(Some("inherit")) {
+                return Err(super::ownership_ui::session_error_message(&e));
+            }
+        } else if let Err(e) = s.append_raw_entry(
+            "thinking_level_change",
+            vec![
+                ("thinkingLevel", serde_json::json!(effective_level)),
+                ("operatorIntent", serde_json::json!(true)),
+            ],
+        ) {
+            return Err(super::ownership_ui::session_error_message(&e));
+        }
     }
+    if persist {
+        gjc_session::settings_write::set_global(&app.paths, "defaultThinkingLevel", serde_json::json!(level))?;
+    }
+    rt.cfg.options.reasoning = resolved.as_deref().and_then(gjc_core::Effort::parse);
     let effective = resolved.unwrap_or_else(|| "off".to_string());
     app.thinking_level = effective.clone();
     app.status_data.borrow_mut().session.thinking_level = Some(effective.clone());
     app.update_chrome();
     let requested = if level == "inherit" { "inherit".to_string() } else { metadata(level).0.to_string() };
-    Some((requested, effective))
+    Ok((requested, effective))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn available_levels_omits_off_for_fable_5_2() {
+        let mut fable = crate::runtime::unselected_model();
+        fable.provider = "anthropic".into();
+        fable.api = gjc_core::Api::AnthropicMessages;
+        fable.id = "claude-fable-5-2".into();
+        fable.reasoning = true;
+        fable.thinking = Some(gjc_core::ThinkingConfig {
+            levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
+            default_level: Some("high".into()),
+            mode: Some("adaptive".into()),
+        });
+        let levels = available_levels_for_model(&fable);
+        assert!(levels.contains(&"inherit"));
+        assert!(!levels.contains(&"off"), "Fable 5.2+ must omit off: {levels:?}");
+        assert!(levels.contains(&"high"));
+    }
 }

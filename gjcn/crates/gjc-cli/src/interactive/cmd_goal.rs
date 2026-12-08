@@ -29,15 +29,45 @@ thread_local! {
     static IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
     /// 도구 없이 끝난 이어가기 다음에는 사용자가 말하기 전까지 이어가지 않는다(원본 `#suppressNextContinuation`).
     static SUPPRESS: Cell<bool> = const { Cell::new(false) };
+    /// 완료된 목표 정리(`exit_if_exiting`)가 중복 실행되지 않도록 하는 단일 진입 가드(`1ccd33991b`).
+    static COMPLETED_EXIT_IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Complete a goal that reached `exiting` state at most once even if `agent_end` and the next
+/// user-input boundary both observe `exiting` before it clears (`1ccd33991b`).
+pub fn exit_completed_goal_once(app: &mut App, rt: &mut Runtime) -> bool {
+    let is_exiting = rt.goal.state().is_some_and(|s| s.exiting);
+    if !is_exiting || COMPLETED_EXIT_IN_FLIGHT.replace(true) {
+        return false;
+    }
+    let exited = rt.goal.exit_if_exiting();
+    if exited {
+        DUE.set(None);
+        SUPPRESS.set(false);
+        flush(app, rt);
+        app.refresh_status(rt);
+    }
+    COMPLETED_EXIT_IN_FLIGHT.set(false);
+    exited
 }
 
 /// 원본 `scheduleContinuation`: 쉬는 상태가 되었을 때(실행 끝·시작·재개·새 목표) 부른다. 이어가기 실행이 방금 끝났으면 억제 여부도 정한다.
-pub fn schedule(app: &App, rt: &Runtime) {
+pub fn schedule(app: &mut App, rt: &mut Runtime) {
     DUE.set(None);
     if IN_FLIGHT.replace(false) {
         SUPPRESS.set(!rt.last_run_had_tools());
     }
-    if rt.plan.enabled() || SUPPRESS.get() || !enabled(rt) || !app.editor.borrow().inner.get_text().trim().is_empty() {
+    if exit_completed_goal_once(app, rt) {
+        return;
+    }
+    let active = rt.goal.state().is_some_and(|s| s.enabled && s.goal.status == Status::Active);
+    if rt.plan.enabled()
+        || SUPPRESS.get()
+        || !active
+        || app.pending_input.is_some()
+        || !app.pending_images.is_empty()
+        || !app.editor.borrow().inner.get_text().trim().is_empty()
+    {
         return;
     }
     DUE.set(Some(Instant::now() + CONTINUATION_DELAY));
@@ -120,13 +150,22 @@ fn flush(app: &App, rt: &mut Runtime) {
 }
 
 /// 재개 뒤 이어가기 기한이 지났고 조건이 맞으면 이어가기 메시지(원본 타이머 콜백).
-pub fn take_due_continuation(app: &App, rt: &Runtime) -> Option<Message> {
+pub fn take_due_continuation(app: &mut App, rt: &mut Runtime) -> Option<Message> {
+    if exit_completed_goal_once(app, rt) {
+        return None;
+    }
     let due = DUE.get()?;
     if Instant::now() < due {
         return None;
     }
     DUE.set(None);
-    if !enabled(rt) || rt.plan.enabled() || !app.editor.borrow().inner.get_text().trim().is_empty() {
+    let active = rt.goal.state().is_some_and(|s| s.enabled && s.goal.status == Status::Active);
+    if !active
+        || rt.plan.enabled()
+        || app.pending_input.is_some()
+        || !app.pending_images.is_empty()
+        || !app.editor.borrow().inner.get_text().trim().is_empty()
+    {
         return None;
     }
     let prompt = rt.goal.continuation_prompt()?;

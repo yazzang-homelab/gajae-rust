@@ -43,7 +43,7 @@ pub async fn run(app: &mut App, rt: &mut Runtime) -> Option<String> {
     let mut port = TuiPort { shared: app.shared.clone() };
     app.drive(rt.run_idle_compaction(&cancel, &mut port)).await;
     if rt.take_handed_off() {
-        super::cmd_session::after_auto_handoff(app, rt);
+        super::cmd_session::after_auto_handoff(app, rt).await;
     } else {
         super::cmd_session::flush_after_handoff(app, rt);
     }

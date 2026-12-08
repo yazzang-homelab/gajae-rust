@@ -126,6 +126,10 @@ pub struct Shared {
     pub activity_sig: Cell<super::activity_indicator::Sig>,
     /// `app.tool.backgroundFold` 첫 눌러놓기 시각(ms, `app.t0` 기준).
     pub fold_key_at: Cell<Option<u64>>,
+    /// `#7865`: Esc가 steer를 조용히 이어받게 한 세션 ID(다음 턴 `AgentStart`가 오면 비워 다시 무장한다).
+    pub steer_consume_session: RefCell<Option<String>>,
+    /// `#8227`: 세션별 IRC 관찰 원장(`/tree` 가지 전환 시 다른 가지의 관찰이 새어 나오지 않게 필터링).
+    pub irc_ledger: RefCell<super::irc_ledger::IrcObservationLedger>,
 }
 
 impl Shared {
@@ -294,7 +298,11 @@ impl TuiPort {
             _ => {}
         }
         match event {
-            AgentEvent::AgentStart => s.ensure_working(),
+            AgentEvent::AgentStart => {
+                // #7865: queued steer was delivered and the next turn started; re-arm Esc steer injection.
+                s.steer_consume_session.borrow_mut().take();
+                s.ensure_working();
+            }
             AgentEvent::MessageStart { message: gjc_core::Message::Assistant(_) } => {
                 s.assistant_stream_started.set(Some(std::time::Instant::now()));
                 s.assistant_painted.set(false);

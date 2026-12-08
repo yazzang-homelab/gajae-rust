@@ -20,7 +20,39 @@ use gjc_tui::autocomplete::sanitize_display_line;
 use gjc_tui::utils::replace_tabs;
 
 use super::driver::App;
+use super::ownership_ui;
 use crate::runtime::{McpControls, Runtime};
+
+/// Report a failed `/mcp` control operation using the session operator sentence when ownership
+/// refused it, or the busy warning / generic failure fallback (upstream `reportMcpControlFailure`).
+fn report_mcp_control_failure(
+    app: &App,
+    subcommand: &str,
+    refusal: Option<&gjc_session::claim_set::ClaimRefusalError>,
+) {
+    if let Some(err) = refusal {
+        app.shared
+            .chat
+            .borrow_mut()
+            .show_error(&ownership_ui::refusal_message(err));
+        return;
+    }
+    app.shared
+        .chat
+        .borrow_mut()
+        .show_error(&format!("MCP {subcommand} failed."));
+}
+
+/// Verify session ownership before mutating MCP controls on a persisted session.
+async fn check_mcp_ownership(app: &App, rt: &Runtime, subcommand: &str) -> bool {
+    if let Some(session) = rt.session.as_ref().filter(|s| !s.is_memory())
+        && let Some(refusal) = session.claim_set().refusal().await
+    {
+        report_mcp_control_failure(app, subcommand, Some(&refusal));
+        return false;
+    }
+    true
+}
 
 /// 원본 `SESSION_MCP_USAGE`.
 const SESSION_USAGE: &str = "/mcp [status|list|connect <name>|disconnect <name>|reconnect <name>]";
@@ -165,12 +197,14 @@ async fn session_mcp(app: &mut App, rt: &mut Runtime, args: &str) {
         app.shared.chat.borrow_mut().show_error(&format!("Unknown subcommand: {}. Usage: {SESSION_USAGE}", display_name(subcommand)));
         return;
     }
-    let name = argv.get(1).copied();
-    if name.is_none() || argv.len() != 2 {
+    let Some(name) = argv.get(1).copied().filter(|_| argv.len() == 2) else {
         app.shared.chat.borrow_mut().show_error(&format!("Server name required. Usage: /mcp {subcommand} <name>"));
         return;
+    };
+    if !check_mcp_ownership(app, rt, subcommand).await {
+        return;
     }
-    session_control(app, rt, subcommand, name.unwrap()).await;
+    session_control(app, rt, subcommand, name).await;
 }
 
 /// 도구와 (서버, MCP 도구 이름, 표시 이름).
@@ -390,12 +424,14 @@ async fn exact_mcp(app: &mut App, rt: &mut Runtime, args: &str) {
         return;
     }
     if matches!(subcommand, "suspend" | "resume" | "reconnect") {
-        let name = argv.get(1).copied();
-        if name.is_none() || argv.len() != 2 {
+        let Some(name) = argv.get(1).copied().filter(|_| argv.len() == 2) else {
             app.shared.chat.borrow_mut().show_error(&format!("Server name required. Usage: /mcp {subcommand} <name>"));
             return;
+        };
+        if !check_mcp_ownership(app, rt, subcommand).await {
+            return;
         }
-        exact_control(app, rt, subcommand, name.unwrap()).await;
+        exact_control(app, rt, subcommand, name).await;
         return;
     }
     if argv.len() > 1 {
@@ -505,5 +541,13 @@ mod tests {
     fn 표시_이름은_씻고_비면_태그() {
         assert_eq!(display_name("a\nb"), "a b");
         assert_eq!(display_name(""), "<unnamed>");
+    }
+
+    #[test]
+    fn refusal_message_surfaces_operator_sentence_for_held_mcp_control() {
+        let held = gjc_session::ownership::SessionHeldError::new("sess-1", None);
+        let expected = held.operator_message.clone();
+        let refusal = gjc_session::claim_set::ClaimRefusalError::Held(held);
+        assert_eq!(ownership_ui::refusal_message(&refusal), expected);
     }
 }

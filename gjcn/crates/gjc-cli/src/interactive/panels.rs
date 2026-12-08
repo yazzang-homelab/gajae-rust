@@ -136,7 +136,7 @@ pub fn build_hotkeys_markdown() -> String {
     for (action, desc) in [
         ("app.thinking.toggle", "Toggle thinking block visibility"),
         ("app.editor.external", "Edit message in external editor"),
-        ("app.clipboard.pasteImage", "Paste image from clipboard"),
+        ("app.clipboard.pasteImage", "Paste image or text from clipboard"),
         ("app.stt.toggle", "Toggle speech-to-text recording"),
         ("app.irc.sidebar.toggle", "Toggle IRC sidebar"),
     ] {
@@ -169,4 +169,16 @@ pub fn show_markdown_panel(chat: &mut Chat, title: &str, markdown: &str) {
     push(chat, Rc::new(RefCell::new(Spacer::new(1))));
     push(chat, Rc::new(RefCell::new(Markdown::new(markdown.trim(), 1, 1, get_markdown_theme(), None, 2))));
     push(chat, Rc::new(RefCell::new(DynamicBorder::new(None))));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_hotkeys_markdown;
+
+    #[test]
+    fn hotkeys_markdown_describes_smart_image_or_text_paste() {
+        let md = build_hotkeys_markdown();
+        assert!(md.contains("Paste image or text from clipboard"), "{md}");
+        assert!(!md.contains("Paste image from clipboard"), "{md}");
+    }
 }

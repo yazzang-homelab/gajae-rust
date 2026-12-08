@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use gjc_tui::bracketed_paste::{BracketedPasteHandler, PasteResult};
 use gjc_tui::component::Component;
 use gjc_tui::components::editor::{Editor, EditorEvent};
 use gjc_tui::key_input::is_kitty_protocol_active;
@@ -29,6 +30,9 @@ pub enum Action {
     Dequeue,
     Submit(String),
     Change(String),
+    /// Bracketed paste payload (`""` for empty paste -> triggers clipboard image read; otherwise
+    /// inspected for pasted image paths before falling back to literal editor paste).
+    PasteText(String),
     /// 그 밖의 앱 동작 하나(`app.*` 동작 ID): 선택기를 열거나 알림을 내는 갈래는 `input.rs`의 `on_key_action`이 가른다.
     Key(&'static str),
     ToolsExpand,
@@ -104,6 +108,9 @@ pub struct CustomEditor {
     actions: Actions,
     /// 실행 중이면 자동완성이 열려 있어도 Esc가 중단으로 간다(원본 `shouldBypassAutocompleteOnEscape`).
     busy: Rc<Cell<bool>>,
+    /// Bracketed paste reassembly (`1b19bd0d7d`): intercepts empty pastes (clipboard image fallback)
+    /// and pasted image file paths while forwarding regular text pastes intact to `inner`.
+    paste_handler: BracketedPasteHandler,
 }
 
 impl CustomEditor {
@@ -118,7 +125,15 @@ impl CustomEditor {
                 }
             }
         }
-        Self { inner, action_keys, custom, availability, actions, busy }
+        Self { inner, action_keys, custom, availability, actions, busy, paste_handler: BracketedPasteHandler::new() }
+    }
+
+    /// Forward a raw paste payload directly into the underlying `Editor` as a bracketed paste
+    /// frame so `[paste #N]` collapsing and multiline paste handling stay intact.
+    pub fn insert_pasted_text_literally(&mut self, content: &str) {
+        let wrapped = format!("\x1b[200~{content}\x1b[201~");
+        self.inner.handle_input(&wrapped);
+        self.drain_events();
     }
 
     /// 원본 `actionRegistry.isAvailable`의 이 실행기 몸(명령 팔레트가 가용성 확인이 붙은 동작을 거르는 데 쓴다).
@@ -160,6 +175,49 @@ impl Component for CustomEditor {
     }
 
     fn handle_input(&mut self, data: &str) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let paste = if data == "\x1b" && !self.paste_handler.has_pending_frame() {
+            PasteResult::NotHandled
+        } else {
+            self.paste_handler.process(data, now)
+        };
+        if let PasteResult::Handled { leading, paste_content, remaining } = paste {
+            if !leading.is_empty() {
+                self.handle_non_paste_input(&leading);
+            }
+            if let Some(content) = paste_content {
+                self.push(Action::ViewportFollowLive);
+                self.push(Action::PasteText(content));
+            }
+            if !remaining.is_empty() {
+                self.handle_non_paste_input(&remaining);
+            }
+            return true;
+        }
+        self.handle_non_paste_input(data)
+    }
+
+    fn invalidate(&mut self) {
+        self.inner.invalidate();
+    }
+
+    fn name(&self) -> &'static str {
+        "CustomEditor"
+    }
+
+    fn is_focusable(&self) -> bool {
+        true
+    }
+
+    fn set_focused(&mut self, focused: bool) {
+        self.inner.focused = focused;
+    }
+}
+
+impl CustomEditor {
+    fn handle_non_paste_input(&mut self, data: &str) -> bool {
         // 원본 `handleInput`의 뷰포트 가로채기: 자동완성이 안 떠 있으면 PageUp/PageDown은 대화 스크롤로 먼저 간다.
         if !self.inner.is_showing_autocomplete() {
             if matches(data, "pageUp") {
@@ -206,20 +264,48 @@ impl Component for CustomEditor {
         self.drain_events();
         true
     }
+}
 
-    fn invalidate(&mut self) {
-        self.inner.invalidate();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gjc_tui::components::editor::EditorTheme;
+    use gjc_ui::theme_tui::{get_select_list_theme, get_symbol_theme};
+
+    fn make_editor() -> (CustomEditor, Actions) {
+        gjc_ui::theme_state::init_theme(false, None, None, None, None, false);
+        let tmp = tempfile::tempdir().unwrap();
+        gjc_ui::app_keybindings::create(tmp.path());
+        let actions: Actions = Rc::new(RefCell::new(VecDeque::new()));
+        let theme = EditorTheme {
+            border_color: Rc::new(|s: &str| s.to_string()),
+            select_list: get_select_list_theme(),
+            symbols: get_symbol_theme(),
+            editor_padding_x: None,
+            hint_style: None,
+        };
+        let editor = CustomEditor::new(
+            Editor::new(theme),
+            actions.clone(),
+            Rc::new(Cell::new(false)),
+            Rc::new(|_| false),
+        );
+        (editor, actions)
     }
 
-    fn name(&self) -> &'static str {
-        "CustomEditor"
+    #[test]
+    fn empty_bracketed_paste_emits_paste_text_empty() {
+        let (mut editor, actions) = make_editor();
+        editor.handle_input("\x1b[200~\x1b[201~");
+        let list: Vec<Action> = actions.borrow().iter().cloned().collect();
+        assert!(list.contains(&Action::PasteText(String::new())), "got {list:?}");
     }
 
-    fn is_focusable(&self) -> bool {
-        true
-    }
-
-    fn set_focused(&mut self, focused: bool) {
-        self.inner.focused = focused;
+    #[test]
+    fn bare_escape_is_not_swallowed_by_bracketed_paste() {
+        let (mut editor, actions) = make_editor();
+        editor.handle_input("\x1b");
+        let list: Vec<Action> = actions.borrow().iter().cloned().collect();
+        assert!(list.contains(&Action::Escape), "got {list:?}");
     }
 }

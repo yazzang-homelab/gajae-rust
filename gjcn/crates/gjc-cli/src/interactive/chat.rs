@@ -181,22 +181,9 @@ pub fn user_text(content: &UserContent) -> String {
 }
 
 /// 원본 `imageReferenceNumbers`: 편집기가 붙인 이미지에 쓰는 `[image N]`(N은 1 이상) 번호를 글 차례대로(반복 포함).
+/// `source="..."` 속성 안의 `[image N]`은 건너뛴다(`1b19bd0d7d`).
 pub fn image_reference_numbers(text: &str) -> Vec<usize> {
-    let mut numbers = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find("[image ") {
-        let after = &rest[at + 7..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0
-            && after.as_bytes()[0] != b'0'
-            && after[digits..].starts_with(']')
-            && let Ok(n) = after[..digits].parse::<usize>()
-        {
-            numbers.push(n);
-        }
-        rest = after;
-    }
-    numbers
+    crate::clipboard::image_reference_numbers(text)
 }
 
 /// 원본 `withUnreferencedImageMarkers`: 사용자 메시지 글 뒤에, 글이 `[image N]`으로 가리키지 않은 이미지마다 `[image: <mime>]` 표지를 단다.
@@ -835,6 +822,19 @@ impl Chat {
     /// 사용량 집계는 새 메시지 기준으로 다시 센다.
     /// 원본 `renderInitialMessages`→`renderSessionContext`: 세션의 화면 항목으로 대화를 통째로 다시 짓는다.
     pub fn rebuild(&mut self, items: &[DisplayItem]) {
+        let empty = std::collections::HashSet::new();
+        self.rebuild_with_branch(items, None, &empty);
+    }
+
+    /// Branch-aware rebuild (`#8227`): rebuilds the chat view from `items` and appends only the
+    /// active branch's inline IRC observations (if any) from `irc_ledger`, excluding observations
+    /// anchored on other branches.
+    pub fn rebuild_with_branch(
+        &mut self,
+        items: &[DisplayItem],
+        irc_ledger: Option<&super::irc_ledger::IrcObservationLedger>,
+        branch_entry_ids: &std::collections::HashSet<String>,
+    ) {
         self.container.borrow_mut().clear();
         self.streaming = None;
         self.streaming_message = None;
@@ -862,12 +862,41 @@ impl Chat {
                 DisplayItem::Message { message: m, entry_id } => self.rebuild_message(m, entry_id.as_deref()),
                 DisplayItem::CompactionSummary { .. } => deferred.push(item),
                 DisplayItem::BashExecution(v) => self.rebuild_bash(v),
-                DisplayItem::Custom { custom_type, content, display, details } => self.rebuild_custom(custom_type, content, *display, details.as_ref()),
+                DisplayItem::Custom { custom_type, content, display, details } => {
+                    if !custom_type.starts_with("irc:") {
+                        self.rebuild_custom(custom_type, content, *display, details.as_ref());
+                    }
+                }
                 DisplayItem::BranchSummary { summary } => {
                     let mut c = BranchSummaryMessageComponent::new(BranchSummaryMessage { summary: summary.clone() });
                     c.set_expanded(self.tool_output_expanded);
                     self.add(Rc::new(RefCell::new(Spacer::new(1))));
                     self.add(Rc::new(RefCell::new(c)));
+                }
+            }
+        }
+        if let Some(ledger) = irc_ledger {
+            let now = epoch_ms();
+            let persisted_obs_ids: std::collections::HashSet<String> = items
+                .iter()
+                .filter_map(|item| match item {
+                    DisplayItem::Custom { custom_type, details, .. }
+                        if custom_type.starts_with("irc:") =>
+                    {
+                        details
+                            .as_ref()
+                            .and_then(|d| d.get("observationId"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for rec in ledger.get_branch_inline_projection(now, branch_entry_ids, &persisted_obs_ids) {
+                let text = rec.message.text.trim();
+                if !text.is_empty() {
+                    let line = format!("[irc] {}: {}", rec.message.from, text);
+                    self.add(Rc::new(RefCell::new(Text::new(theme().fg(ThemeColor::Dim, &line), 1, 0, None))));
                 }
             }
         }
@@ -1099,6 +1128,16 @@ impl Component for Chat {
     }
 }
 
+/// 출력 속도 계산에 쓰는 어시스턴트 메시지 값(원본 `calculateTokensPerSecond`가 읽는 `timestamp`·`duration`·`usage.output`).
+fn rate_input(a: &AssistantMessage) -> gjc_ui::status_line::token_rate::RateMessage {
+    gjc_ui::status_line::token_rate::RateMessage {
+        role: Some("assistant".to_string()),
+        timestamp: Some(a.timestamp as f64),
+        duration: a.duration.map(|d| d as f64),
+        output: Some(a.usage.output as f64),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,14 +1206,46 @@ mod tests {
         assert!(!text.contains("안 보임"), "{text}");
         assert!(text.contains("exit") || text.contains("Exit"), "종료 코드 꼬리:\n{text}");
     }
-}
 
-/// 출력 속도 계산에 쓰는 어시스턴트 메시지 값(원본 `calculateTokensPerSecond`가 읽는 `timestamp`·`duration`·`usage.output`).
-fn rate_input(a: &AssistantMessage) -> gjc_ui::status_line::token_rate::RateMessage {
-    gjc_ui::status_line::token_rate::RateMessage {
-        role: Some("assistant".to_string()),
-        timestamp: Some(a.timestamp as f64),
-        duration: a.duration.map(|d| d as f64),
-        output: Some(a.usage.output as f64),
+    #[test]
+    fn rebuild_with_branch_filters_off_branch_irc_observations() {
+        let (mut c, container) = chat();
+        let mut ledger = super::super::irc_ledger::IrcObservationLedger::new();
+        let now = epoch_ms();
+        ledger.observe(
+            super::super::irc_ledger::ParsedIrcMessage {
+                observation_id: "obs-on".into(),
+                from: "alice".into(),
+                to: "all".into(),
+                text: "on-branch note".into(),
+                kind: "chat".into(),
+                timestamp_ms: now,
+            },
+            false,
+            Some("entry-active".into()),
+            now,
+        );
+        ledger.observe(
+            super::super::irc_ledger::ParsedIrcMessage {
+                observation_id: "obs-off".into(),
+                from: "bob".into(),
+                to: "all".into(),
+                text: "off-branch note".into(),
+                kind: "chat".into(),
+                timestamp_ms: now,
+            },
+            false,
+            Some("entry-other".into()),
+            now,
+        );
+        let active: std::collections::HashSet<String> = ["entry-active".to_string()].into_iter().collect();
+        c.rebuild_with_branch(
+            &[DisplayItem::Message { message: Message::user_text("hi"), entry_id: Some("entry-active".into()) }],
+            Some(&ledger),
+            &active,
+        );
+        let rendered = plain(container.borrow_mut().render(80));
+        assert!(rendered.contains("on-branch note"), "{rendered}");
+        assert!(!rendered.contains("off-branch note"), "{rendered}");
     }
 }

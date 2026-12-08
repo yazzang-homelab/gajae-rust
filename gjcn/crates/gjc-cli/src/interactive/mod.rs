@@ -44,7 +44,9 @@ mod cmd_pet;
 mod dialogs;
 mod history_ui;
 mod idle_compaction;
+mod irc_ledger;
 mod key_actions;
+mod ownership_ui;
 mod palette_ui;
 mod editor;
 mod endpoint;
@@ -175,6 +177,7 @@ fn short_container_rows(c: &Rc<RefCell<Container>>, width: usize) -> usize {
 }
 
 async fn run_async(args: Args, paths: Paths, cwd: PathBuf) -> Result<u8, String> {
+    ownership_ui::configure_terminal_surface();
     // 시작할 때의 자격 선택도 끝점을 조회해 순위를 매긴다(원본 `usageProbeMode: network`).
     gjc_session::usage_fetch::set_network(true);
     let settings = Settings::load(&paths, &cwd);
@@ -280,6 +283,8 @@ async fn run_async(args: Args, paths: Paths, cwd: PathBuf) -> Result<u8, String>
         feed_dirty: Cell::new(false),
         activity_sig: Cell::new((usize::MAX, 0, 0, 0, 0, 0, false)),
         fold_key_at: Cell::new(None),
+        steer_consume_session: RefCell::new(None),
+        irc_ledger: RefCell::new(irc_ledger::IrcObservationLedger::new()),
     });
     // 활동 표시줄·상태줄 작업 칸의 장부(`activity_indicator.rs`): 세션 스코프의 JobHub·하위 에이전트 장부·크론 장부.
     shared.bind_activity(
@@ -510,9 +515,13 @@ async fn run_async(args: Args, paths: Paths, cwd: PathBuf) -> Result<u8, String>
         bash_no_context: false,
         python_mode: false,
         last_sigint: None,
-        steer_consume_pending: false,
         last_escape: None,
         draft_clear: None,
+        default_model_change_pending: false,
+        current_session_id: rt.session.as_ref().map(|s| s.session_id().to_string()),
+        branch_generation: rt.session.as_ref().map_or(0, |s| s.branch_generation()),
+        interrupt_counts: std::collections::HashMap::new(),
+        follow_up_claims: std::collections::HashMap::new(),
         next_welcome_tick: 0,
         welcome_animating: !reduced_motion,
         pending_recent: None,
@@ -568,6 +577,28 @@ async fn run_async(args: Args, paths: Paths, cwd: PathBuf) -> Result<u8, String>
         let _ = out.flush();
     }
     app.tui.start();
+    // Claim the initial persisted session under interactive terminal ownership; if another host
+    // holds it under Enforce, offer Fork / Continue here / Cancel cleanly right on startup.
+    if let Some(session) = rt.session.as_mut().filter(|s| !s.is_memory()) {
+        let startup_path = session.file().to_string_lossy().into_owned();
+        if let Err(refusal) = ownership_ui::attach_session_ownership(session, None).await {
+            match refusal {
+                gjc_session::claim_set::ClaimRefusalError::Held(_) => {
+                    app.cmds.push_back(commands::Cmd::Resume {
+                        path: startup_path,
+                        options: pickers::ResumeOptions {
+                            fork_held: false,
+                            continue_here: true,
+                            cancelled_status: Some(ownership_ui::TURN_REFUSAL_CANCELLED_STATUS.to_string()),
+                        },
+                    });
+                }
+                gjc_session::claim_set::ClaimRefusalError::Ownership(err) => {
+                    app.shared.chat.borrow_mut().show_error(&err.operator_message);
+                }
+            }
+        }
+    }
     if let Some(w) = &app.welcome {
         let request = app.shared.request.clone();
         w.borrow_mut().play_intro(&*request);
@@ -616,9 +647,14 @@ async fn run_async(args: Args, paths: Paths, cwd: PathBuf) -> Result<u8, String>
     // 종료 순서(설계 S3-6): 실행은 이미 끊겼다 → 수락기 중단·파일 삭제 → 화면 복구.
     app.close_endpoint(&mut rt).await;
     app.tui.stop();
+    let resume_id = rt.session.as_ref().filter(|s| !s.is_memory()).map(|s| s.session_id().to_string());
+    if let Some(mut session) = rt.session.take() {
+        ownership_ui::flush_before_leaving(&mut session, rt.lazy_session_flush);
+        session.claim_set().release_all();
+    }
     rt.flush();
     // 원본 `shutdown`: 세션 파일을 가진 세션이면 이어받기 안내를 stderr에 흐리게 남긴다(`--no-session`은 없다).
-    if let Some(id) = rt.session.as_ref().map(|s| s.session_id().to_string()) {
+    if let Some(id) = resume_id {
         eprint!("\n\x1b[2mResume this session with:\x1b[22m\n\x1b[2mgjc --resume {id}\x1b[22m\n");
     }
     result.map(|()| app.shutdown_exit.load(std::sync::atomic::Ordering::Relaxed) as u8)
@@ -631,7 +667,7 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
         if rt.has_model()
             && let Some(first) = backlog.pop_front()
         {
-            run_session(app, rt, Start::Prompt(first), &mut backlog).await;
+            run_session(app, rt, Start::Prompt(first), &mut backlog, None).await;
         }
         if app.exiting {
             return Ok(());
@@ -644,9 +680,10 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
             let text = commands::exec(app, rt, cmd).await;
             app.rotate_endpoint(rt, before).await;
             if let Some(text) = text {
+                let draft = driver::SubmittedDraft { text: text.clone(), images: Vec::new() };
                 app.shared.chat.borrow_mut().add_user_message(&text, false);
                 app.shared.chat.borrow_mut().optimistic = Some(text.clone());
-                run_session(app, rt, Start::Prompt(user_message(text, Vec::new())), &mut backlog).await;
+                run_session(app, rt, Start::Prompt(user_message(text, Vec::new())), &mut backlog, Some(draft)).await;
             }
             if app.exiting {
                 return Ok(());
@@ -655,19 +692,19 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
         // 팔레트가 보낸 명령은 앞 바퀴의 입력 처리에서 큐에 들어가 위에서 다 돌았다.
         app.palette_in_flight = false;
         if let Some(m) = cmd_btw::take_pending() {
-            run_session(app, rt, Start::Prompt(m), &mut backlog).await;
+            run_session(app, rt, Start::Prompt(m), &mut backlog, None).await;
             if app.exiting {
                 return Ok(());
             }
         }
         if let Some(m) = cmd_goal::take_due_continuation(app, rt) {
-            run_session(app, rt, Start::Prompt(m), &mut backlog).await;
+            run_session(app, rt, Start::Prompt(m), &mut backlog, None).await;
             if app.exiting {
                 return Ok(());
             }
         }
         if std::mem::take(&mut app.retry_requested) {
-            run_session(app, rt, Start::Retry, &mut backlog).await;
+            run_session(app, rt, Start::Retry, &mut backlog, None).await;
             if app.exiting {
                 return Ok(());
             }
@@ -677,7 +714,7 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
         if app.host.is_some()
             && let Some(dispatch) = app.host_idle(rt).await
         {
-            run_session(app, rt, Start::Remote(dispatch), &mut backlog).await;
+            run_session(app, rt, Start::Remote(dispatch), &mut backlog, None).await;
             if app.exiting {
                 return Ok(());
             }
@@ -710,7 +747,12 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
                 let summarize = op.args.get("summarize").and_then(serde_json::Value::as_bool).unwrap_or(false);
                 let cancel = app.cancel.clone();
                 let reply = match app.drive(rt.navigate_tree(&target, summarize, None, &cancel)).await {
-                    Ok(nav) => Ok(serde_json::json!({"cancelled": nav.cancelled, "usage": rt.context_usage()})),
+                    Ok(nav) => {
+                        if !nav.cancelled && !nav.aborted {
+                            app.bump_branch_generation(rt);
+                        }
+                        Ok(serde_json::json!({"cancelled": nav.cancelled, "usage": rt.context_usage()}))
+                    }
                     Err(e) => Err(e),
                 };
                 app.refresh_status(rt);
@@ -721,6 +763,11 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
                 let reply = match app.drive(rt.reload_session()).await {
                     Ok(reloaded) => {
                         if reloaded {
+                            if let Some(s) = rt.session.as_mut() {
+                                let _ = ownership_ui::attach_session_ownership(s, None).await;
+                            }
+                            app.sync_session_tracking(rt);
+                            app.shared.irc_ledger.borrow_mut().reset(true);
                             app.shared.chat.borrow_mut().rebuild(&rt.display_items());
                             app.refresh_status(rt);
                             app.shared.chat.borrow_mut().show_status("Reloaded session");
@@ -736,9 +783,10 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
                 None
             };
             if let Some(text) = queued {
+                let draft = driver::SubmittedDraft { text: text.clone(), images: Vec::new() };
                 app.shared.chat.borrow_mut().add_user_message(&text, false);
                 app.shared.chat.borrow_mut().optimistic = Some(text.clone());
-                run_session(app, rt, Start::Prompt(user_message(text, Vec::new())), &mut backlog).await;
+                run_session(app, rt, Start::Prompt(user_message(text, Vec::new())), &mut backlog, Some(draft)).await;
                 if app.exiting {
                     return Ok(());
                 }
@@ -747,9 +795,10 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
         }
         if idle_compaction::due(app) {
             if let Some(text) = idle_compaction::run(app, rt).await {
+                let draft = driver::SubmittedDraft { text: text.clone(), images: Vec::new() };
                 app.shared.chat.borrow_mut().add_user_message(&text, false);
                 app.shared.chat.borrow_mut().optimistic = Some(text.clone());
-                run_session(app, rt, Start::Prompt(user_message(text, Vec::new())), &mut backlog).await;
+                run_session(app, rt, Start::Prompt(user_message(text, Vec::new())), &mut backlog, Some(draft)).await;
                 if app.exiting {
                     return Ok(());
                 }
@@ -765,26 +814,34 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
         }
         match flow {
             Flow::Exit => return Ok(()),
-            Flow::Run(text, images) => {
+            Flow::Run(text, images, draft) => {
                 cmd_goal::on_user_submission();
                 let mimes: Vec<&str> = images.iter().map(|i| i.mime_type.as_str()).collect();
                 app.shared.chat.borrow_mut().add_user_message(&chat::with_image_markers(&text, &mimes), false);
                 app.shared.chat.borrow_mut().optimistic = Some(text.clone());
                 // 원본 `prompt()`: 파일 명령·프롬프트 템플릿을 펼친 글을 보낸다(화면에는 입력한 글이 먼저 선다).
                 let sent = app.file_commands.expand(&text);
-                run_session(app, rt, Start::Prompt(user_message(sent, images)), &mut backlog).await;
+                run_session(app, rt, Start::Prompt(user_message(sent, images)), &mut backlog, Some(draft)).await;
                 if app.exiting {
                     return Ok(());
                 }
             }
-            Flow::RunSkill(mut messages) => {
+            Flow::RunSkill(mut messages, draft) => {
                 // 원본 `#invokeSkillCommand`(쉬는 중): 마지막이 아닌 호출은 `sendCustomMessage`로 맥락·세션에만 넣고, 마지막 호출이 실행을 연다.
                 cmd_goal::on_user_submission();
                 let Some(last) = messages.pop() else { continue };
+                // Check ownership before recording intermediate skill prompts so a refused turn records nothing.
+                if let Some(session) = rt.session.as_ref().filter(|s| !s.is_memory()) {
+                    let _ = session.claim_set().reclaim_current().await;
+                    if let Some(refusal) = session.claim_set().refusal().await {
+                        handle_refused_session_turn(app, rt, refusal, Some(draft)).await;
+                        continue;
+                    }
+                }
                 for message in messages {
                     rt.append_custom_message(message);
                 }
-                run_session(app, rt, Start::Prompt(last), &mut backlog).await;
+                run_session(app, rt, Start::Prompt(last), &mut backlog, Some(draft)).await;
                 if app.exiting {
                     return Ok(());
                 }
@@ -794,8 +851,51 @@ async fn main_loop(app: &mut App, rt: &mut Runtime, mut backlog: VecDeque<Messag
     }
 }
 
+/// Handle a turn refused at start due to session ownership (held by another host or lock failure):
+/// remove the unpersisted optimistic bubble, hand back the composer draft (including images/skill
+/// draft), and launch the Fork / Cancel held-session warning when the current session is held.
+async fn handle_refused_session_turn(
+    app: &mut App,
+    rt: &mut Runtime,
+    refusal: gjc_session::claim_set::ClaimRefusalError,
+    draft: Option<driver::SubmittedDraft>,
+) {
+    {
+        let mut chat = app.shared.chat.borrow_mut();
+        chat.optimistic = None;
+        chat.rebuild(&rt.display_items());
+    }
+    if let Some(draft) = draft {
+        app.hand_back_draft(&draft.text, draft.images);
+    }
+    if let gjc_session::claim_set::ClaimRefusalError::Held(err) = &refusal
+        && let Some(session) = rt.session.as_ref().filter(|s| !s.is_memory() && s.session_id() == err.session_id)
+    {
+        let path = session.file().to_string_lossy().into_owned();
+        pickers::resume(
+            app,
+            rt,
+            &path,
+            pickers::ResumeOptions {
+                fork_held: false,
+                continue_here: false,
+                cancelled_status: Some(ownership_ui::TURN_REFUSAL_CANCELLED_STATUS.to_string()),
+            },
+        )
+        .await;
+        return;
+    }
+    app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+}
+
 /// 실행 하나와 그 뒤에 이어지는 것(계획 모드 빈 실행·줄에 선 입력·남은 시작 프롬프트·목표 이어가기)을 쉴 때까지 돈다.
-async fn run_session(app: &mut App, rt: &mut Runtime, first: Start, backlog: &mut VecDeque<Message>) {
+async fn run_session(
+    app: &mut App,
+    rt: &mut Runtime,
+    first: Start,
+    backlog: &mut VecDeque<Message>,
+    mut pending_draft: Option<driver::SubmittedDraft>,
+) {
     // 원본 `prompt()`의 `NoModelSelectedError`: 모델 없이 보낸 입력은 화면에 선 채 오류로 끝난다(세션에 적지 않는다).
     if !rt.has_model() {
         let mut chat = app.shared.chat.borrow_mut();
@@ -805,6 +905,17 @@ async fn run_session(app: &mut App, rt: &mut Runtime, first: Start, backlog: &mu
     }
     let mut next = Some(first);
     while let Some(start) = next.take() {
+        let current_draft = pending_draft.take();
+        // Turn-start ownership reclaim: refuse before recording if another host now holds this session.
+        if matches!(start, Start::Prompt(_) | Start::Queued(_) | Start::Retry)
+            && let Some(session) = rt.session.as_ref().filter(|s| !s.is_memory())
+        {
+            let _ = session.claim_set().reclaim_current().await;
+            if let Some(refusal) = session.claim_set().refusal().await {
+                handle_refused_session_turn(app, rt, refusal, current_draft).await;
+                return;
+            }
+        }
         app.bind_asks(&rt.asks, &rt.plan);
         app.bind_pty(&rt.pty);
         app.begin_run();
@@ -848,7 +959,7 @@ async fn run_session(app: &mut App, rt: &mut Runtime, first: Start, backlog: &mu
         }
         app.end_run(rt);
         if rt.take_handed_off() {
-            cmd_session::after_auto_handoff(app, rt);
+            cmd_session::after_auto_handoff(app, rt).await;
         } else {
             cmd_session::flush_after_handoff(app, rt);
         }
@@ -908,4 +1019,22 @@ pub fn render_initial_messages(chat: &RefCell<Chat>, rt: &Runtime) {
         let times = if count == 1 { "1 time".to_string() } else { format!("{count} times") };
         chat.show_status(&format!("Session compacted {times}"));
     }
+}
+
+/// Branch-filtered chat rebuild used on `/tree` navigation (`#8227`): collects the active branch's
+/// entry IDs and passes them to [`Chat::rebuild_with_branch`] so off-branch IRC observations do
+/// not leak into the active chat view.
+pub fn render_branch_messages(
+    chat: &RefCell<Chat>,
+    irc_ledger: &RefCell<irc_ledger::IrcObservationLedger>,
+    rt: &Runtime,
+) {
+    let branch_ids: std::collections::HashSet<String> = rt
+        .session
+        .as_ref()
+        .map(|s| s.get_branch(None).into_iter().map(|e| e.id.clone()).collect())
+        .unwrap_or_default();
+    let ledger = irc_ledger.borrow();
+    chat.borrow_mut()
+        .rebuild_with_branch(&rt.display_items(), Some(&ledger), &branch_ids);
 }

@@ -14,7 +14,9 @@ use std::rc::Rc;
 use gjc_session::models::ModelRegistry;
 use gjc_session::settings_write::set_global;
 use gjc_session::Settings;
-use gjc_ui::components::settings_selector::{SettingsCallbacks, SettingsRuntimeContext, SettingsSelector, ValueWriter};
+use gjc_ui::components::settings_selector::{
+    SettingsCallbacks, SettingsRuntimeContext, SettingsSelector, ThinkingCommitOutcome, ValueWriter,
+};
 use gjc_ui::theme_state;
 use gjc_ui::ui_language::{UI_LANGUAGES, parse_ui_language, resolve_ui_language, ui_language_label, ui_string};
 use serde_json::{Value, json};
@@ -28,11 +30,17 @@ use crate::runtime::Runtime;
 /// 콜백이 쌓는 일. 콜백은 `&mut App`을 빌릴 수 없어 큐를 거친다.
 enum Ev {
     Change(String, Value),
+    ThinkingCommit(String),
     Error(String),
     ThemeRefresh,
 }
 
 type Queue = Rc<RefCell<VecDeque<Ev>>>;
+
+thread_local! {
+    /// 현재 열려 있는 설정 선택기(`defaultThinkingLevel` 비동기 커밋 완료를 `finish_thinking_commit`으로 알리기 위해 쥔다).
+    static ACTIVE_SELECTOR: RefCell<Option<Rc<RefCell<SettingsSelector>>>> = const { RefCell::new(None) };
+}
 
 const CONFIG_BROKEN: &str = "Cannot change settings while config.yml has invalid YAML syntax. Repair config.yml and reload settings.";
 
@@ -81,7 +89,7 @@ pub fn open(app: &mut App, rt: &mut Runtime) {
             StatusLine::new(data.clone(), crate::VERSION).render(width).join("\n")
         }) as Rc<dyn Fn() -> String>
     };
-    let selector = SettingsSelector::new(
+    let mut selector = SettingsSelector::new(
         SettingsRuntimeContext {
             get: Rc::new(move |path| get_settings.borrow().get(path).cloned()),
             available_thinking_levels: levels,
@@ -136,12 +144,26 @@ pub fn open(app: &mut App, rt: &mut Runtime) {
             on_cancel: Rc::new(move || w_cancel.borrow_mut().push_back(SelectorEvent::Cancel)),
         },
     );
-    let component: gjc_tui::component::ComponentRef = Rc::new(RefCell::new(selector));
+    // `defaultThinkingLevel`은 세션 제어(`try_apply_thinking`)가 영속·반영을 소유한다.
+    // 완료 전까지 하위 메뉴를 열어 두고 `finish_thinking_commit`으로 정착시킨다(`#7778` / `267d918df3`).
+    let (q_think, w_think, dirty_for_render) = (queue.clone(), wake, app.dirty.clone());
+    selector.set_on_render_requested(Rc::new(move || dirty_for_render.set(true)));
+    selector.set_thinking_commit_hook(Rc::new(move |level| {
+        q_think.borrow_mut().push_back(Ev::ThinkingCommit(level.to_string()));
+        w_think();
+        ThinkingCommitOutcome::Pending
+    }));
+    let typed = Rc::new(RefCell::new(selector));
+    ACTIVE_SELECTOR.with(|slot| *slot.borrow_mut() = Some(typed.clone()));
+    let component: gjc_tui::component::ComponentRef = typed;
     app.open_selector(
         component.clone(),
         component,
         Box::new(move |app, ev| match ev {
-            SelectorEvent::Cancel => app.close_selector(),
+            SelectorEvent::Cancel => {
+                ACTIVE_SELECTOR.with(|slot| slot.borrow_mut().take());
+                app.close_selector();
+            }
             _ => drain(app, &queue),
         }),
     );
@@ -152,6 +174,7 @@ fn drain(app: &mut App, queue: &Queue) {
         let Some(ev) = queue.borrow_mut().pop_front() else { return };
         match ev {
             Ev::Change(id, value) => app.cmds.push_back(Cmd::SettingChange { id, value }),
+            Ev::ThinkingCommit(level) => app.cmds.push_back(Cmd::SettingThinkingCommit(level)),
             Ev::Error(m) => app.shared.chat.borrow_mut().show_error(&m),
             Ev::ThemeRefresh => {
                 app.tui.invalidate();
@@ -159,6 +182,26 @@ fn drain(app: &mut App, queue: &Queue) {
             }
         }
     }
+}
+
+/// `SettingsSelector`의 `defaultThinkingLevel` 비동기 커밋을 실행기에서 적용하고 선택기에 결과를 돌려준다.
+pub fn commit_thinking(app: &mut App, rt: &mut Runtime, level: &str) {
+    let result = super::cmd_effort::try_apply_thinking(app, rt, level, true).map(|_| ());
+    let settled_in_selector = ACTIVE_SELECTOR.with(|slot| {
+        if let Some(sel) = slot.borrow().as_ref()
+            && sel.borrow().is_thinking_commit_pending()
+        {
+            sel.borrow_mut().finish_thinking_commit(result.clone());
+            return true;
+        }
+        false
+    });
+    if !settled_in_selector
+        && let Err(err) = result
+    {
+        app.shared.chat.borrow_mut().show_error(&err);
+    }
+    app.dirty.set(true);
 }
 
 /// 원본 `handleSettingChange`에서 이 구현에 바탕 동작이 있는 것과, 원본이 설정을 실행 중에 읽는 것(`busyPromptMode`·`display.shimmer`·`compaction.*`).

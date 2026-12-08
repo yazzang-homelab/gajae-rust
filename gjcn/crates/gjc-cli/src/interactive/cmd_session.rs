@@ -13,6 +13,7 @@ use gjc_ui::theme_keys::ThemeColor;
 use gjc_ui::theme_state::theme;
 
 use super::driver::App;
+use super::ownership_ui;
 use crate::runtime::Runtime;
 
 fn add_text(app: &App, text: String, px: usize, py: usize) {
@@ -37,21 +38,35 @@ fn reset_chat(app: &mut App, rt: &Runtime, label: &str) {
 
 /// `/clear`(원본 `handleContextClearCommand`).
 pub fn clear(app: &mut App, rt: &mut Runtime) {
+    super::cmd_btw::close(app);
     rt.clear_context();
+    app.bump_branch_generation(rt);
+    app.shared.irc_ledger.borrow_mut().reset(false);
     reset_chat(app, rt, "Context cleared");
 }
 
 /// `/new`(원본 `handleClearCommand` → `newSession`).
-pub fn new_session(app: &mut App, rt: &mut Runtime) {
+pub async fn new_session(app: &mut App, rt: &mut Runtime) {
+    super::cmd_btw::close(app);
     match rt.new_session(&app.paths, &app.thinking_label) {
-        Ok(()) => reset_chat(app, rt, "New session started"),
+        Ok(()) => {
+            if let Some(s) = rt.session.as_mut()
+                && let Err(refusal) = ownership_ui::attach_session_ownership(s, None).await
+            {
+                app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+            }
+            app.sync_session_tracking(rt);
+            app.shared.irc_ledger.borrow_mut().reset(true);
+            reset_chat(app, rt, "New session started");
+        }
         Err(e) => app.shared.chat.borrow_mut().show_error(&format!("Failed to start a new session: {e}")),
     }
 }
 
 /// `/drop`(원본 `handleDropCommand` → `#runNewSessionFlow({drop:true},"Session dropped")`): 새 세션을 열고 이전 세션 파일과 아티팩트 폴더를 지운다. 이미 없으면(ENOENT) 조용히 넘어간다.
-pub fn drop_session(app: &mut App, rt: &mut Runtime) {
-    let Some(file) = rt.session.as_ref().map(|s| s.file().to_path_buf()) else {
+pub async fn drop_session(app: &mut App, rt: &mut Runtime) {
+    super::cmd_btw::close(app);
+    let Some((file, session_id)) = rt.session.as_ref().filter(|s| !s.is_memory()).map(|s| (s.file().to_path_buf(), s.session_id().to_string())) else {
         app.shared.chat.borrow_mut().show_error("Nothing to drop (in-memory session)");
         return;
     };
@@ -59,15 +74,15 @@ pub fn drop_session(app: &mut App, rt: &mut Runtime) {
         app.shared.chat.borrow_mut().show_error(&format!("Failed to start a new session: {e}"));
         return;
     }
-    let artifacts = file.with_extension("");
-    let removed = match std::fs::remove_file(&file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => match std::fs::remove_dir_all(&artifacts) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
-    };
-    if let Err(e) = removed {
+    if let Some(s) = rt.session.as_mut()
+        && let Err(refusal) = ownership_ui::attach_session_ownership(s, None).await
+    {
+        app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+    }
+    app.sync_session_tracking(rt);
+    app.shared.irc_ledger.borrow_mut().reset(true);
+    let ownership = ownership_ui::terminal_ownership();
+    if let Err(e) = ownership_ui::delete_session_claimed(ownership, &file, &session_id).await {
         app.shared.chat.borrow_mut().show_error(&format!("Failed to drop session: {e}"));
         return;
     }
@@ -77,7 +92,7 @@ pub fn drop_session(app: &mut App, rt: &mut Runtime) {
 /// `/session delete`(원본 `handleSessionDeleteCommand` `selector-controller.ts` 2613): 확인 뒤 새 세션으로 갈아탄 다음 이전 세션 파일과 아티팩트를 지우고
 /// 세션 선택기를 연다. 갈아탄 화면은 `/new`처럼 성공 줄 없이 대화를 비운다(`#detachActiveSessionBeforeDeletion`).
 pub async fn session_delete(app: &mut App, rt: &mut Runtime) {
-    let Some(file) = rt.session.as_ref().map(|s| s.file().to_path_buf()) else {
+    let Some((file, session_id)) = rt.session.as_ref().filter(|s| !s.is_memory()).map(|s| (s.file().to_path_buf(), s.session_id().to_string())) else {
         app.shared.chat.borrow_mut().show_error("No session file to delete (in-memory session)");
         return;
     };
@@ -95,19 +110,24 @@ pub async fn session_delete(app: &mut App, rt: &mut Runtime) {
         app.shared.chat.borrow_mut().show_status("Delete cancelled");
         return;
     }
+    super::cmd_btw::close(app);
     if let Err(e) = rt.new_session(&app.paths, &app.thinking_label) {
         app.shared.chat.borrow_mut().show_error(&format!("Failed to start a new session: {e}"));
         app.shared.chat.borrow_mut().show_status("Delete cancelled");
         return;
     }
+    if let Some(s) = rt.session.as_mut()
+        && let Err(refusal) = ownership_ui::attach_session_ownership(s, None).await
+    {
+        app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+    }
+    app.sync_session_tracking(rt);
+    app.shared.irc_ledger.borrow_mut().reset(true);
     app.shared.chat.borrow_mut().rebuild(&rt.display_items());
     app.status_data.borrow_mut().session.session_id = rt.session.as_ref().map(|s| s.session_id().to_string());
     app.refresh_status(rt);
-    let removed = std::fs::remove_file(&file).and_then(|()| match std::fs::remove_dir_all(file.with_extension("")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    });
-    if let Err(e) = removed {
+    let ownership = ownership_ui::terminal_ownership();
+    if let Err(e) = ownership_ui::delete_session_claimed(ownership, &file, &session_id).await {
         app.shared.chat.borrow_mut().show_error(&format!("Failed to delete session: {e}"));
         return;
     }
@@ -291,6 +311,13 @@ pub async fn handoff(app: &mut App, rt: &mut Runtime, args: &str) {
         }
         return;
     }
+    if let Some(s) = rt.session.as_mut()
+        && let Err(refusal) = ownership_ui::attach_session_ownership(s, None).await
+    {
+        app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+    }
+    app.sync_session_tracking(rt);
+    app.shared.irc_ledger.borrow_mut().reset(true);
     app.shared.compaction_queue.borrow_mut().clear();
     app.shared.update_pending();
     app.status_data.borrow_mut().session.session_id = rt.session.as_ref().map(|s| s.session_id().to_string());
@@ -303,7 +330,14 @@ pub async fn handoff(app: &mut App, rt: &mut Runtime, args: &str) {
 
 /// 자동 인계(`compaction.strategy: handoff`)로 실행기가 새 세션에 갈아탄 뒤: 상태줄의 세션을 고친다.
 /// 대화 다시 그리기와 `Auto-handoff completed`는 갈아탄 자리에서 화면 포트가 했다(`TuiPort::session_replaced`).
-pub fn after_auto_handoff(app: &mut App, rt: &Runtime) {
+pub async fn after_auto_handoff(app: &mut App, rt: &mut Runtime) {
+    if let Some(s) = rt.session.as_mut()
+        && let Err(refusal) = ownership_ui::attach_session_ownership(s, None).await
+    {
+        app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+    }
+    app.sync_session_tracking(rt);
+    app.shared.irc_ledger.borrow_mut().reset(true);
     app.status_data.borrow_mut().session.session_id = rt.session.as_ref().map(|s| s.session_id().to_string());
 }
 
@@ -432,11 +466,12 @@ pub async fn rename(app: &mut App, rt: &mut Runtime, title: &str) {
         app.shared.chat.borrow_mut().show_error("Session name cannot be empty.");
         return;
     }
-    match rt.session.as_mut().map(|s| s.set_title(&name, "user")) {
-        Some(Err(e)) => app.shared.chat.borrow_mut().show_error(&format!("Rename failed: {e}")),
-        _ => {
-            app.set_session_name(rt.session_name());
-            app.shared.chat.borrow_mut().show_status(&format!("Session renamed to \"{name}\"."));
-        }
+    if let Some(s) = rt.session.as_mut()
+        && let Err(e) = s.set_title(&name, "user")
+    {
+        app.shared.chat.borrow_mut().show_error(&ownership_ui::session_error_message(&e));
+        return;
     }
+    app.set_session_name(rt.session_name());
+    app.shared.chat.borrow_mut().show_status(&format!("Session renamed to \"{name}\"."));
 }
