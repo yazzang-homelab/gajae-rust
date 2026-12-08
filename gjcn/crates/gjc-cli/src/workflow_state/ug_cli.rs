@@ -139,13 +139,15 @@ fn display(path: &Path) -> String {
     path.display().to_string()
 }
 
-/// 원본 `writeSessionActivityMarker`.
-fn touch_activity(store: &Store, writer: &str, path: &Path) {
+/// 원본 `writeSessionActivityMarker`: 실패를 그대로 돌려준다(6138da9691).
+fn touch_activity(store: &Store, writer: &str, path: &Path) -> Res<()> {
     let marker = json!({"session_id": store.session_id, "updated_at": now_iso(), "writer": writer, "path": display(path)});
-    if let Some(dir) = store.state_dir().parent() {
-        let _ = fs::create_dir_all(dir);
-        let _ = fs::write(dir.join(".session-activity.json"), format!("{}\n", serde_json::to_string_pretty(&marker).unwrap_or_default()));
-    }
+    let state_dir = store.state_dir();
+    let Some(dir) = state_dir.parent() else { return Ok(()) };
+    fs::create_dir_all(dir).map_err(|e| io_err(e, dir))?;
+    let marker_path = dir.join(".session-activity.json");
+    let text = serde_json::to_string_pretty(&marker).map_err(|e| format!("failed to serialize activity marker: {e}"))?;
+    fs::write(&marker_path, format!("{text}\n")).map_err(|e| io_err(e, &marker_path))
 }
 
 /// `gjc-runtime`이 남기는 감사 한 줄(스킬 없음).
@@ -252,7 +254,7 @@ fn write_plan(store: &Store, paths: &Paths, plan: &mut Plan) -> Res<()> {
     write_json(&paths.goals, &Value::Object(m)).map_err(|e| io_err(e, &paths.goals))?;
     audit(store, "state", "write", &paths.goals);
     plan.revision = Some(next);
-    touch_activity(store, "ultragoal-runtime", &paths.goals);
+    touch_activity(store, "ultragoal-runtime", &paths.goals)?;
     Ok(())
 }
 
@@ -270,8 +272,26 @@ fn append_ledger(store: &Store, paths: &Paths, event: Map<String, Value>) -> Res
     use std::io::Write;
     writeln!(f, "{}", compact(&Value::Object(entry.clone()))).map_err(|e| io_err(e, &paths.ledger))?;
     audit(store, "ledger", "append", &paths.ledger);
-    touch_activity(store, "ultragoal-runtime", &paths.ledger);
+    touch_activity(store, "ultragoal-runtime", &paths.ledger)?;
     Ok(entry)
+}
+
+/// `ultragoal` 가드·예약 모듈용 경로 `(dir, goals, ledger)`.
+pub(super) fn ultragoal_paths_for(store: &Store) -> (PathBuf, PathBuf, PathBuf) {
+    let p = Paths::new(store);
+    (p.dir, p.goals, p.ledger)
+}
+
+/// `ultragoal` 가드·예약 모듈용 `appendLedger`.
+pub(super) fn append_ledger_for_store(store: &Store, event: Map<String, Value>) -> Res<Map<String, Value>> {
+    let paths = Paths::new(store);
+    append_ledger(store, &paths, event)
+}
+
+/// `ultragoal` 가드용: 계승 울타리에 든 목표 id 목록.
+pub(super) fn read_fence_goal_ids_for_store(store: &Store) -> Res<Vec<String>> {
+    let paths = Paths::new(store);
+    succession::read_fence_goal_ids(&paths)
 }
 
 fn event(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
@@ -370,24 +390,72 @@ struct Summary {
 
 /// 원본 `resolveUltragoalNudgeBudget`(관대한 정책: 잘못된 층은 건너뛴다).
 fn nudge_budget(cwd: &Path) -> u64 {
-    ralplan_write::resolve_setting_lenient(cwd, "gjc.ultragoal.nudgeBudget", |v| v.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64)).map_or(DEFAULT_NUDGE_BUDGET, |(b, _)| b)
+    nudge_budget_for(cwd, None)
 }
 
-/// 원본 `selectUltragoalNudgeTarget`(계승 울타리 없음).
-fn nudge_target(plan: &Plan, current_objective: Option<&str>) -> Option<(String, &'static str)> {
+/// 세션별 `agent_dir`를 받는 `resolveUltragoalNudgeBudget`.
+pub(super) fn nudge_budget_for(cwd: &Path, agent_dir: Option<&Path>) -> u64 {
+    ralplan_write::resolve_setting_lenient_with_agent_dir(cwd, agent_dir, "gjc.ultragoal.nudgeBudget", |v| v.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0).map(|f| f as u64)).map_or(DEFAULT_NUDGE_BUDGET, |(b, _)| b)
+}
+
+/// 원본 `selectUltragoalNudgeTarget`(계승 울타리 제외 지원).
+pub(super) fn nudge_target_with_exclusions(plan: &Plan, current_objective: Option<&str>, excluded: &[String]) -> Option<(String, &'static str)> {
+    let is_excluded = |id: &str| excluded.iter().any(|e| e == id);
     if let Some(objective) = current_objective.map(str::trim).filter(|o| !o.is_empty())
-        && let Some(g) = plan.goals.iter().find(|g| str_of(g, "objective").map(str::trim) == Some(objective) && schedulable(gstatus(g)))
+        && let Some(g) = plan.goals.iter().find(|g| str_of(g, "objective").map(str::trim) == Some(objective) && schedulable(gstatus(g)) && !is_excluded(gid(g)))
     {
         return Some((gid(g).to_string(), "story"));
     }
-    if let Some(i) = next_goal(&plan.goals, false) {
-        return Some((gid(&plan.goals[i]).to_string(), "story"));
+    let filtered: Vec<Value> = if excluded.is_empty() { plan.goals.clone() } else { plan.goals.iter().filter(|g| !is_excluded(gid(g))).cloned().collect() };
+    if let Some(i) = next_goal(&filtered, false)
+        && let Some(g) = filtered.get(i)
+    {
+        return Some((gid(g).to_string(), "story"));
     }
     if completion(plan, false).needs_final_aggregate {
         let last = plan.goals.iter().rev().find(|g| gstatus(g) != "superseded")?;
-        return Some((gid(last).to_string(), "final_aggregate_receipt"));
+        if !is_excluded(gid(last)) {
+            return Some((gid(last).to_string(), "final_aggregate_receipt"));
+        }
     }
     None
+}
+
+/// 원본 `recordUltragoalNudgeIfBudgetRemaining`: 장부 잠금 안에서 넛지 횟수를 세고 예산이 남으면 한 건 기록한다.
+pub(super) fn record_nudge_if_budget_remaining(
+    store: &Store,
+    goal_id: &str,
+    target_kind: &str,
+    surface: &str,
+    budget: u64,
+    reason: &str,
+    current_goal_objective: Option<&str>,
+) -> Res<Option<(u64, u64, String)>> {
+    if budget == 0 {
+        return Ok(None);
+    }
+    let paths = Paths::new(store);
+    let _lock = super::state_lock::hold(&paths.ledger)?;
+    let ledger = read_ledger(&paths)?;
+    let count = ledger.iter().filter(|e| str_of(e, "event") == Some("nudge") && str_of(e, "goalId") == Some(goal_id)).count() as u64;
+    if count >= budget {
+        return Ok(None);
+    }
+    let attempt = count + 1;
+    let mut e = event(vec![
+        ("event", json!("nudge")),
+        ("goalId", json!(goal_id)),
+        ("targetKind", json!(target_kind)),
+        ("surface", json!(surface)),
+        ("attempt", json!(attempt)),
+        ("budget", json!(budget)),
+        ("reason", json!(reason)),
+    ]);
+    if let Some(obj) = current_goal_objective.map(str::trim).filter(|o| !o.is_empty()) {
+        e.insert("currentGoalObjective".into(), json!(obj));
+    }
+    append_ledger(store, &paths, e)?;
+    Ok(Some((attempt, budget, goal_id.to_string())))
 }
 
 /// 원본 `getUltragoalStatus`.
@@ -414,7 +482,8 @@ fn summarize(cwd: &Path, paths: &Paths) -> Res<Summary> {
     } else {
         "pending"
     };
-    let nudge = match nudge_target(&plan, current.as_ref().and_then(|g| str_of(g, "objective"))) {
+    let excluded = succession::read_fence_goal_ids(paths).unwrap_or_default();
+    let nudge = match nudge_target_with_exclusions(&plan, current.as_ref().and_then(|g| str_of(g, "objective")), &excluded) {
         Some((goal_id, kind)) => {
             let budget = nudge_budget(cwd);
             let ledger = read_ledger(paths)?;
@@ -678,7 +747,7 @@ fn write_goal_mode_request(store: &Store, paths: &Paths) {
     let path = store.state_dir().join("goal-mode-request.json");
     if write_json(&path, &request).is_ok() {
         audit(store, "state", "write", &path);
-        touch_activity(store, "goal-mode-request", &path);
+        let _ = touch_activity(store, "goal-mode-request", &path);
     }
 }
 

@@ -857,9 +857,13 @@ fn apply_lane_verdict(store: &Store, u: &LaneVerdict, expected_run: Option<&str>
 /// 원본 `resolveWorkflowSetting`(엄격 정책): 프로젝트 `.gjc/config.yml` → 에이전트 `config.yml` → 기본값.
 /// 잘못된 명시값은 아래 층으로 넘어가지 않고 종료 2로 거절한다.
 fn resolve_setting<T>(root: &Path, key: &str, parse: impl Fn(&Value) -> Option<T>, expected: &str, default: T) -> Res<(T, String)> {
+    resolve_setting_with_agent_dir(root, None, key, parse, expected, default)
+}
+
+fn resolve_setting_with_agent_dir<T>(root: &Path, agent_dir: Option<&Path>, key: &str, parse: impl Fn(&Value) -> Option<T>, expected: &str, default: T) -> Res<(T, String)> {
     let invalid = |path: &Path, reason: String| fail(2, format!("invalid ralplan settings at {}: {reason}", display(path)));
     // 엄격 정책은 키가 있거나 잘못된 첫 층에서 끝난다.
-    match setting_layers(root, key).into_iter().next() {
+    match setting_layers(root, agent_dir, key).into_iter().next() {
         Some(Layer::Value(path, value)) => match parse(&value) {
             Some(v) => Ok((v, display(&fs::canonicalize(&path).unwrap_or(path)))),
             None => Err(invalid(&path, expected.to_string())),
@@ -869,10 +873,11 @@ fn resolve_setting<T>(root: &Path, key: &str, parse: impl Fn(&Value) -> Option<T
     }
 }
 
-/// 원본 `resolveWorkflowSetting`(기본 `continue` 정책): 읽을 수 없거나 잘못된 층은 건너뛰고 아래 층·기본값으로 간다.
+/// 원본 `resolveWorkflowSetting`(기본 `continue` 정책, 세션별 `agent_dir` 지원):
+/// 읽을 수 없거나 잘못된 층은 건너뛰고 아래 층·기본값으로 간다.
 /// 출처는 쓰인 파일의 실제 경로, 기본값이면 `"default"`.
-pub(super) fn resolve_setting_lenient<T>(root: &Path, key: &str, parse: impl Fn(&Value) -> Option<T>) -> Option<(T, String)> {
-    setting_layers(root, key).into_iter().find_map(|layer| match layer {
+pub(super) fn resolve_setting_lenient_with_agent_dir<T>(root: &Path, agent_dir: Option<&Path>, key: &str, parse: impl Fn(&Value) -> Option<T>) -> Option<(T, String)> {
+    setting_layers(root, agent_dir, key).into_iter().find_map(|layer| match layer {
         Layer::Value(path, value) => parse(&value).map(|v| (v, display(&fs::canonicalize(&path).unwrap_or(path)))),
         Layer::Invalid(..) => None,
     })
@@ -885,8 +890,8 @@ enum Layer {
 }
 
 /// 원본 `resolveWorkflowSetting`의 층 읽기(`extractWorkflowSetting` 중첩 형식만).
-fn setting_layers(root: &Path, key: &str) -> Vec<Layer> {
-    let agent_dir = gjc_session::paths::Paths::from_env().ok().map(|p| p.agent_dir().to_path_buf());
+fn setting_layers(root: &Path, agent_dir: Option<&Path>, key: &str) -> Vec<Layer> {
+    let agent_dir = agent_dir.map(Path::to_path_buf).or_else(|| gjc_session::paths::Paths::from_env().ok().map(|p| p.agent_dir().to_path_buf()));
     let mut candidates = vec![root.join(".gjc").join("config.yml")];
     if let Some(dir) = agent_dir {
         candidates.push(dir.join("config.yml"));
@@ -975,8 +980,12 @@ fn resolve_count(root: &Path, key: &str, limit: u64, default: u64) -> Res<(u64, 
 
 /// 원본 `resolveRalplanAutoHandoff`: 설정 `gjc.ralplan.autoHandoff`와 막힘 여부로 자동 인계 판정을 만든다.
 fn resolve_auto_handoff(root: &Path, planning_stuck: bool) -> Res<Value> {
+    resolve_auto_handoff_for_session(root, None, planning_stuck)
+}
+
+pub(super) fn resolve_auto_handoff_for_session(root: &Path, agent_dir: Option<&Path>, planning_stuck: bool) -> Res<Value> {
     let parse = |v: &Value| v.as_str().filter(|t| matches!(*t, "off" | "ultragoal" | "autoresearch")).map(str::to_string);
-    let (target, source) = resolve_setting(root, "gjc.ralplan.autoHandoff", parse, "expected gjc.ralplan.autoHandoff to be one of off, ultragoal, autoresearch", "off".to_string())?;
+    let (target, source) = resolve_setting_with_agent_dir(root, agent_dir, "gjc.ralplan.autoHandoff", parse, "expected gjc.ralplan.autoHandoff to be one of off, ultragoal, autoresearch", "off".to_string())?;
     let admission = json!({"configuredTarget": target, "effectiveTarget": target, "degradationReason": null, "source": source});
     Ok(stuck_override(admission, planning_stuck))
 }

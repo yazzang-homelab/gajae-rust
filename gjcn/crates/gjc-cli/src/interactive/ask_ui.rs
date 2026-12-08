@@ -213,6 +213,34 @@ fn budget(rows: usize, cols: usize, option_count: usize, help_text: &str, inline
     (max_visible as usize, title_rows as usize, editor_rows as usize, compact.then_some(COMPACT_AUTOCOMPLETE_MAX_VISIBLE), compact)
 }
 
+/// 선택창 목록 항목과 표시 문자열을 만든다.
+/// 단일·다중 질문 모두 복수 선택이 하나 이상 있으면 "Done selecting"을 보여 준다(#8151).
+fn build_selector_entries(view: &LocalView, t: &gjc_ui::theme::Theme) -> (Vec<(String, Entry)>, Vec<String>) {
+    let mut entries: Vec<(String, Entry)> = Vec::new();
+    if view.multi {
+        for opt in &view.options {
+            let checkbox = t.symbol(if view.selected.contains(opt) { "checkbox.checked" } else { "checkbox.unchecked" });
+            entries.push((format!("{checkbox} {opt}"), Entry::Option(opt.clone())));
+        }
+        if !view.selected.is_empty() {
+            entries.push((format!("{} Done selecting", t.symbol("status.success")), Entry::Done));
+        }
+    } else {
+        for (i, opt) in view.options.iter().enumerate() {
+            let shown = if view.recommended == Some(i) && !opt.ends_with(RECOMMENDED_SUFFIX) { format!("{opt}{RECOMMENDED_SUFFIX}") } else { opt.clone() };
+            entries.push((shown, Entry::Option(opt.clone())));
+        }
+    }
+    let mut display: Vec<String> = entries.iter().map(|(d, _)| d.clone()).collect();
+    display.push(view.other_label.clone());
+    entries.push((view.other_label.clone(), Entry::Input));
+    if let Some(label) = &view.clarification_label {
+        display.push(label.clone());
+        entries.push((label.clone(), Entry::Input));
+    }
+    (entries, display)
+}
+
 impl App {
     /// 이번 실행기의 질문 등록부를 선택기와 잇는다(`/new`가 실행기를 새로 지으므로 실행마다 다시 잇는다). 이 화면이 질문에 답하는 쪽이다.
     pub fn bind_asks(&mut self, asks: &Arc<PendingAsks>, plan: &Arc<PlanHandle>) {
@@ -279,8 +307,8 @@ impl App {
             AskEvent::Choose(display) => {
                 let entry = shown.entries.iter().find(|(d, _)| *d == display).map(|(_, e)| e);
                 let _ = match entry {
-                    Some(Entry::Option(raw)) => asks.answer(&id, &json!({"kind": "value", "value": raw})).map(|_| ()),
-                    Some(Entry::Done) => asks.answer(&id, &json!({"kind": "control", "controlId": "navigation_forward"})).map(|_| ()),
+                    Some(Entry::Option(raw)) => asks.local_answer(&id, &json!({"kind": "value", "value": raw})).map(|_| ()),
+                    Some(Entry::Done) => asks.local_answer(&id, &json!({"kind": "control", "controlId": "navigation_forward"})).map(|_| ()),
                     Some(Entry::Input) | None => Ok(()),
                 };
             }
@@ -299,7 +327,7 @@ impl App {
                     InputMode::ClarificationEditor => shown.clarification_label.clone().unwrap_or_default(),
                     _ => shown.other_label.clone(),
                 };
-                if asks.answer(&id, &json!({"kind": "value", "value": label})).is_ok()
+                if asks.local_answer(&id, &json!({"kind": "value", "value": label})).is_ok()
                     && let Some(view) = asks.local_view()
                 {
                     shown.request_id = view.request_id;
@@ -313,7 +341,7 @@ impl App {
                 }
             }
             AskEvent::Submit(text) => {
-                let _ = asks.answer(&id, &json!({"kind": "value", "value": text}));
+                let _ = asks.local_answer(&id, &json!({"kind": "value", "value": text}));
             }
         }
     }
@@ -358,32 +386,7 @@ impl App {
     fn open_ask(&mut self, view: &LocalView, size: (usize, usize)) {
         let t = theme();
         let navigation = view.progress.is_some();
-        let (mut entries, mut display): (Vec<(String, Entry)>, Vec<String>) = {
-            let mut entries: Vec<(String, Entry)> = Vec::new();
-            if view.multi {
-                for opt in &view.options {
-                    let checkbox = t.symbol(if view.selected.contains(opt) { "checkbox.checked" } else { "checkbox.unchecked" });
-                    entries.push((format!("{checkbox} {opt}"), Entry::Option(opt.clone())));
-                }
-                // 질문이 하나일 때만 "Done selecting"이 따로 있다(여럿이면 →로 넘어간다).
-                if !navigation && !view.selected.is_empty() {
-                    entries.push((format!("{} Done selecting", t.symbol("status.success")), Entry::Done));
-                }
-            } else {
-                for (i, opt) in view.options.iter().enumerate() {
-                    let shown = if view.recommended == Some(i) && !opt.ends_with(RECOMMENDED_SUFFIX) { format!("{opt}{RECOMMENDED_SUFFIX}") } else { opt.clone() };
-                    entries.push((shown, Entry::Option(opt.clone())));
-                }
-            }
-            let display = entries.iter().map(|(d, _)| d.clone()).collect();
-            (entries, display)
-        };
-        display.push(view.other_label.clone());
-        entries.push((view.other_label.clone(), Entry::Input));
-        if let Some(label) = &view.clarification_label {
-            display.push(label.clone());
-            entries.push((label.clone(), Entry::Input));
-        }
+        let (entries, display) = build_selector_entries(view, &t);
 
         let mut title = String::new();
         if view.multi && !view.selected.is_empty() {
@@ -477,5 +480,38 @@ mod tests {
     fn 선택지가_많아도_목록은_열다섯_줄을_넘지_않는다() {
         let (visible, ..) = budget(80, 120, 40, HELP, INLINE);
         assert_eq!(visible, 15);
+    }
+
+    #[test]
+    fn 다중_질문의_복수_선택도_선택이_있으면_done_selecting을_보인다() {
+        gjc_ui::theme_state::init_theme(false, None, None, None, None, false);
+        let t = theme();
+        let make = |progress, selected: Vec<String>| LocalView {
+            request_id: "r1".into(),
+            flow_key: 1,
+            question: "Pick features".into(),
+            options: vec!["A".into(), "B".into()],
+            other_label: crate::ask::OTHER_OPTION.into(),
+            clarification_label: None,
+            multi: true,
+            recommended: None,
+            selected,
+            input: None,
+            progress,
+            cursor: 0,
+        };
+        let (single_none, _) = build_selector_entries(&make(None, vec![]), &t);
+        assert!(!single_none.iter().any(|(_, e)| matches!(e, Entry::Done)));
+
+        let (single_some, single_disp) = build_selector_entries(&make(None, vec!["A".into()]), &t);
+        assert!(single_some.iter().any(|(_, e)| matches!(e, Entry::Done)));
+        assert!(single_disp.iter().any(|d| d.contains("Done selecting")));
+
+        let (multi_none, _) = build_selector_entries(&make(Some((1, 2)), vec![]), &t);
+        assert!(!multi_none.iter().any(|(_, e)| matches!(e, Entry::Done)));
+
+        let (multi_some, multi_disp) = build_selector_entries(&make(Some((1, 2)), vec!["A".into()]), &t);
+        assert!(multi_some.iter().any(|(_, e)| matches!(e, Entry::Done)), "multi-question multi-select must include Done selecting (#8151)");
+        assert!(multi_disp.iter().any(|d| d.contains("Done selecting")));
     }
 }

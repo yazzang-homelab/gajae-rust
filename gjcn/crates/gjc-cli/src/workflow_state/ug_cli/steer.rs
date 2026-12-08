@@ -361,6 +361,8 @@ pub(super) fn classify_blocker(store: &Store, paths: &Paths, args: &[String], js
         e.insert("goalId".into(), json!(g));
     }
     e.insert("evidence".into(), json!(evidence));
+    // 원본: `recordUltragoalHumanBlockedAskReserved`와 장부 잠금을 공유해 분류·예약 경합을 막는다.
+    let _lock = super::super::state_lock::hold(&paths.ledger)?;
     let entry = append_ledger(store, paths, e)?;
     let id = entry.get("eventId").and_then(Value::as_str).unwrap_or("");
     Ok(if json_out {
@@ -377,8 +379,7 @@ fn string_array(v: &Value) -> Option<Vec<String>> {
 
 /// 원본 `computeCriticVerdictPlanGeneration`.
 fn plan_generation(plan: &Plan) -> String {
-    let rows: Vec<Value> = plan.goals.iter().filter(|g| gstatus(g) != "superseded").map(|g| json!({"id": gid(g), "status": gstatus(g), "updatedAt": g.get("updatedAt").cloned().unwrap_or(Value::Null)})).collect();
-    ultragoal::hash(&Value::Array(rows))
+    ultragoal::critic_verdict_plan_generation(plan)
 }
 
 /// 원본 `recordUltragoalCriticVerdict`(+ 종단 비평 상한에 닿으면 `critic_gate_hard_stop`).

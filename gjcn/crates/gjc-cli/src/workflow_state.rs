@@ -51,6 +51,8 @@ mod ug_change_set;
 mod ug_cli;
 mod ug_help;
 pub(crate) mod ultragoal;
+#[allow(unused_imports)]
+pub use di_seed::{DEEP_INTERVIEW_RESERVED_OPTIONS, is_reserved_deep_interview_option};
 pub use ultragoal::read_stories as read_ultragoal_stories;
 
 /// 원본 `DEFAULT_ULTRAGOAL_OBJECTIVE`(goal-mode-request.ts).
@@ -549,7 +551,13 @@ impl Store {
     }
 
     /// 스킬 활성화 때 모드 상태·진행 항목·스냅숏을 심는다(원본 `ensureWorkflowSkillActivationState`).
+    #[allow(dead_code)]
     pub fn seed_activation(&self, skill: &str) -> Result<(), String> {
+        self.seed_activation_with_args(skill, None, None)
+    }
+
+    /// 스킬 호출 인자와 세션 `agent_dir`를 반영해 활성화 상태를 심는다(#8075).
+    pub fn seed_activation_with_args(&self, skill: &str, args: Option<&str>, agent_dir: Option<&Path>) -> Result<(), String> {
         let Some(m) = manifest(skill) else { return Ok(()) };
         // 이미 진행 항목이 있으면(핸드오프로 올라온 `handoff_from`·`handoff_at` 계보 포함) 아무것도 적지 않는다(원본 `alreadyActive`).
         if self.active_entries().iter().any(|e| text(e, "skill") == skill && ["", self.session_id.as_str()].contains(&text(e, "session_id"))) {
@@ -562,7 +570,7 @@ impl Store {
         let phase = if live { text(prior.as_ref().unwrap_or(&Value::Null), "current_phase").to_string() } else { m.initial.to_string() };
         if !live {
             let rev = prior.as_ref().map_or(0, revision) + 1;
-            let state = self.fresh_state(skill, m.initial, &now, rev);
+            let state = self.fresh_state_with_args(skill, m.initial, &now, rev, args, agent_dir);
             let mutation = format!("{skill}:{now}");
             self.write_mode(skill, state, &ReceiptSpec { owner: "gjc-hook", command: "gjc-skill-invocation", mutation_id: &mutation, now: &now, forced: None })?;
             self.audit(Some(skill), "write", "gjc-hook", false, &[self.mode_path(skill)]);
@@ -580,8 +588,8 @@ impl Store {
         Ok(())
     }
 
-    /// 새 모드 상태(시드·핸드오프 도착 쪽).
-    fn fresh_state(&self, skill: &str, phase: &str, now: &str, rev: u64) -> Map<String, Value> {
+    /// 새 모드 상태(시드·활성화).
+    fn fresh_state_with_args(&self, skill: &str, phase: &str, now: &str, rev: u64, args: Option<&str>, agent_dir: Option<&Path>) -> Map<String, Value> {
         let mut s = Map::new();
         s.insert("active".into(), json!(true));
         s.insert("version".into(), json!(2));
@@ -592,8 +600,9 @@ impl Store {
         s.insert("session_id".into(), json!(self.session_id));
         match skill {
             "deep-interview" => {
-                s.insert("threshold".into(), json!(0.05));
-                s.insert("threshold_source".into(), json!("default"));
+                let (threshold, source) = di_seed::resolve_skill_activation_ambiguity_threshold(&self.cwd, args, agent_dir);
+                s.insert("threshold".into(), ralplan_write::js_value(threshold));
+                s.insert("threshold_source".into(), json!(source));
             }
             "ralplan" => {
                 let root = Self::display(&self.cwd);
@@ -1257,8 +1266,8 @@ impl WorkflowHooks for Hooks {
         self.attach_ask();
     }
 
-    fn activated(&self, skill: &str, _args: &str) {
-        if let Err(e) = self.store.seed_activation(skill) {
+    fn activated(&self, skill: &str, args: &str) {
+        if let Err(e) = self.store.seed_activation_with_args(skill, Some(args), None) {
             eprintln!("Warning: failed to seed workflow state for {skill}: {e}");
         }
         self.toolset.refresh_prompt();
@@ -1489,5 +1498,81 @@ mod tests {
         let graph = run(t.path(), &["graph"]).stdout;
         assert!(graph.starts_with("deep-interview (Deep Interview)\nstates:\n  - interviewing (initial)\n  - handoff (terminal)\n  - complete (terminal)\ntransitions:\n"));
         assert!(graph.contains("\n\nultragoal (Ultragoal)\nstates:\n  - missing (terminal)\n"));
+    }
+
+    #[test]
+    fn deep_interview_활성화_시딩은_플래그와_설정을_반영하고_재호출시_보존한다() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(t.path()).unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let agent_dir = fs::canonicalize(agent.path()).unwrap();
+        fs::write(agent_dir.join("config.yml"), "gjc:\n  deepInterview:\n    ambiguityThreshold: 0.25\n").unwrap();
+
+        let store = Store::new(&cwd, "s-di-8075");
+        store.seed_activation_with_args("deep-interview", Some("--quick build thing"), Some(&agent_dir)).unwrap();
+        let state = store.read_mode("deep-interview").unwrap();
+        assert_eq!(state["threshold"], json!(0.25));
+        assert_eq!(state["threshold_source"], json!(fs::canonicalize(agent_dir.join("config.yml")).unwrap().display().to_string()));
+
+        // 이미 활성인 상태에서 다른 인자로 재호출해도 기존 기준값을 덮지 않는다.
+        store.seed_activation_with_args("deep-interview", Some("--threshold 0.9 another"), Some(&agent_dir)).unwrap();
+        assert_eq!(store.read_mode("deep-interview").unwrap()["threshold"], json!(0.25));
+
+        // 명시 --threshold는 설정을 이긴다.
+        let store2 = Store::new(&cwd, "s-di-8075-flag");
+        store2.seed_activation_with_args("deep-interview", Some("--threshold 0.42 build"), Some(&agent_dir)).unwrap();
+        let state2 = store2.read_mode("deep-interview").unwrap();
+        assert_eq!(state2["threshold"], json!(0.42));
+        assert_eq!(state2["threshold_source"], json!("flag:--threshold"));
+    }
+
+    #[test]
+    fn deep_interview_조기종료_필드가_저장되고_null로_지워진다() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(t.path()).unwrap();
+        let seed = di_seed::run(&["--quick", "build cli"].into_iter().map(str::to_string).collect::<Vec<_>>(), &cwd, Some("s-di-7868"));
+        assert_eq!(seed.code, 0, "{}", seed.stderr);
+
+        let write_out = di_stage::run(
+            "write",
+            &[
+                "--input",
+                r#"{"state":{"exit_reason":"user_enough","exit_round":2,"exit_ambiguity":0.42}}"#,
+                "--json",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+            &cwd,
+            Some("s-di-7868"),
+        );
+        assert_eq!(write_out.code, 0, "{}", write_out.stderr);
+        let store = Store::new(&cwd, "s-di-7868");
+        let saved = store.read_mode("deep-interview").unwrap();
+        assert_eq!(saved["state"]["exit_reason"], json!("user_enough"));
+        assert_eq!(saved["state"]["exit_round"], json!(2));
+        assert_eq!(saved["state"]["exit_ambiguity"], json!(0.42));
+        assert_eq!(saved["state"]["threshold"], json!(0.6));
+        assert_eq!(saved["state"]["current_ambiguity"], json!(1));
+
+        // null로 조기 종료 필드 지우기.
+        let clear_out = di_stage::run(
+            "write",
+            &[
+                "--input",
+                r#"{"state":{"exit_reason":null,"exit_round":null,"exit_ambiguity":null}}"#,
+                "--json",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+            &cwd,
+            Some("s-di-7868"),
+        );
+        assert_eq!(clear_out.code, 0, "{}", clear_out.stderr);
+        let cleared = store.read_mode("deep-interview").unwrap();
+        assert!(cleared["state"].get("exit_reason").is_none());
+        assert!(cleared["state"].get("exit_round").is_none());
+        assert!(cleared["state"].get("exit_ambiguity").is_none());
     }
 }
