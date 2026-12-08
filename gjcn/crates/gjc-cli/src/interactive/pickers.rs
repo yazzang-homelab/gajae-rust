@@ -6,23 +6,46 @@
 //! 원본과 다른 점: 이어받기 검사(`inspector`)·AI 요약(recap) 줄은 이 목록에 없다. 활성 세션을 지우면 원본은 새 세션으로
 //! 갈아타고 지우지만 여기서는 거절한다.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gjc_session::Paths;
+use gjc_session::claim_set::ClaimRefusalError;
+use gjc_session::handover::SessionHandoverOutcome;
+use gjc_session::ownership::{SessionHeldError, SessionOwnerClaim, session_owner_holder_marker};
 use gjc_session::session::SessionEntry;
 use gjc_tui::component::ComponentRef;
 use gjc_tui::terminal::Terminal;
-use gjc_ui::components::session_selector::{SessionRow, SessionSelectorComponent, SessionSelectorEnv, SessionSelectorHooks};
+use gjc_ui::components::session_held_warning::{
+    HeldSessionChoice, HeldSessionWarningOptions, SESSION_HOST_WAITING_MESSAGE,
+};
+use gjc_ui::components::session_selector::{
+    HANDING_OVER_MESSAGE, HandOverHandler, HandoverOutcome, HeldSessionCheck, HeldSessionInfo,
+    SessionRow, SessionSelection, SessionSelectorComponent, SessionSelectorEnv,
+    SessionSelectorHooks,
+};
 use gjc_ui::components::tree_selector::{FilterMode, TreeNode, TreeSelectorComponent, TreeSelectorHooks};
 use gjc_ui::components::welcome::RecentSession;
 use serde_json::Value;
 
 use super::driver::App;
-use super::selector::SelectorEvent;
+use super::ownership_ui;
+use super::selector::{PendingHandover, SelectorEvent};
 use crate::runtime::Runtime;
+
+/// Options controlling held-session handling during `/resume` and refusal-triggered recovery.
+#[derive(Clone, Debug, Default)]
+pub struct ResumeOptions {
+    /// Open a forked copy of a held session without claiming or mutating the source file.
+    pub fork_held: bool,
+    /// Offer "Continue here" broker handover when another host holds the session.
+    pub continue_here: bool,
+    /// Status message shown if the user cancels the held-session warning dialog.
+    pub cancelled_status: Option<String>,
+}
 
 /// 목록 한 줄을 만들 때 앞에서 읽는 바이트 수(원본 `SESSION_LIST_PREFIX_BYTES`).
 const LIST_PREFIX_BYTES: usize = 4096;
@@ -307,69 +330,208 @@ pub fn build_tree(entries: &[SessionEntry]) -> Vec<TreeNode> {
 
 impl App {
     /// 원본 `showSessionSelector`.
-    /// 세션 목록은 다른 스레드가 읽고(원본은 `await`로 이벤트 루프를 비운다), 다 읽으면 `pump_selector`가 선택기를 연다.
+    /// 세션 목록과 보유 상태는 다른 스레드가 읽고(원본은 `await`로 이벤트 루프를 비운다), 다 읽으면 `pump_selector`가 선택기를 연다.
     pub fn show_session_selector(&mut self, rt: &Runtime) {
         let current = rt.session.as_ref().map(|s| s.file().to_string_lossy().into_owned());
         let (tx, rx) = std::sync::mpsc::channel();
         let (paths, cwd) = (self.paths.clone(), self.cwd.clone());
+        let ownership = ownership_ui::terminal_ownership();
+        let handle = tokio::runtime::Handle::try_current().ok();
         std::thread::spawn(move || {
-            let _ = tx.send(session_rows(&paths, &cwd));
+            let rows = session_rows(&paths, &cwd);
+            let held = handle.and_then(|h| {
+                let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+                h.block_on(ownership_ui::probe_held_map(ownership, &ids))
+            });
+            let _ = tx.send((rows, held));
         });
         self.sel.pending_sessions = Some(super::selector::PendingSessions { rx, current });
     }
 
     /// 읽어 온 목록으로 세션 선택기를 연다(원본 `showSessionSelector`의 `showSelector` 이후).
-    pub(super) fn open_session_selector(&mut self, rows: Vec<SessionRow>, current: Option<String>) {
+    pub(super) fn open_session_selector(
+        &mut self,
+        rows: Vec<SessionRow>,
+        current: Option<String>,
+        held: Option<HashMap<String, SessionHeldError>>,
+    ) {
+        let ownership = ownership_ui::terminal_ownership();
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let held_cache: Rc<RefCell<HashMap<String, SessionHeldError>>> =
+            Rc::new(RefCell::new(held.clone().unwrap_or_default()));
         let star_current = current.clone();
+        let delete_current = current.clone();
+        let check_current = current.clone();
         let star_events = self.selector_events();
         let events = self.selector_events();
-        let (e_sel, e_cancel, e_exit) = (events.clone(), events.clone(), events);
+        let (e_sel, e_cancel, e_exit, e_handover) =
+            (events.clone(), events.clone(), events.clone(), events);
         let dirty = self.dirty.clone();
-        let exit_flag = Rc::new(std::cell::Cell::new(false));
+        let exit_flag = Rc::new(Cell::new(false));
         let exit_seen = exit_flag.clone();
+        let delete_handle = handle.clone();
+        let star_handle = handle.clone();
         let hooks = SessionSelectorHooks {
-            on_select: Some(Box::new(move |p| {
-                e_sel.borrow_mut().push_back(SelectorEvent::Select(p.to_string()));
-                Ok(())
+            on_selection: Some(Box::new(move |selection| match selection {
+                SessionSelection::Selected { path, .. } => {
+                    e_sel.borrow_mut().push_back(SelectorEvent::Select(format!("resume:{path}")));
+                }
+                SessionSelection::ForkHeld { path, .. } => {
+                    e_sel.borrow_mut().push_back(SelectorEvent::Select(format!("fork:{path}")));
+                }
+                SessionSelection::Cancelled => {
+                    e_sel.borrow_mut().push_back(SelectorEvent::Cancel);
+                }
             })),
             on_cancel: Some(Box::new(move || e_cancel.borrow_mut().push_back(SelectorEvent::Cancel))),
             on_exit: Some(Box::new(move || {
                 exit_flag.set(true);
                 e_exit.borrow_mut().push_back(SelectorEvent::Cancel);
             })),
+            on_handover_start: Some(Box::new(move |row, _action| {
+                e_handover.borrow_mut().push_back(SelectorEvent::Preview(format!("handover:{}", row.id)));
+            })),
             on_delete: Some(Box::new(move |row| {
-                if current.as_deref() == Some(row.path.as_str()) {
+                if delete_current.as_deref() == Some(row.path.as_str()) {
                     return Err("Failed to delete session: the active session cannot be deleted from the picker".to_string());
                 }
-                delete_session_files(&row.path).map_err(|e| format!("Failed to delete session: {e}"))?;
+                if let Some(h) = &delete_handle {
+                    tokio::task::block_in_place(|| {
+                        h.block_on(ownership_ui::delete_session_claimed(
+                            ownership,
+                            Path::new(&row.path),
+                            &row.id,
+                        ))
+                    })?;
+                } else {
+                    delete_session_files(&row.path).map_err(|e| format!("Failed to delete session: {e}"))?;
+                }
                 Ok(true)
             })),
             // 원본 `onSetStarred`(`setSessionStarredForPicker`): 열린 세션은 실행기가 쓰고(파일을 다시 쓰면 열린 쓰기 핸들이 낡는다),
-            // 다른 세션은 파일에 바로 적는다. 목록의 별 표시는 성공했을 때만 바뀐다.
+            // 다른 세션은 소유권 클레임 아래 파일에 바로 적는다. 목록의 별 표시는 성공했을 때만 바뀐다.
             on_set_starred: Some(Box::new(move |row, starred| {
                 if star_current.as_deref() == Some(row.path.as_str()) {
                     star_events.borrow_mut().push_back(SelectorEvent::Preview(format!("star:{starred}")));
                     return Ok(());
                 }
-                gjc_session::session::set_session_starred_on_disk(Path::new(&row.path), &row.id, starred)
+                if let Some(h) = &star_handle {
+                    tokio::task::block_in_place(|| {
+                        h.block_on(ownership_ui::set_session_starred_claimed(
+                            ownership,
+                            Path::new(&row.path),
+                            &row.id,
+                            starred,
+                        ))
+                    })
+                } else {
+                    gjc_session::session::set_session_starred_on_disk(Path::new(&row.path), &row.id, starred)
+                }
             })),
             ..Default::default()
         };
         let env = SessionSelectorEnv { now_ms: Rc::new(now_ms), local_date: Rc::new(local_date) };
         let mut selector = SessionSelectorComponent::new(rows, env, hooks);
         selector.set_on_request_render(Rc::new(move || dirty.set(true)));
-        let component: ComponentRef = Rc::new(RefCell::new(selector));
-        self.open_selector(
+        let markers = held.as_ref().map(ownership_ui::held_markers).unwrap_or_default();
+        let agent_dir = self.paths.agent_dir().to_path_buf();
+        let held_cache_check = held_cache.clone();
+        let held_check: Option<HeldSessionCheck> = handle.clone().map(|h| {
+            Box::new(move |row: &SessionRow| {
+                if check_current.as_deref() == Some(row.path.as_str()) {
+                    return Ok(None);
+                }
+                let Some(err) = ownership_ui::probe_one_held_blocking(&h, ownership, &row.id)? else {
+                    held_cache_check.borrow_mut().remove(&row.id);
+                    return Ok(None);
+                };
+                let check = ownership_ui::check_handover_blocking(&h, err, &agent_dir);
+                let Some(err) = check.error else {
+                    held_cache_check.borrow_mut().remove(&row.id);
+                    return Ok(None);
+                };
+                let marker = session_owner_holder_marker(err.holder.as_ref()).to_string();
+                let warning = ownership_ui::ui_held_warning(&err);
+                held_cache_check.borrow_mut().insert(row.id.clone(), err);
+                Ok(Some(HeldSessionInfo {
+                    marker,
+                    warning,
+                    hand_over: check.target.map(|_| HandOverHandler::Async),
+                }))
+            }) as HeldSessionCheck
+        });
+        selector.set_held_sessions(markers, held_check);
+        let selector_rc = Rc::new(RefCell::new(selector));
+        let component: ComponentRef = selector_rc.clone();
+        let gen_cell = Rc::new(Cell::new(0u64));
+        let gen_handler = gen_cell.clone();
+        let selector_handler = selector_rc;
+        let held_cache_handler = held_cache;
+        let gen_id = self.open_selector(
             component.clone(),
             component,
             Box::new(move |app, ev| match ev {
-                SelectorEvent::Select(path) => {
+                SelectorEvent::Select(tagged) => {
                     app.close_selector();
-                    app.cmds.push_back(super::commands::Cmd::Resume(path));
+                    if let Some(path) = tagged.strip_prefix("fork:") {
+                        app.cmds.push_back(super::commands::Cmd::Resume {
+                            path: path.to_string(),
+                            options: ResumeOptions {
+                                fork_held: true,
+                                continue_here: false,
+                                cancelled_status: None,
+                            },
+                        });
+                    } else {
+                        let path = tagged.strip_prefix("resume:").unwrap_or(&tagged).to_string();
+                        app.cmds.push_back(super::commands::Cmd::Resume {
+                            path,
+                            options: ResumeOptions {
+                                fork_held: false,
+                                continue_here: true,
+                                cancelled_status: None,
+                            },
+                        });
+                    }
                 }
                 SelectorEvent::Preview(tag) => {
                     if let Some(starred) = tag.strip_prefix("star:") {
                         app.cmds.push_back(super::commands::Cmd::StarActive(starred == "true"));
+                    } else if let Some(session_id) = tag.strip_prefix("handover:") {
+                        let err = held_cache_handler.borrow().get(session_id).cloned();
+                        let Some(err) = err else {
+                            selector_handler.borrow_mut().finish_handover(HandoverOutcome::Failed(
+                                "Session holder metadata is no longer available.".into(),
+                            ));
+                            return;
+                        };
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let agent_dir = app.paths.agent_dir().to_path_buf();
+                        let own = ownership_ui::terminal_ownership();
+                        let generation = gen_handler.get();
+                        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                            selector_handler.borrow_mut().finish_handover(HandoverOutcome::Failed(
+                                "Runtime handle unavailable for session handover.".into(),
+                            ));
+                            return;
+                        };
+                        std::thread::spawn(move || {
+                            let outcome = handle.block_on(ownership_ui::run_handover(&err, &agent_dir, own));
+                            let payload = match outcome {
+                                SessionHandoverOutcome::Closed { claim } => {
+                                    (HandoverOutcome::Closed, claim)
+                                }
+                                SessionHandoverOutcome::Refused { message } => {
+                                    (HandoverOutcome::Refused(message), None)
+                                }
+                            };
+                            let _ = tx.send(payload);
+                        });
+                        app.sel.pending_handover = Some(PendingHandover {
+                            selector: selector_handler.clone(),
+                            rx,
+                            generation,
+                        });
                     }
                 }
                 _ => {
@@ -379,6 +541,7 @@ impl App {
                 }
             }),
         );
+        gen_cell.set(gen_id);
     }
 
     /// 원본 `showTreeSelector`.
@@ -453,16 +616,213 @@ pub fn sync_status(app: &mut App, rt: &Runtime) {
     app.refresh_status(rt);
 }
 
-/// 원본 `handleResumeSession`: 고른 세션으로 갈아타고 대화를 다시 그린다. `session_before_switch` 처리기가 취소하면 그대로 둔다.
-pub async fn resume(app: &mut App, rt: &mut Runtime, path: &str) {
-    match app.drive(rt.switch_to_file(Path::new(path))).await {
-        Ok(false) => {}
+/// Switch into a forked read-only copy of a held session without mutating the source file.
+async fn resume_forked_held(
+    app: &mut App,
+    rt: &mut Runtime,
+    source_path: &Path,
+    held_err: Option<&SessionHeldError>,
+) {
+    let (fork_path, fork_id) = match ownership_ui::fork_held_session_file(&app.paths, &app.cwd, source_path) {
+        Ok(res) => res,
+        Err(e) => {
+            app.shared.chat.borrow_mut().show_error(&e);
+            return;
+        }
+    };
+    let ownership = ownership_ui::terminal_ownership();
+    let claim = match ownership_ui::switch_target_admission(ownership, &fork_id).await {
+        Ok(c) => c,
+        Err(refusal) => {
+            ownership_ui::discard_session_file_best_effort(&fork_path);
+            app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+            return;
+        }
+    };
+    match app.drive(rt.switch_to_file(&fork_path)).await {
+        Ok(false) => {
+            ownership_ui::discard_session_file_best_effort(&fork_path);
+        }
         Ok(true) => {
+            if let Some(session) = rt.session.as_mut()
+                && let Err(refusal) = ownership_ui::attach_session_ownership(session, claim).await
+            {
+                app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+            }
+            app.sync_session_tracking(rt);
+            app.shared.irc_ledger.borrow_mut().reset(true);
+            super::render_initial_messages(&app.shared.chat, rt);
+            sync_status(app, rt);
+            let notice = held_err
+                .map(ownership_ui::forked_held_notice)
+                .unwrap_or_else(|| "Forked session to a new copy.".to_string());
+            app.shared.chat.borrow_mut().show_status(&notice);
+        }
+        Err(e) => {
+            ownership_ui::discard_session_file_best_effort(&fork_path);
+            app.shared.chat.borrow_mut().show_error(&e);
+        }
+    }
+}
+
+/// 원본 `handleResumeSession`: 고른 세션으로 갈아타고 대화를 다시 그린다.
+/// 다른 호스트가 세션을 점유 중이면 Fork / Continue here / Cancel 경고를 띄워 안전하게 처리한다.
+pub async fn resume(app: &mut App, rt: &mut Runtime, path: &str, options: ResumeOptions) {
+    super::cmd_btw::close(app);
+    let target_path = Path::new(path);
+    let target_id = ownership_ui::read_session_id_from_file(target_path);
+    let ownership = ownership_ui::terminal_ownership();
+
+    if options.fork_held {
+        let held_err = if let Some(sid) = target_id.as_deref()
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
+            ownership_ui::probe_one_held_blocking(&h, ownership, sid).ok().flatten()
+        } else {
+            None
+        };
+        resume_forked_held(app, rt, target_path, held_err.as_ref()).await;
+        return;
+    }
+
+    // Adopt any claim already acquired by the picker's Continue-here handover.
+    let mut preacquired: Option<SessionOwnerClaim> = match app.sel.handover_claim.take() {
+        Some((sid, claim)) if target_id.as_deref() == Some(sid.as_str()) => Some(claim),
+        Some((_, claim)) => {
+            claim.release();
+            None
+        }
+        None => None,
+    };
+
+    let current_id = rt.session.as_ref().map(|s| s.session_id().to_string());
+    let already_owned_locally = target_id.is_some()
+        && target_id == current_id
+        && rt.session.as_ref().is_some_and(|s| {
+            target_id.as_deref().is_some_and(|sid| s.claim_set().has(sid))
+        });
+
+    if preacquired.is_none() && !already_owned_locally && let Some(sid) = target_id.as_deref() {
+        match ownership_ui::switch_target_admission(ownership, sid).await {
+            Ok(claim) => preacquired = claim,
+            Err(ClaimRefusalError::Ownership(err)) => {
+                app.shared.chat.borrow_mut().show_error(&err.operator_message);
+                return;
+            }
+            Err(ClaimRefusalError::Held(mut held_err)) => {
+                let mut note: Option<String> = None;
+                loop {
+                    let can_continue = if options.continue_here {
+                        let mut shown_waiting = false;
+                        let check = {
+                            let chat = app.shared.chat.clone();
+                            let dirty = app.dirty.clone();
+                            let mut on_waiting = || {
+                                if !shown_waiting {
+                                    shown_waiting = true;
+                                    chat.borrow_mut().show_status(SESSION_HOST_WAITING_MESSAGE);
+                                    dirty.set(true);
+                                }
+                            };
+                            ownership_ui::check_handover(
+                                held_err.clone(),
+                                app.paths.agent_dir(),
+                                Some(&mut on_waiting),
+                            )
+                            .await
+                        };
+                        match check.error {
+                            None => {
+                                // Holder let go while we checked — attempt admission again.
+                                match ownership_ui::switch_target_admission(ownership, sid).await {
+                                    Ok(claim) => {
+                                        preacquired = claim;
+                                        break;
+                                    }
+                                    Err(ClaimRefusalError::Held(next_err)) => {
+                                        held_err = next_err;
+                                        false
+                                    }
+                                    Err(ClaimRefusalError::Ownership(err)) => {
+                                        app.shared.chat.borrow_mut().show_error(&err.operator_message);
+                                        return;
+                                    }
+                                }
+                            }
+                            Some(latest) => {
+                                held_err = latest;
+                                check.target.is_some()
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    let choice = ownership_ui::prompt_held_session_dialog(
+                        app,
+                        &held_err,
+                        &HeldSessionWarningOptions {
+                            continue_here: can_continue,
+                            note: note.take(),
+                        },
+                    )
+                    .await;
+                    match choice {
+                        HeldSessionChoice::Fork => {
+                            resume_forked_held(app, rt, target_path, Some(&held_err)).await;
+                            return;
+                        }
+                        HeldSessionChoice::Continue if can_continue => {
+                            app.shared.chat.borrow_mut().show_status(HANDING_OVER_MESSAGE);
+                            app.dirty.set(true);
+                            match ownership_ui::run_handover(&held_err, app.paths.agent_dir(), ownership).await {
+                                SessionHandoverOutcome::Closed { claim } => {
+                                    preacquired = claim;
+                                    break;
+                                }
+                                SessionHandoverOutcome::Refused { message } => {
+                                    note = Some(message);
+                                    continue;
+                                }
+                            }
+                        }
+                        _ => {
+                            let status = options
+                                .cancelled_status
+                                .as_deref()
+                                .unwrap_or("Resume cancelled");
+                            app.shared.chat.borrow_mut().show_status(status);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    match app.drive(rt.switch_to_file(target_path)).await {
+        Ok(false) => {
+            if let Some(c) = preacquired {
+                c.release();
+            }
+        }
+        Ok(true) => {
+            if let Some(session) = rt.session.as_mut()
+                && let Err(refusal) = ownership_ui::attach_session_ownership(session, preacquired).await
+            {
+                app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+            }
+            app.sync_session_tracking(rt);
+            app.shared.irc_ledger.borrow_mut().reset(true);
             super::render_initial_messages(&app.shared.chat, rt);
             sync_status(app, rt);
             app.shared.chat.borrow_mut().show_status("Resumed session");
         }
-        Err(e) => app.shared.chat.borrow_mut().show_error(&e),
+        Err(e) => {
+            if let Some(c) = preacquired {
+                c.release();
+            }
+            app.shared.chat.borrow_mut().show_error(&e);
+        }
     }
 }
 
@@ -519,7 +879,8 @@ pub async fn tree_go(app: &mut App, rt: &mut Runtime, id: &str) {
         }
         Ok(nav) if nav.cancelled => app.shared.chat.borrow_mut().show_status("Navigation cancelled"),
         Ok(crate::runtime::TreeNavigation { editor_text, .. }) => {
-            app.shared.chat.borrow_mut().rebuild(&rt.display_items());
+            app.bump_branch_generation(rt);
+            super::render_branch_messages(&app.shared.chat, &app.shared.irc_ledger, rt);
             if let Some(text) = editor_text
                 && app.editor.borrow().inner.get_text().trim().is_empty()
             {
@@ -534,8 +895,10 @@ pub async fn tree_go(app: &mut App, rt: &mut Runtime, id: &str) {
 
 /// 세션 선택기에서 고른 지금 세션의 별 표시를 적는다(원본 `/star`·`/unstar`와 같은 쓰기).
 pub fn star_active(app: &mut App, rt: &mut Runtime, starred: bool) {
-    if let Some(Err(e)) = rt.session.as_mut().map(|s| s.set_starred(starred)) {
-        app.shared.chat.borrow_mut().show_error(&format!("Failed to update star: {e}"));
+    if let Some(s) = rt.session.as_mut()
+        && let Err(e) = s.set_starred(starred)
+    {
+        app.shared.chat.borrow_mut().show_error(&ownership_ui::session_error_message(&e));
     }
 }
 
@@ -551,7 +914,7 @@ pub fn star_command(app: &mut App, rt: &mut Runtime, starred: bool, args: &str) 
                 Ok(true) => if starred { "Session starred." } else { "Session unstarred." }.to_string(),
                 Ok(false) => if starred { "Session is already starred." } else { "Session is not starred." }.to_string(),
                 Err(e) => {
-                    app.shared.chat.borrow_mut().show_error(&e.to_string());
+                    app.shared.chat.borrow_mut().show_error(&ownership_ui::session_error_message(&e));
                     return;
                 }
             },
@@ -565,7 +928,7 @@ pub fn tree_label(app: &mut App, rt: &mut Runtime, id: &str, label: Option<&str>
     if let Some(s) = rt.session.as_mut()
         && let Err(e) = s.append_label(id, label)
     {
-        app.shared.chat.borrow_mut().show_error(&e.to_string());
+        app.shared.chat.borrow_mut().show_error(&ownership_ui::session_error_message(&e));
     }
 }
 

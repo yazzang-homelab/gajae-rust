@@ -19,10 +19,104 @@ use super::ralplan::{Res, assert_safe_component, fail, flag_value, has_flag, rea
 use super::{CliOutcome, ReceiptSpec, Store, di_stage, maint, now_iso, ralplan_write};
 
 const SKILL: &str = "deep-interview";
-const DEFAULT_THRESHOLD: f64 = 0.05;
+/// 원본 `DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD`.
+pub const DEFAULT_AMBIGUITY_THRESHOLD: f64 = 0.05;
 const MAX_INITIAL_CONTEXT_LENGTH: usize = 50_000;
-/// 원본 `VALUE_FLAGS`: 값을 하나 받는 플래그(아이디어 문장에서 뺀다).
-const VALUE_FLAGS: [&str; 7] = ["--session-id", "--threshold", "--threshold-source", "--stage", "--slug", "--spec", "--handoff"];
+/// 원본 `DEEP_INTERVIEW_VALUE_FLAGS`: 값을 하나 받는 플래그(아이디어 문장에서 뺀다).
+pub const DEEP_INTERVIEW_VALUE_FLAGS: [&str; 7] = ["--session-id", "--threshold", "--threshold-source", "--stage", "--slug", "--spec", "--handoff"];
+/// 원본 `DEEP_INTERVIEW_BOOLEAN_FLAGS`: 아이디어 앞에 올 수 있는 값 없는 플래그.
+pub const DEEP_INTERVIEW_BOOLEAN_FLAGS: [&str; 5] = ["--trace", "--json", "--quick", "--standard", "--deep"];
+/// 원본 `DEEP_INTERVIEW_RESERVED_OPTIONS`: 플러그인 하위 스킬 `activation_arg`로 예약할 수 없는 옵션 이름.
+#[allow(dead_code)]
+pub const DEEP_INTERVIEW_RESERVED_OPTIONS: [&str; 12] = ["trace", "json", "quick", "standard", "deep", "session-id", "threshold", "threshold-source", "stage", "slug", "spec", "handoff"];
+
+/// 원본 `DEEP_INTERVIEW_RESERVED_OPTIONS.has(name)`.
+#[allow(dead_code)]
+pub fn is_reserved_deep_interview_option(name: &str) -> bool {
+    DEEP_INTERVIEW_RESERVED_OPTIONS.contains(&name)
+}
+
+/// 원본 `LeadingThresholdOptions`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LeadingThresholdOptions {
+    pub threshold: Option<f64>,
+    pub threshold_source: Option<String>,
+    pub resolutions: Vec<&'static str>,
+}
+
+/// 원본 `parseLeadingThresholdOptions`: 앞쪽 `[options]` 구간에서만 기준값 옵션을 읽고 아이디어 본문에서 멈춘다(#8075).
+pub fn parse_leading_threshold_options(args: Option<&str>) -> LeadingThresholdOptions {
+    let tokens: Vec<&str> = args.map(str::trim).unwrap_or("").split_whitespace().collect();
+    let mut result = LeadingThresholdOptions::default();
+    let mut index = 0;
+    while let Some(&token) = tokens.get(index) {
+        if DEEP_INTERVIEW_BOOLEAN_FLAGS.contains(&token) {
+            let resolution = match token {
+                "--quick" => Some("quick"),
+                "--standard" => Some("standard"),
+                "--deep" => Some("deep"),
+                _ => None,
+            };
+            if let Some(res) = resolution
+                && !result.resolutions.contains(&res)
+            {
+                result.resolutions.push(res);
+            }
+            index += 1;
+            continue;
+        }
+        let (name, inline_val) = match token.split_once('=') {
+            Some((n, v)) if !n.is_empty() => (n, Some(v)),
+            _ => (token, None),
+        };
+        if !DEEP_INTERVIEW_VALUE_FLAGS.contains(&name) {
+            break;
+        }
+        let value = match inline_val {
+            Some(v) => Some(v),
+            None => {
+                index += 1;
+                tokens.get(index).copied()
+            }
+        };
+        if name == "--threshold-source"
+            && let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty())
+        {
+            result.threshold_source = Some(trimmed.to_string());
+        }
+        if name == "--threshold"
+            && let Some(raw) = value
+            && let Some(parsed) = crate::subcmd::config::js_to_number(raw).filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)
+        {
+            result.threshold = Some(parsed);
+        }
+        index += 1;
+    }
+    result
+}
+
+/// 원본 `resolveConfiguredAmbiguityThreshold`: 프로젝트 `.gjc/config.yml` → 사용자 `<agentDir>/config.yml`.
+pub fn resolve_configured_ambiguity_threshold(cwd: &Path, agent_dir: Option<&Path>) -> Option<(f64, String)> {
+    let parse = |v: &Value| v.as_f64().filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0);
+    ralplan_write::resolve_setting_lenient_with_agent_dir(cwd, agent_dir, "gjc.deepInterview.ambiguityThreshold", parse)
+}
+
+/// 원본 `resolveSkillActivationAmbiguityThreshold`:
+/// `--threshold` > 설정 > 단일 해상도 플래그(`--quick`/`--standard`/`--deep`) > `0.05` (`"default"`).
+pub fn resolve_skill_activation_ambiguity_threshold(cwd: &Path, args: Option<&str>, agent_dir: Option<&Path>) -> (f64, String) {
+    let leading = parse_leading_threshold_options(args);
+    if let Some(threshold) = leading.threshold {
+        let source = leading.threshold_source.unwrap_or_else(|| "flag:--threshold".to_string());
+        return (threshold, source);
+    }
+    if let Some(configured) = resolve_configured_ambiguity_threshold(cwd, agent_dir) {
+        return configured;
+    }
+    if let [resolution] = leading.resolutions.as_slice() {
+        return (resolution_threshold(resolution), format!("flag:--{resolution}"));
+    }
+    (DEFAULT_AMBIGUITY_THRESHOLD, "default".to_string())
+}
 
 const TRACE_MAX_RELEVANT_PATHS: usize = 12;
 const TRACE_MAX_PACKAGE_HINTS: usize = 8;
@@ -67,16 +161,13 @@ fn resolve_args(args: &[String], cwd: &Path, env_session: Option<&str>) -> Res<R
             let source = flag_value(args, "--threshold-source").map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| "flag:--threshold".to_string(), str::to_string);
             (t, source)
         }
-        None => {
-            let parse = |v: &Value| v.as_f64().filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0);
-            match ralplan_write::resolve_setting_lenient(cwd, "gjc.deepInterview.ambiguityThreshold", parse) {
-                Some(found) => found,
-                None => match resolution {
-                    Some(r) => (resolution_threshold(r), format!("flag:--{r}")),
-                    None => (DEFAULT_THRESHOLD, "default".to_string()),
-                },
-            }
-        }
+        None => match resolve_configured_ambiguity_threshold(cwd, None) {
+            Some(found) => found,
+            None => match resolution {
+                Some(r) => (resolution_threshold(r), format!("flag:--{r}")),
+                None => (DEFAULT_AMBIGUITY_THRESHOLD, "default".to_string()),
+            },
+        },
     };
     let mut parts: Vec<&str> = Vec::new();
     let mut skip = false;
@@ -85,7 +176,7 @@ fn resolve_args(args: &[String], cwd: &Path, env_session: Option<&str>) -> Res<R
             skip = false;
             continue;
         }
-        if VALUE_FLAGS.contains(&arg.as_str()) {
+        if DEEP_INTERVIEW_VALUE_FLAGS.contains(&arg.as_str()) {
             skip = true;
             continue;
         }
@@ -498,5 +589,50 @@ mod tests {
         let paths: Vec<String> = relevant_paths(&cwd, &["cli".to_string()]).into_iter().map(|(p, _)| p).collect();
         assert_eq!(paths.len(), 2);
         assert!(paths.contains(&"src/cli.ts".to_string()) && paths.contains(&"a/b/c/d/e/f/cli.ts".to_string()));
+    }
+
+    #[test]
+    fn 스킬_활성화_앞쪽_옵션_파서와_우선순위는_8075와_같다() {
+        // 아이디어 본문 안의 플래그는 무시한다.
+        let p = parse_leading_threshold_options(Some("--trace --session-id s1 --threshold=0.22 --threshold-source cli-test build --quick --threshold 0.9"));
+        assert_eq!(p.threshold, Some(0.22));
+        assert_eq!(p.threshold_source.as_deref(), Some("cli-test"));
+        assert!(p.resolutions.is_empty());
+
+        // 충돌 해상도 플래그와 범위 밖 --threshold는 다음 층으로 넘긴다.
+        let t = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(t.path()).unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        let agent_dir = fs::canonicalize(agent.path()).unwrap();
+
+        assert_eq!(resolve_skill_activation_ambiguity_threshold(&cwd, Some("--quick --deep build"), Some(&agent_dir)), (0.05, "default".to_string()));
+        assert_eq!(resolve_skill_activation_ambiguity_threshold(&cwd, Some("--threshold 2 --quick build"), Some(&agent_dir)), (0.6, "flag:--quick".to_string()));
+        assert_eq!(resolve_skill_activation_ambiguity_threshold(&cwd, Some("--standard build"), Some(&agent_dir)), (0.5, "flag:--standard".to_string()));
+        assert_eq!(resolve_skill_activation_ambiguity_threshold(&cwd, Some("--deep build"), Some(&agent_dir)), (0.35, "flag:--deep".to_string()));
+
+        // 사용자 agentDir 설정은 해상도 플래그를 이긴다.
+        let user_cfg = agent_dir.join("config.yml");
+        fs::write(&user_cfg, "gjc:\n  deepInterview:\n    ambiguityThreshold: 0.2\n").unwrap();
+        let (th, src) = resolve_skill_activation_ambiguity_threshold(&cwd, Some("--quick build"), Some(&agent_dir));
+        assert_eq!((th, src), (0.2, fs::canonicalize(&user_cfg).unwrap().display().to_string()));
+
+        // 프로젝트 설정은 사용자 설정을 이긴다.
+        fs::create_dir_all(cwd.join(".gjc")).unwrap();
+        let proj_cfg = cwd.join(".gjc/config.yml");
+        fs::write(&proj_cfg, "gjc:\n  deepInterview:\n    ambiguityThreshold: 0.12\n").unwrap();
+        let (th, src) = resolve_skill_activation_ambiguity_threshold(&cwd, Some("--quick build"), Some(&agent_dir));
+        assert_eq!((th, src), (0.12, fs::canonicalize(&proj_cfg).unwrap().display().to_string()));
+
+        // 명시 --threshold는 프로젝트 설정을 이긴다.
+        assert_eq!(resolve_skill_activation_ambiguity_threshold(&cwd, Some("--threshold 0.3 build"), Some(&agent_dir)), (0.3, "flag:--threshold".to_string()));
+        assert_eq!(
+            resolve_skill_activation_ambiguity_threshold(&cwd, Some("--threshold=0.3 --threshold-source custom-flag build"), Some(&agent_dir)),
+            (0.3, "custom-flag".to_string())
+        );
+
+        // 예약 옵션 이름 확인.
+        assert!(is_reserved_deep_interview_option("threshold"));
+        assert!(is_reserved_deep_interview_option("quick"));
+        assert!(!is_reserved_deep_interview_option("custom-subskill"));
     }
 }

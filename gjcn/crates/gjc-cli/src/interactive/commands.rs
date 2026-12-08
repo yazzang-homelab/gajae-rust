@@ -53,12 +53,16 @@ pub enum Cmd {
     SettingsSelector,
     /// 설정 선택기에서 값이 바뀌었다(실행 중 부수 효과).
     SettingChange { id: String, value: serde_json::Value },
+    /// 설정 선택기에서 생각 수준을 비동기 커밋한다(`#7778` `SettingsSelector::finish_thinking_commit`).
+    SettingThinkingCommit(String),
     /// 선택기에서 고른 생각 수준.
     SetThinking { level: String, persist: bool },
     /// `/resume`: 세션 선택기를 연다.
     SessionSelector,
-    /// 선택기에서 고른 세션을 이어받는다(파일 경로).
-    Resume(String),
+    /// 선택기에서 고른 세션을 이어받는다(파일 경로 + 점유 세션 처리 옵션).
+    Resume { path: String, options: super::pickers::ResumeOptions },
+    /// 여러 이미지 파일 경로를 붙여넣었을 때 첨부 여부를 묻는 확인 대화상자(`1b19bd0d7d`).
+    ConfirmPastedImages { paths: Vec<String>, raw_paste: String },
     /// `/memory`(원본 `handleMemoryCommand`): 인자 문자열.
     Memory(String),
     /// `/tree`: 트리 선택기를 연다.
@@ -291,12 +295,12 @@ impl App {
 pub async fn exec(app: &mut App, rt: &mut Runtime, cmd: Cmd) -> Option<String> {
     match cmd {
         Cmd::Clear => super::cmd_session::clear(app, rt),
-        Cmd::New => super::cmd_session::new_session(app, rt),
+        Cmd::New => super::cmd_session::new_session(app, rt).await,
         Cmd::Progress => super::cmd_info::progress(app, rt),
-        Cmd::Drop => super::cmd_session::drop_session(app, rt),
+        Cmd::Drop => super::cmd_session::drop_session(app, rt).await,
         Cmd::SessionDelete => super::cmd_session::session_delete(app, rt).await,
         Cmd::ForkSelector => app.show_fork_selector(rt),
-        Cmd::Fork(id) => super::cmd_fork::fork(app, rt, &id),
+        Cmd::Fork(id) => super::cmd_fork::fork(app, rt, &id).await,
         Cmd::SessionInfo => super::cmd_session::session_info(app, rt),
         Cmd::Compact(instructions) => return super::cmd_session::compact(app, rt, instructions).await,
         Cmd::Handoff(args) => super::cmd_session::handoff(app, rt, &args).await,
@@ -314,9 +318,11 @@ pub async fn exec(app: &mut App, rt: &mut Runtime, cmd: Cmd) -> Option<String> {
         Cmd::Dump => super::cmd_info::dump(app, rt),
         Cmd::SettingsSelector => super::cmd_settings::open(app, rt),
         Cmd::SettingChange { id, value } => super::cmd_settings::apply(app, rt, &id, &value),
+        Cmd::SettingThinkingCommit(level) => super::cmd_settings::commit_thinking(app, rt, &level),
         Cmd::SetThinking { level, persist } => super::cmd_effort::set_thinking(app, rt, &level, persist),
         Cmd::SessionSelector => app.show_session_selector(rt),
-        Cmd::Resume(path) => super::pickers::resume(app, rt, &path).await,
+        Cmd::Resume { path, options } => super::pickers::resume(app, rt, &path, options).await,
+        Cmd::ConfirmPastedImages { paths, raw_paste } => app.confirm_pasted_images(paths, raw_paste).await,
         Cmd::TreeSelector => app.show_tree_selector(rt),
         Cmd::KeyGated(_) if rt.history().is_empty() => {}
         Cmd::KeyGated("app.session.fork") => app.show_fork_selector(rt),

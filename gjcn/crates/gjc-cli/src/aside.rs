@@ -77,6 +77,28 @@ pub fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// 원본 `windowsPowerShellQuote`: PowerShell 단일 인용 문자열에서 ASCII `'`와
+/// 유니코드 곱슬 따옴표(`U+2018`–`U+201B`)를 모두 두 번 겹쳐 이스케이프한다.
+#[allow(dead_code)]
+pub fn windows_powershell_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".into();
+    }
+    if value.chars().all(|c| c.is_ascii_alphanumeric() || "_./:\\-".contains(c)) {
+        return value.into();
+    }
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('\'');
+    for ch in value.chars() {
+        escaped.push(ch);
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201B}') {
+            escaped.push(ch);
+        }
+    }
+    escaped.push('\'');
+    escaped
+}
+
 /// 원본 `parseAsideArgv`: 따옴표·역슬래시를 셸처럼 풀고, 덜 닫힌 입력은 거절한다.
 pub fn parse_argv(input: &str) -> Result<Vec<String>, &'static str> {
     let mut args = Vec::new();
@@ -312,6 +334,9 @@ mod tests {
         assert_eq!(parse_argv("a\\").unwrap_err(), "unfinished escape");
         assert_eq!(posix_quote("/a/b-c"), "/a/b-c");
         assert_eq!(posix_quote("/a b/it's"), "'/a b/it'\\''s'");
+        assert_eq!(windows_powershell_quote(""), "''");
+        assert_eq!(windows_powershell_quote(r"C:\bin\aside.exe"), r"C:\bin\aside.exe");
+        assert_eq!(windows_powershell_quote("it's \u{2018}a\u{2019} \u{201A}b\u{201B}"), "'it''s \u{2018}\u{2018}a\u{2019}\u{2019} \u{201A}\u{201A}b\u{201B}\u{201B}'");
     }
 
     #[test]

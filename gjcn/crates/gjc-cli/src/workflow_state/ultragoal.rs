@@ -1,11 +1,14 @@
 //! ultragoal 영속 완료 검증(원본 `ultragoal-guard.ts`의 `verifyUltragoalDurableCompletionState`·`validateCompletionReceipt`,
 //! `ultragoal-receipt-freshness.ts`, `ultragoal-runtime.ts`의 계획 정규화·해시). Stop을 풀어도 되는 상태만 `releases_stop`이 참이다.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+
+use super::Store;
 
 /// 원본 `UltragoalGuardState`.
 pub type State = &'static str;
@@ -17,6 +20,12 @@ const MISSING: State = "active_missing_receipt";
 const DIRTY: State = "active_dirty_quality_gate";
 const UNREADABLE: State = "unreadable_fail_closed";
 const TERMINAL_CRITIC_CEILING: usize = 5;
+const CRITIC_VERDICT_EVENT: &str = "critic_verdict";
+const BLOCKER_CLASSIFIED_EVENT: &str = "blocker_classified";
+
+pub const HUMAN_BLOCKED_ASK_RESERVED_EVENT: &str = "human_blocked_ask_reserved";
+pub const HUMAN_BLOCKED_ASK_RELEASED_EVENT: &str = "human_blocked_ask_released";
+pub const HUMAN_BLOCKED_ASK_ANSWERED_EVENT: &str = "human_blocked_ask_answered";
 
 /// Stop을 풀어 주는 상태(`ultragoalDurableCompletionReleasesStop`).
 pub fn releases_stop(state: State) -> bool {
@@ -708,6 +717,600 @@ pub fn diagnose(session_root: &Path) -> (State, String) {
     }
 }
 
+// ───────────────────── 일시정지·질문 허용 가드 & 영속 예약 ─────────────────────
+
+/// 원본 `computeCriticVerdictPlanGeneration`.
+pub(super) fn critic_verdict_plan_generation(plan: &Plan) -> String {
+    let rows: Vec<Value> = required(plan)
+        .into_iter()
+        .map(|g| json!({"id": gid(g), "status": status(g), "updatedAt": g.get("updatedAt").cloned().unwrap_or(Value::Null)}))
+        .collect();
+    hash(&Value::Array(rows))
+}
+
+fn is_clean_pause_critic_verdict(candidate: &Value, plan_generation: &str, classification_event_id: &str) -> bool {
+    str_of(candidate, "event") == Some(CRITIC_VERDICT_EVENT)
+        && str_of(candidate, "terminus") == Some("pause")
+        && str_of(candidate, "verdict") == Some("OKAY")
+        && non_empty(candidate, "evidence").is_some()
+        && candidate.get("blockers").and_then(Value::as_array).is_some_and(Vec::is_empty)
+        && str_of(candidate, "planGeneration") == Some(plan_generation)
+        && str_of(candidate, "classificationEventId") == Some(classification_event_id)
+}
+
+/// 원본 `findCleanPauseCriticVerdict`: 지정한 `classification_event_id` 이후 가장 최근의
+/// 같은 계획 세대 pause 비평 판정이 깨끗한 `OKAY`일 때만 돌려준다.
+pub(super) fn find_clean_pause_critic_verdict<'a>(plan: &Plan, ledger: &'a [Value], classification_event_id: &str) -> Option<&'a Value> {
+    let classification_index = ledger.iter().position(|e| str_of(e, "eventId") == Some(classification_event_id))?;
+    let plan_gen = critic_verdict_plan_generation(plan);
+    let after = ledger.get(classification_index.saturating_add(1)..)?;
+    for event in after.iter().rev() {
+        if str_of(event, "event") != Some(CRITIC_VERDICT_EVENT)
+            || str_of(event, "terminus") != Some("pause")
+            || str_of(event, "planGeneration") != Some(plan_gen.as_str())
+            || str_of(event, "classificationEventId") != Some(classification_event_id)
+        {
+            continue;
+        }
+        return is_clean_pause_critic_verdict(event, &plan_gen, classification_event_id).then_some(event);
+    }
+    None
+}
+
+/// 원본 `latestHumanBlockedAskEvent`.
+pub(crate) fn latest_human_blocked_ask_event<'a>(ledger: &'a [Value], classification_event_id: &str) -> Option<&'a str> {
+    for event in ledger.iter().rev() {
+        if str_of(event, "classificationEventId") != Some(classification_event_id) {
+            continue;
+        }
+        if let Some(ev @ (HUMAN_BLOCKED_ASK_RESERVED_EVENT | HUMAN_BLOCKED_ASK_RELEASED_EVENT | HUMAN_BLOCKED_ASK_ANSWERED_EVENT)) = str_of(event, "event") {
+            return Some(ev);
+        }
+    }
+    None
+}
+
+/// 원본 `isUltragoalHumanBlockedAskSpent`: 예약 시점부터 소진되며 해제(`released`)될 때만 되돌아온다.
+pub(crate) fn is_human_blocked_ask_spent(ledger: &[Value], classification_event_id: &str) -> bool {
+    matches!(latest_human_blocked_ask_event(ledger, classification_event_id), Some(ev) if ev != HUMAN_BLOCKED_ASK_RELEASED_EVENT)
+}
+
+/// 원본 `UltragoalAskAdmission.humanBlockedReceipt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HumanBlockedAskReceipt {
+    pub session_id: String,
+    pub classification_event_id: String,
+}
+
+enum HumanBlockedAskDecision<T> {
+    Write { event: &'static str, result: T },
+    Noop { result: T },
+}
+
+fn append_human_blocked_ask_event<T>(
+    store: &Store,
+    classification_event_id: &str,
+    decide: impl FnOnce(&[Value]) -> HumanBlockedAskDecision<T>,
+) -> Result<T, String> {
+    let (_, _, ledger_path) = super::ug_cli::ultragoal_paths_for(store);
+    let _lock = super::state_lock::hold(&ledger_path)?;
+    let ledger = read_ledger(&ledger_path)?;
+    match decide(&ledger) {
+        HumanBlockedAskDecision::Noop { result } => Ok(result),
+        HumanBlockedAskDecision::Write { event, result } => {
+            let event_id = uuid::Uuid::new_v4().to_string();
+            let mut row = Map::new();
+            row.insert("eventId".into(), json!(event_id));
+            row.insert("event".into(), json!(event));
+            row.insert("classificationEventId".into(), json!(classification_event_id));
+            if let Err(err) = super::ug_cli::append_ledger_for_store(store, row) {
+                // 행을 쓴 뒤 감사·활동 표식 기록이 실패할 수 있다(6138da9691): 장부에 행이 이미 남았으면
+                // 영속 상태와 어긋나지 않도록 경고만 남기고 성공으로 본다.
+                let committed = read_ledger(&ledger_path)
+                    .map(|rows| rows.iter().any(|r| str_of(r, "eventId") == Some(event_id.as_str())))
+                    .unwrap_or(false);
+                if !committed {
+                    return Err(err);
+                }
+                eprintln!("ultragoal-runtime: {event} was written but its append reported a failure: {err}");
+            }
+            Ok(result)
+        }
+    }
+}
+
+/// 원본 `recordUltragoalHumanBlockedAskReserved`: 계획 잠금 → 장부 잠금 순서로 재검증하고 영속 예약한다.
+pub fn record_human_blocked_ask_reserved(
+    store: &Store,
+    classification_event_id: &str,
+    still_admissible: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    let (_, goals_path, _) = super::ug_cli::ultragoal_paths_for(store);
+    let _plan_lock = super::state_lock::hold(&goals_path)?;
+    append_human_blocked_ask_event(store, classification_event_id, |ledger| {
+        if !is_human_blocked_ask_spent(ledger, classification_event_id) && still_admissible() {
+            HumanBlockedAskDecision::Write { event: HUMAN_BLOCKED_ASK_RESERVED_EVENT, result: true }
+        } else {
+            HumanBlockedAskDecision::Noop { result: false }
+        }
+    })
+}
+
+/// 원본 `recordUltragoalHumanBlockedAskReleased`: 답변 없이 끝난 예약을 되돌린다.
+pub fn record_human_blocked_ask_released(store: &Store, classification_event_id: &str) -> Result<(), String> {
+    append_human_blocked_ask_event(store, classification_event_id, |ledger| {
+        if latest_human_blocked_ask_event(ledger, classification_event_id) == Some(HUMAN_BLOCKED_ASK_RESERVED_EVENT) {
+            HumanBlockedAskDecision::Write { event: HUMAN_BLOCKED_ASK_RELEASED_EVENT, result: () }
+        } else {
+            HumanBlockedAskDecision::Noop { result: () }
+        }
+    })
+}
+
+/// 원본 `recordUltragoalHumanBlockedAskAnswered`: 예약된 질문이 사용자 답변을 받았음을 기록한다.
+pub fn record_human_blocked_ask_answered(store: &Store, classification_event_id: &str) -> Result<(), String> {
+    append_human_blocked_ask_event(store, classification_event_id, |ledger| {
+        if latest_human_blocked_ask_event(ledger, classification_event_id) == Some(HUMAN_BLOCKED_ASK_ANSWERED_EVENT) {
+            HumanBlockedAskDecision::Noop { result: () }
+        } else {
+            HumanBlockedAskDecision::Write { event: HUMAN_BLOCKED_ASK_ANSWERED_EVENT, result: () }
+        }
+    })
+}
+
+/// 원본 `UltragoalAskBlockDiagnostic`.
+#[derive(Clone, Debug)]
+pub struct AskBlockDiagnostic {
+    pub active: bool,
+    pub reason: String,
+    pub source: &'static str,
+    pub message: String,
+}
+
+impl AskBlockDiagnostic {
+    fn active(reason: impl Into<String>, source: &'static str) -> Self {
+        let reason = reason.into();
+        let message = format!("{reason} Use `gjc ultragoal record-review-blockers` instead of asking the user.");
+        Self { active: true, reason, source, message }
+    }
+
+    fn inactive(reason: impl Into<String>, source: &'static str) -> Self {
+        let reason = reason.into();
+        let message = reason.clone();
+        Self { active: false, reason, source, message }
+    }
+}
+
+fn read_plan_file(goals_path: &Path) -> Result<Option<Plan>, String> {
+    let text = match fs::read_to_string(goals_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let raw: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    normalize_plan(&raw).map(Some)
+}
+
+/// 원본 `isUltragoalAskBlocked`: 세션의 영속 ultragoal 상태가 활성(미완료·불완전·읽기 실패)인지 진단한다.
+pub fn is_ask_blocked(store: &Store) -> AskBlockDiagnostic {
+    if store.session_id.trim().is_empty() {
+        return AskBlockDiagnostic::inactive("No active GJC session resolved; ultragoal is inactive.", "absent");
+    }
+    let (dir, goals_path, ledger_path) = super::ug_cli::ultragoal_paths_for(store);
+    match fs::metadata(&dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return AskBlockDiagnostic::inactive("No durable .gjc/ultragoal state exists.", "absent");
+        }
+        Err(e) => {
+            return AskBlockDiagnostic::active(format!("Durable .gjc/ultragoal state is present but unreadable: {e}"), "durable_state_unreadable");
+        }
+    }
+    let plan = match read_plan_file(&goals_path) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return AskBlockDiagnostic::active("Durable .gjc/ultragoal state exists but goals.json is missing or empty.", "durable_state_unreadable");
+        }
+        Err(e) => {
+            return AskBlockDiagnostic::active(format!("Unable to read durable Ultragoal state: {e}"), "durable_state_unreadable");
+        }
+    };
+    let ledger = match read_ledger(&ledger_path) {
+        Ok(l) => l,
+        Err(e) => {
+            return AskBlockDiagnostic::active(format!("Unable to read durable Ultragoal state: {e}"), "durable_state_unreadable");
+        }
+    };
+    let review_blocked: Vec<&str> = plan.goals.iter().filter(|g| status(g) == "review_blocked").map(gid).collect();
+    if !review_blocked.is_empty() {
+        return AskBlockDiagnostic::active(format!("Ultragoal has recorded review blockers: {}.", review_blocked.join(", ")), "goals_json");
+    }
+    let incomplete: Vec<&str> = required(&plan).into_iter().filter(|g| status(g) != "complete").map(gid).collect();
+    if !incomplete.is_empty() {
+        return AskBlockDiagnostic::active(format!("Ultragoal has incomplete required goals: {}.", incomplete.join(", ")), "goals_json");
+    }
+    let Some(final_goal) = final_aggregate_goal(&plan, &ledger) else {
+        return AskBlockDiagnostic::active("Ultragoal aggregate completion is missing a final aggregate receipt.", "durable_state");
+    };
+    let verified_state = validate_receipt(&plan, &ledger, final_goal, "final-aggregate");
+    if verified_state == VERIFIED {
+        return AskBlockDiagnostic::inactive("Ultragoal run is verified complete.", "durable_state");
+    }
+    let (diag_state, diag_message) = validate_receipt_diag(&plan, &ledger, final_goal, "final-aggregate");
+    let message = if diag_state == VERIFIED { format!("Ultragoal {} final aggregate receipt is not verified.", gid(final_goal)) } else { diag_message };
+    let source = if verified_state == DIRTY { "ledger" } else { "durable_state" };
+    AskBlockDiagnostic::active(message, source)
+}
+
+/// 원본 `UltragoalPauseBlockDiagnostic`.
+#[derive(Clone, Debug)]
+pub struct PauseBlockDiagnostic {
+    pub blocked: bool,
+    #[allow(dead_code)]
+    pub reason: String,
+    pub classification_event_id: Option<String>,
+    pub ask_spent: bool,
+}
+
+/// 원본 `isUltragoalPauseBlocked`: 활성 실행에서 `human_blocked` + 신선한 clean pause 비평 판정이 있는지 검사한다.
+pub fn is_pause_blocked(store: &Store) -> PauseBlockDiagnostic {
+    let ask = is_ask_blocked(store);
+    if ask.source == "durable_state_unreadable" {
+        return PauseBlockDiagnostic {
+            blocked: true,
+            reason: format!("Unable to verify current durable Ultragoal state for pause: {}", ask.reason),
+            classification_event_id: None,
+            ask_spent: false,
+        };
+    }
+    if !ask.active {
+        return PauseBlockDiagnostic {
+            blocked: false,
+            reason: "No active Ultragoal run.".into(),
+            classification_event_id: None,
+            ask_spent: false,
+        };
+    }
+    let (_, goals_path, ledger_path) = super::ug_cli::ultragoal_paths_for(store);
+    let ledger = match read_ledger(&ledger_path) {
+        Ok(l) => l,
+        Err(e) => {
+            return PauseBlockDiagnostic {
+                blocked: true,
+                reason: format!("Unable to read durable Ultragoal ledger: {e}"),
+                classification_event_id: None,
+                ask_spent: false,
+            };
+        }
+    };
+    if critic_ceiling_reached(&ledger) && !critic_overridden(&ledger) {
+        return PauseBlockDiagnostic {
+            blocked: true,
+            reason: "The Ultragoal run hit the terminal-critic ceiling; requires human/leader `gjc ultragoal record-critic-gate-override` before further terminal attempts.".into(),
+            classification_event_id: None,
+            ask_spent: false,
+        };
+    }
+    let classification = ledger.iter().rev().find(|e| str_of(e, "event") == Some(BLOCKER_CLASSIFIED_EVENT));
+    let Some(classification) = classification.filter(|c| str_of(c, "classification") == Some("human_blocked")) else {
+        return PauseBlockDiagnostic {
+            blocked: true,
+            reason: "An Ultragoal run is active. Pausing requires the latest blocker_classified event to be human_blocked, followed by a bound clean pause terminal critic verdict.".into(),
+            classification_event_id: None,
+            ask_spent: false,
+        };
+    };
+    let Some(event_id) = non_empty(classification, "eventId") else {
+        return PauseBlockDiagnostic {
+            blocked: true,
+            reason: "Pausing requires a later fresh clean pause terminal critic OKAY verdict bound to the latest human_blocked blocker_classified event; a REJECT/ITERATE/stale/missing verdict blocks the pause and the run must keep executing.".into(),
+            classification_event_id: None,
+            ask_spent: false,
+        };
+    };
+    let plan = match read_plan_file(&goals_path) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return PauseBlockDiagnostic {
+                blocked: true,
+                reason: "Unable to read durable Ultragoal plan for pause critic verdict.".into(),
+                classification_event_id: None,
+                ask_spent: false,
+            };
+        }
+        Err(e) => {
+            return PauseBlockDiagnostic {
+                blocked: true,
+                reason: format!("Unable to read durable Ultragoal plan for pause critic verdict: {e}"),
+                classification_event_id: None,
+                ask_spent: false,
+            };
+        }
+    };
+    if find_clean_pause_critic_verdict(&plan, &ledger, &event_id).is_none() {
+        return PauseBlockDiagnostic {
+            blocked: true,
+            reason: "Pausing requires a later fresh clean pause terminal critic OKAY verdict bound to the latest human_blocked blocker_classified event; a REJECT/ITERATE/stale/missing verdict blocks the pause and the run must keep executing.".into(),
+            classification_event_id: None,
+            ask_spent: false,
+        };
+    }
+    let ask_spent = is_human_blocked_ask_spent(&ledger, &event_id);
+    PauseBlockDiagnostic {
+        blocked: false,
+        reason: "Latest blocker_classified event is human_blocked with a later fresh clean bound pause terminal critic verdict.".into(),
+        classification_event_id: Some(event_id),
+        ask_spent,
+    }
+}
+
+/// 원본 `isHumanBlockedAskReceiptCurrent`: 잠금 안에서 현재 유효하고 미사용인 영수증인지 재확인한다.
+pub fn is_human_blocked_ask_receipt_current(store: &Store, classification_event_id: &str) -> bool {
+    let pause = is_pause_blocked(store);
+    !pause.blocked && !pause.ask_spent && pause.classification_event_id.as_deref() == Some(classification_event_id)
+}
+
+// ───────────────────── ralplan 현재 final 검증(issue #6578) ─────────────────────
+
+/// 원본 `RalplanCurrentFinalDescriptor`.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct RalplanCurrentFinalDescriptor {
+    pub run_id: String,
+    pub final_path: PathBuf,
+    pub final_sha256: String,
+    pub planner_sha256: String,
+    pub reviewer_sha256: BTreeMap<String, String>,
+    pub session_id: String,
+}
+
+/// 원본 `selectsRalplanApprovalGate`.
+pub fn selects_ralplan_approval_gate(pending_questions: &Value) -> bool {
+    pending_questions
+        .get("questions")
+        .and_then(Value::as_array)
+        .is_some_and(|questions| {
+            questions.iter().any(|q| {
+                let Some(gate) = q.get("workflowGate").and_then(Value::as_object) else { return false };
+                gate.get("stage").and_then(Value::as_str) == Some("ralplan") && gate.get("kind").and_then(Value::as_str) == Some("approval")
+            })
+        })
+}
+
+struct RalplanIndexRow {
+    stage: String,
+    stage_n: u64,
+    path: String,
+    sha256: String,
+}
+
+fn parse_ralplan_index_row(line: &str) -> Option<RalplanIndexRow> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(trimmed).ok()?;
+    let rec = parsed.as_object()?;
+    let stage = rec.get("stage").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+    let stage_n_f = rec.get("stage_n").and_then(Value::as_f64)?;
+    if !stage_n_f.is_finite() || stage_n_f.fract() != 0.0 || stage_n_f < 1.0 {
+        return None;
+    }
+    let stage_n = stage_n_f as u64;
+    let path = rec.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+    let sha = rec.get("sha256").and_then(Value::as_str)?;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(RalplanIndexRow { stage, stage_n, path, sha256: sha.to_lowercase() })
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 원본 `resolveRalplanCurrentFinal`: ralplan 최종 승인 질문이 ultragoal 질문 가드를 통과할
+/// 실제 디스크 증거(상태·autoHandoff=off·index.jsonl·planner/revision + architect/critic + 모든 산출물 sha256)를 검증한다.
+pub fn resolve_ralplan_current_final(store: &Store, agent_dir: Option<&Path>) -> Result<RalplanCurrentFinalDescriptor, String> {
+    let session_id = store.session_id.trim();
+    if session_id.is_empty() {
+        return Err("no caller session id".into());
+    }
+    let state_path = store.mode_path("ralplan");
+    let state_text = match fs::read_to_string(&state_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("no ralplan run state at {}", state_path.display())),
+        Err(_) => return Err(format!("failed to read ralplan run state at {}", state_path.display())),
+    };
+    let parsed_state: Value = serde_json::from_str(&state_text).map_err(|_| format!("ralplan run state at {} is not valid JSON", state_path.display()))?;
+    let Some(record) = parsed_state.as_object() else {
+        return Err(format!("ralplan run state at {} is not an object", state_path.display()));
+    };
+    let run_id = record.get("run_id").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let phase = record.get("current_phase").and_then(Value::as_str).map(|s| s.trim().to_lowercase()).unwrap_or_default();
+    if run_id.is_empty() {
+        return Err(format!("ralplan run state at {} has no run_id", state_path.display()));
+    }
+    if phase != "final" && phase != "handoff" {
+        return Err(format!("ralplan run {run_id} is in phase \"{phase}\", not final"));
+    }
+    let auto_handoff = super::ralplan_write::resolve_auto_handoff_for_session(&store.cwd, agent_dir, false).map_err(|f| f.message)?;
+    let effective_target = auto_handoff.get("effectiveTarget").and_then(Value::as_str).unwrap_or("off");
+    if effective_target != "off" {
+        return Err(format!("ralplan autoHandoff is \"{effective_target}\"; a current final is only approvable while handoff is off"));
+    }
+    let plans_dir = store.state_dir().parent().map(|p| p.join("plans")).unwrap_or_default();
+    let run_dir = super::ralplan::normalize(&plans_dir.join("ralplan").join(run_id));
+    let index_path = run_dir.join("index.jsonl");
+    let index_text = match fs::read_to_string(&index_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("no ralplan index at {}", index_path.display())),
+        Err(_) => return Err(format!("failed to read ralplan index at {}", index_path.display())),
+    };
+    let mut rows = Vec::new();
+    for line in index_text.split('\n') {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(row) = parse_ralplan_index_row(line) else {
+            return Err(format!("malformed ralplan index row in {}", index_path.display()));
+        };
+        rows.push(row);
+    }
+    let Some(final_row) = rows.last() else {
+        return Err(format!("ralplan index {} is empty", index_path.display()));
+    };
+    let final_index = rows.len() - 1;
+    if final_row.stage != "final" {
+        return Err(format!("the newest ralplan stage is \"{}\", not \"final\"", final_row.stage));
+    }
+    for row in &rows {
+        if row.stage_n > final_row.stage_n {
+            return Err(format!("the ralplan index has a stage newer than the final (stage_n {})", row.stage_n));
+        }
+    }
+    let opener_index = rows.get(..final_index).and_then(|before| before.iter().rposition(|r| matches!(r.stage.as_str(), "planner" | "revision")));
+    let Some(opener_index) = opener_index else {
+        return Err("the final has no planner or revision stage before it".into());
+    };
+    let Some(opener) = rows.get(opener_index) else {
+        return Err("the final has no planner or revision stage before it".into());
+    };
+    let mut reviewers = BTreeMap::new();
+    let between = rows.get(opener_index + 1..final_index).unwrap_or(&[]);
+    for lane in ["architect", "critic"] {
+        let Some(lane_row) = between.iter().rev().find(|r| r.stage == lane) else {
+            return Err(format!("no {lane} verdict between the {} stage and the final; the final is not reviewed", opener.stage));
+        };
+        reviewers.insert(lane.to_string(), lane_row.sha256.clone());
+    }
+    let real_run_dir = fs::canonicalize(&run_dir).unwrap_or_else(|_| run_dir.clone());
+    for row in &rows {
+        let candidate = Path::new(&row.path);
+        let resolved = if candidate.is_absolute() { super::ralplan::normalize(candidate) } else { super::ralplan::normalize(&store.cwd.join(candidate)) };
+        let inside_lexical = resolved.strip_prefix(&run_dir).is_ok();
+        let real_check = fs::canonicalize(&resolved).ok();
+        let outside = match &real_check {
+            Some(real) => real.strip_prefix(&real_run_dir).is_err(),
+            None => !inside_lexical,
+        };
+        if outside {
+            return Err(format!("ralplan stage artifact {} is outside {}", row.path, run_dir.display()));
+        }
+        let bytes = match fs::read(&resolved) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("ralplan stage artifact {} is missing", row.path)),
+            Err(_) => return Err(format!("cannot read ralplan stage artifact {}", row.path)),
+        };
+        let actual = sha256_bytes_hex(&bytes);
+        if actual != row.sha256 {
+            let base = Path::new(&row.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| row.path.clone());
+            return Err(format!("ralplan stage artifact {base} does not match its recorded hash"));
+        }
+    }
+    let final_candidate = Path::new(&final_row.path);
+    let final_path = if final_candidate.is_absolute() { super::ralplan::normalize(final_candidate) } else { super::ralplan::normalize(&store.cwd.join(final_candidate)) };
+    Ok(RalplanCurrentFinalDescriptor {
+        run_id: run_id.to_string(),
+        final_path,
+        final_sha256: final_row.sha256.clone(),
+        planner_sha256: opener.sha256.clone(),
+        reviewer_sha256: reviewers,
+        session_id: session_id.to_string(),
+    })
+}
+
+// ───────────────────── try-harder 넛지 & assert_ask_allowed ─────────────────────
+
+/// 원본 `formatUltragoalNudgeMessage`.
+pub fn format_nudge_message(surface: &str, attempt: u64, budget: u64, goal_id: &str) -> String {
+    let (label, reason) = match surface {
+        "pause" => ("pausing the goal", "an active story still has resolvable work"),
+        "drop" => ("dropping the run", "the aggregate run still has unfinished stories"),
+        "premature_complete" => ("finishing the story early", "story verification is not yet satisfied"),
+        _ => ("asking the user", "the decision can be resolved as durable story work"),
+    };
+    [
+        format!("Ultragoal try-harder nudge ({attempt}/{budget}) for {goal_id}: {label} was refused before the normal gate."),
+        "Resolving this is part of the goal, not a reason to stop. Try a different approach first: inspect the failure, run a focused test or replay, find local credentials/config if access is the blocker, split the obstacle with `gjc ultragoal steer --kind add_subgoal`, delegate an executor, or record concrete review blockers.".to_string(),
+        format!("Reason: {reason}."),
+    ]
+    .join("\n")
+}
+
+/// 원본 `consumeUltragoalAskNudge`.
+pub fn consume_ask_nudge(store: &Store, agent_dir: Option<&Path>) -> Option<String> {
+    if store.session_id.trim().is_empty() {
+        return None;
+    }
+    let (_, goals_path, _) = super::ug_cli::ultragoal_paths_for(store);
+    let plan = read_plan_file(&goals_path).ok()??;
+    let excluded = super::ug_cli::read_fence_goal_ids_for_store(store).unwrap_or_default();
+    let (goal_id, target_kind) = super::ug_cli::nudge_target_with_exclusions(&plan, None, &excluded)?;
+    let budget = super::ug_cli::nudge_budget_for(&store.cwd, agent_dir);
+    let outcome = super::ug_cli::record_nudge_if_budget_remaining(
+        store,
+        &goal_id,
+        target_kind,
+        "ask",
+        budget,
+        "the decision can be resolved as durable story work",
+        None,
+    )
+    .ok()??;
+    Some(format_nudge_message("ask", outcome.0, outcome.1, &outcome.2))
+}
+
+/// 원본 `formatUltragoalAskBlockMessage`.
+pub fn format_ask_block_message(diagnostic: &AskBlockDiagnostic) -> String {
+    [
+        diagnostic.message.clone(),
+        format!("Ultragoal ask guard blocked ask (source: {}; reason: {}).", diagnostic.source, diagnostic.reason),
+        "Use `gjc ultragoal record-review-blockers` to record the blocker instead of asking the user.".to_string(),
+    ]
+    .join("\n")
+}
+
+/// 원본 `assertUltragoalAskAllowed`: 질문이 허용되면 `Ok(None)` 또는 인간 차단 영수증 `Ok(Some(receipt))`,
+/// 차단되면 넛지 또는 차단 오류 문구를 돌려준다.
+pub fn assert_ask_allowed(store: &Store, agent_dir: Option<&Path>, pending_questions: &Value) -> Result<Option<HumanBlockedAskReceipt>, String> {
+    if store.session_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let diagnostic = is_ask_blocked(store);
+    if !diagnostic.active {
+        return Ok(None);
+    }
+    if selects_ralplan_approval_gate(pending_questions) {
+        return match resolve_ralplan_current_final(store, agent_dir) {
+            Ok(_) => Ok(None),
+            Err(reason) => Err(format!("Ultragoal ask guard refused the ralplan execution approval: {reason}")),
+        };
+    }
+    if diagnostic.source != "durable_state_unreadable" {
+        let pause = is_pause_blocked(store);
+        if !pause.blocked {
+            let Some(classification_event_id) = pause.classification_event_id else {
+                return Ok(None);
+            };
+            if !pause.ask_spent {
+                let single_question = pending_questions.get("questions").and_then(Value::as_array).is_some_and(|q| q.len() == 1);
+                if !single_question {
+                    return Err("Ultragoal ask guard: a verified human-only blocker admits exactly one question. Ask the single question that states what the user must provide.".into());
+                }
+                return Ok(Some(HumanBlockedAskReceipt { session_id: store.session_id.clone(), classification_event_id }));
+            }
+        }
+    }
+    if let Some(nudge) = consume_ask_nudge(store, agent_dir) {
+        return Err(nudge);
+    }
+    Err(format_ask_block_message(&diagnostic))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,5 +1446,212 @@ mod tests {
     fn 해시는_키_순서와_무관하다() {
         assert_eq!(hash(&json!({"b": 1, "a": [{"d": 1, "c": 2}]})), hash(&json!({"a": [{"c": 2, "d": 1}], "b": 1})));
         assert_ne!(hash(&json!({"a": 1})), hash(&json!({"a": 2})));
+    }
+
+    fn setup_active_ultragoal(cwd: &Path, session: &str) -> Store {
+        let store = Store::new(cwd, session);
+        let (dir, goals_path, ledger_path) = super::super::ug_cli::ultragoal_paths_for(&store);
+        fs::create_dir_all(&dir).unwrap();
+        let plan = json!({
+            "version": 1,
+            "brief": "ship feature",
+            "gjcGoalMode": "aggregate",
+            "gjcObjective": super::super::DEFAULT_ULTRAGOAL_OBJECTIVE,
+            "goals": [{"id": "G001", "title": "t", "objective": "ship", "status": "active", "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:05:00.000Z"}],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:05:00.000Z",
+        });
+        fs::write(&goals_path, plan.to_string()).unwrap();
+        fs::write(&ledger_path, "").unwrap();
+        store
+    }
+
+    fn record_verified_human_blocked(store: &Store) -> String {
+        let out = super::super::ug_cli::run(
+            &["classify-blocker", "--classification", "human_blocked", "--evidence", "needs prod API token", "--json"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+            &store.cwd,
+            Some(&store.session_id),
+        )
+        .unwrap();
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let parsed: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+        let event_id = parsed["event_id"].as_str().unwrap().to_string();
+        let verdict = super::super::ug_cli::run(
+            &[
+                "record-critic-verdict",
+                "--terminus",
+                "pause",
+                "--classification-event-id",
+                &event_id,
+                "--verdict",
+                "OKAY",
+                "--evidence",
+                "verified human-only blocker",
+                "--json",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+            &store.cwd,
+            Some(&store.session_id),
+        )
+        .unwrap();
+        assert_eq!(verdict.code, 0, "{}", verdict.stderr);
+        event_id
+    }
+
+    #[test]
+    fn 활성_ultragoal은_넛지_예산_소진_뒤_차단_문구를_돌려준다() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(t.path()).unwrap();
+        fs::create_dir_all(cwd.join(".gjc")).unwrap();
+        fs::write(cwd.join(".gjc/config.yml"), "gjc:\n  ultragoal:\n    nudgeBudget: 2\n").unwrap();
+        let store = setup_active_ultragoal(&cwd, "s-nudge");
+        let q = json!({"questions": [{"id": "q1", "question": "Proceed?", "options": [{"label": "Yes"}]}]});
+        let e1 = assert_ask_allowed(&store, None, &q).unwrap_err();
+        assert!(e1.contains("Ultragoal try-harder nudge (1/2) for G001"), "{e1}");
+        assert!(!e1.to_lowercase().contains("complete"), "nudge must avoid bypass keywords: {e1}");
+        let e2 = assert_ask_allowed(&store, None, &q).unwrap_err();
+        assert!(e2.contains("Ultragoal try-harder nudge (2/2) for G001"), "{e2}");
+        let e3 = assert_ask_allowed(&store, None, &q).unwrap_err();
+        assert!(e3.contains("Ultragoal ask guard blocked ask (source: goals_json"), "{e3}");
+    }
+
+    #[test]
+    fn 검증된_인간차단_영수증은_단일_질문만_허용하고_계획변경이나_새분류로_무효화된다() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(t.path()).unwrap();
+        let store = setup_active_ultragoal(&cwd, "s-hb");
+        let event_id = record_verified_human_blocked(&store);
+
+        let one_q = json!({"questions": [{"id": "q1", "question": "Token?", "options": [{"label": "Provided"}]}]});
+        let two_q = json!({"questions": [
+            {"id": "q1", "question": "A?", "options": [{"label": "1"}]},
+            {"id": "q2", "question": "B?", "options": [{"label": "2"}]},
+        ]});
+
+        // 단일 질문은 영수증 반환, 복수 질문은 거절.
+        let receipt = assert_ask_allowed(&store, None, &one_q).unwrap().expect("human blocked receipt");
+        assert_eq!(receipt.classification_event_id, event_id);
+        assert!(assert_ask_allowed(&store, None, &two_q).unwrap_err().contains("admits exactly one question"));
+
+        // 다른 세션의 영수증은 이 세션의 질문을 허용하지 않는다.
+        let other = setup_active_ultragoal(&cwd, "s-other");
+        assert!(is_pause_blocked(&other).blocked);
+
+        // 영속 예약 → 소진 → 해제 → 재사용 → 답변 → 영구 소진.
+        assert!(record_human_blocked_ask_reserved(&store, &event_id, || is_human_blocked_ask_receipt_current(&store, &event_id)).unwrap());
+        assert!(!is_human_blocked_ask_receipt_current(&store, &event_id));
+        assert!(!record_human_blocked_ask_reserved(&store, &event_id, || is_human_blocked_ask_receipt_current(&store, &event_id)).unwrap());
+        record_human_blocked_ask_released(&store, &event_id).unwrap();
+        assert!(is_human_blocked_ask_receipt_current(&store, &event_id));
+        assert!(record_human_blocked_ask_reserved(&store, &event_id, || is_human_blocked_ask_receipt_current(&store, &event_id)).unwrap());
+        record_human_blocked_ask_answered(&store, &event_id).unwrap();
+        assert!(is_pause_blocked(&store).ask_spent);
+        assert!(assert_ask_allowed(&store, None, &one_q).is_err(), "spent receipt must fall through to nudge/block");
+
+        // 새 human_blocked + pause OKAY는 새 허용을 열지만, 계획 updatedAt 변경 시 즉시 만료된다.
+        let event_id2 = record_verified_human_blocked(&store);
+        assert!(is_human_blocked_ask_receipt_current(&store, &event_id2));
+        let (_, goals_path, _) = super::super::ug_cli::ultragoal_paths_for(&store);
+        let mut plan: Value = serde_json::from_str(&fs::read_to_string(&goals_path).unwrap()).unwrap();
+        plan["goals"][0]["updatedAt"] = json!("2026-01-02T00:00:00.000Z");
+        fs::write(&goals_path, plan.to_string()).unwrap();
+        assert!(!is_human_blocked_ask_receipt_current(&store, &event_id2));
+        assert!(is_pause_blocked(&store).blocked);
+    }
+
+    #[test]
+    fn 활동표식_쓰기_실패는_분류명령을_실패시키지만_커밋된_인간차단_예약은_복구한다() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(t.path()).unwrap();
+        let store = setup_active_ultragoal(&cwd, "s-marker");
+        let event_id = record_verified_human_blocked(&store);
+
+        // `.session-activity.json`을 디렉터리로 만들어 활동 표식 쓰기를 실패시킨다(6138da9691).
+        let activity = store.state_dir().parent().unwrap().join(".session-activity.json");
+        let _ = fs::remove_file(&activity);
+        fs::create_dir_all(&activity).unwrap();
+
+        // 일반 상태 명령(`classify-blocker`)은 활동 표식 실패를 오류로 전파한다.
+        let classify = super::super::ug_cli::run(
+            &["classify-blocker", "--classification", "resolvable", "--evidence", "test"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>(),
+            &cwd,
+            Some("s-marker"),
+        )
+        .unwrap();
+        assert_ne!(classify.code, 0, "state command must propagate activity marker write failure");
+
+        // 방금 실패한 classify-blocker의 행이 장부에 들어가 최신 분류가 resolvable이 되었으므로,
+        // 새 세션을 하나 더 만들어 예약/해제/답변 복구를 깔끔히 검증한다.
+        let store2 = setup_active_ultragoal(&cwd, "s-marker-2");
+        let ev2 = record_verified_human_blocked(&store2);
+        let activity2 = store2.state_dir().parent().unwrap().join(".session-activity.json");
+        let _ = fs::remove_file(&activity2);
+        fs::create_dir_all(&activity2).unwrap();
+
+        assert!(
+            record_human_blocked_ask_reserved(&store2, &ev2, || is_human_blocked_ask_receipt_current(&store2, &ev2)).unwrap(),
+            "committed reservation row must succeed via eventId read-back despite activity marker failure"
+        );
+        record_human_blocked_ask_released(&store2, &ev2).unwrap();
+        assert!(is_human_blocked_ask_receipt_current(&store2, &ev2));
+        let _ = event_id;
+    }
+
+    #[test]
+    fn ralplan_현재_final_승인_질문은_디스크_증거가_완전할_때만_가드를_통과한다() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(t.path()).unwrap();
+        let store = setup_active_ultragoal(&cwd, "s-rp");
+        let approval_q = json!({"questions": [{"id": "q1", "question": "Approve plan?", "options": [{"label": "Approve"}], "workflowGate": {"stage": "ralplan", "kind": "approval"}}]});
+
+        // ralplan 상태가 없으면 거절.
+        assert!(assert_ask_allowed(&store, None, &approval_q).unwrap_err().contains("refused the ralplan execution approval"));
+
+        // ralplan 실행 상태 + planner/architect/critic/final 원장과 실제 파일 작성.
+        let run_dir = store.state_dir().parent().unwrap().join("plans/ralplan/run-1");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::create_dir_all(store.state_dir()).unwrap();
+        fs::write(store.mode_path("ralplan"), json!({"run_id": "run-1", "current_phase": "final", "active": true}).to_string()).unwrap();
+
+        let write_stage = |name: &str, stage: &str, stage_n: u64, body: &str| {
+            let p = run_dir.join(name);
+            fs::write(&p, body).unwrap();
+            json!({"stage": stage, "stage_n": stage_n, "path": p.display().to_string(), "sha256": sha256_bytes_hex(body.as_bytes())}).to_string()
+        };
+        let lines = [
+            write_stage("stage-01-planner.md", "planner", 1, "plan v1"),
+            write_stage("stage-02-architect.md", "architect", 2, "arch clear"),
+            write_stage("stage-03-critic.md", "critic", 3, "critic okay"),
+            write_stage("stage-04-final.md", "final", 4, "final plan"),
+        ];
+        fs::write(run_dir.join("index.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+
+        // 완전한 증거 + autoHandoff=off → 허용 및 기술자 검증.
+        let desc = resolve_ralplan_current_final(&store, None).unwrap();
+        assert_eq!(desc.run_id, "run-1");
+        assert_eq!(desc.session_id, "s-rp");
+        assert_eq!(desc.final_sha256, sha256_bytes_hex(b"final plan"));
+        assert_eq!(desc.planner_sha256, sha256_bytes_hex(b"plan v1"));
+        assert_eq!(desc.reviewer_sha256.get("architect").map(String::as_str), Some(sha256_bytes_hex(b"arch clear").as_str()));
+        assert_eq!(desc.reviewer_sha256.get("critic").map(String::as_str), Some(sha256_bytes_hex(b"critic okay").as_str()));
+        assert!(assert_ask_allowed(&store, None, &approval_q).unwrap().is_none());
+
+        // autoHandoff=ultragoal 설정 시 거절.
+        fs::create_dir_all(cwd.join(".gjc")).unwrap();
+        fs::write(cwd.join(".gjc/config.yml"), "gjc:\n  ralplan:\n    autoHandoff: ultragoal\n").unwrap();
+        assert!(assert_ask_allowed(&store, None, &approval_q).unwrap_err().contains("autoHandoff is \"ultragoal\""));
+
+        // autoHandoff=off 복구 뒤 final 파일 변조 시 해시 불일치 거절.
+        fs::write(cwd.join(".gjc/config.yml"), "gjc:\n  ralplan:\n    autoHandoff: off\n").unwrap();
+        fs::write(run_dir.join("stage-04-final.md"), "tampered").unwrap();
+        assert!(assert_ask_allowed(&store, None, &approval_q).unwrap_err().contains("does not match its recorded hash"));
     }
 }

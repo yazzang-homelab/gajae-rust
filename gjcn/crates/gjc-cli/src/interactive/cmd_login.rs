@@ -28,8 +28,8 @@ use super::oauth_selector::{Mode, OAuthSelector, ValidationMailbox};
 use super::selector::SelectorEvent;
 use crate::oauth_login::{self, LoginUi, MANUAL_CODE_PROVIDERS, Paste, PROVIDERS};
 
-/// 원본 `CALLBACK_SERVER_PROVIDERS`: 붙여넣기 입력을 함께 받는 공급자.
-const CALLBACK_SERVER_PROVIDERS: [&str; 7] = ["anthropic", "openai-codex", "gitlab-duo", "google-gemini-cli", "google-antigravity", "xai", "grok-build"];
+/// 원본 `CALLBACK_SERVER_PROVIDERS`: 붙여넣기 입력을 함께 받는 공급자(`#8197`: google-gemini-cli·google-antigravity 제거).
+const CALLBACK_SERVER_PROVIDERS: [&str; 5] = ["anthropic", "openai-codex", "gitlab-duo", "xai", "grok-build"];
 const MANUAL_LOGIN_TIP: &str = "Tip: You can complete pairing with /login <redirect URL>.";
 const MANUAL_CODE_LOGIN_TIP: &str = "Tip: You can complete pairing with /login <code>.";
 /// 원본 selector-controller 2696~2699: 복사 키가 있으면 키와 함께, 없으면 명령 팔레트만 안내한다.
@@ -209,7 +209,7 @@ async fn show(app: &mut App, mode: Mode, provider: Option<String>, manual_code: 
             return open_accounts(app, mode, &selected, inventory);
         }
         if mode == Mode::Login {
-            return login(app, &selected, manual_code).await;
+            return login(app, &selected, manual_code, None).await;
         }
         return logout(app, &selected, None);
     }
@@ -284,19 +284,19 @@ async fn picked(app: &mut App, mode: Mode, provider: Option<String>, value: &str
         oauth_refresh_pin(&provider, None);
         app.shared.chat.borrow_mut().show_status(&format!("Using AUTO (ranked) OAuth accounts for {provider}."));
     } else if value == "add" {
-        login(app, &provider, false).await;
+        login(app, &provider, false, None).await;
     } else if let Some(id) = value.strip_prefix("a:").and_then(|v| v.parse::<i64>().ok()) {
         oauth_refresh_pin(&provider, Some(id));
         app.shared.chat.borrow_mut().show_status(&format!("Pinned OAuth account for {provider} to this session."));
     } else if let Some(id) = value.strip_prefix("relogin:").and_then(|v| v.parse::<i64>().ok()) {
-        let Ok(db) = db(app) else { return };
-        let target = db.list_all(&provider).ok().and_then(|rows| rows.into_iter().find(|r| r.id == id)).map(|r| (r.id, r.revision));
-        if let Some(t) = target
-            && !matches!(db.remove_hard(storage_provider(&provider), &[t]), Ok(Some(_)))
-        {
-            return app.shared.chat.borrow_mut().show_error("Failed to clear disabled credential. Retry or re-login manually.");
-        }
-        login(app, &provider, false).await;
+        let target = db(app)
+            .ok()
+            .and_then(|d| d.list_all(&provider).ok())
+            .and_then(|rows| rows.into_iter().find(|r| r.id == id))
+            .map(|r| (r.id, r.revision));
+        // Defer removing the old disabled credential until AFTER re-login succeeds so cancelling
+        // or failing login never leaves the account deleted.
+        login(app, &provider, false, target).await;
     } else if let Some(list) = value.strip_prefix("rm:") {
         let targets: Vec<(i64, i64)> = list.split(',').filter_map(|t| t.split_once('@').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).collect();
         logout(app, &provider, Some(targets));
@@ -396,7 +396,7 @@ impl LoginUi for TuiLogin {
 }
 
 /// 원본 `#handleOAuthLogin`.
-async fn login(app: &mut App, provider: &str, manual_code: bool) {
+async fn login(app: &mut App, provider: &str, manual_code: bool, remove_after_login: Option<(i64, i64)>) {
     if manual_code && !MANUAL_CODE_PROVIDERS.contains(&provider) {
         return app.shared.chat.borrow_mut().show_error(&format!("{provider} has no paste-a-code login. Supported: {}.", MANUAL_CODE_PROVIDERS.join(", ")));
     }
@@ -436,6 +436,12 @@ async fn login(app: &mut App, provider: &str, manual_code: bool) {
     MANUAL.with(|m| *m.borrow_mut() = None);
     match result.and_then(|(creds, storage)| crate::oauth_login::save_oauth(&app.paths, storage, creds)) {
         Ok(()) => {
+            if let Some(target) = remove_after_login {
+                let removed = db(app).and_then(|d| d.remove_hard(storage_provider(provider), &[target]));
+                if removed.is_err() {
+                    warn(app, "Failed to remove old disabled credential after login. You may see duplicate accounts.");
+                }
+            }
             let t = theme();
             chat_text(app, true, t.fg(ThemeColor::Success, &format!("{} Successfully logged in to {provider}", t.symbol("status.success"))));
             chat_text(app, false, t.fg(ThemeColor::Dim, &format!("Credentials saved to {}", app.paths.agent_db().display())));
@@ -510,5 +516,18 @@ pub fn copy_oauth_url(app: &mut App) {
             .borrow_mut()
             .show_status(&format!("OAuth URL delivery attempted via {transport}; verify it arrived before pasting.")),
         Err(_) => app.shared.chat.borrow_mut().show_warning("Failed to copy OAuth URL to clipboard."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CALLBACK_SERVER_PROVIDERS;
+
+    #[test]
+    fn callback_server_providers_exclude_removed_google_oauth_providers() {
+        assert!(!CALLBACK_SERVER_PROVIDERS.contains(&"google-gemini-cli"));
+        assert!(!CALLBACK_SERVER_PROVIDERS.contains(&"google-antigravity"));
+        assert!(CALLBACK_SERVER_PROVIDERS.contains(&"anthropic"));
+        assert!(CALLBACK_SERVER_PROVIDERS.contains(&"openai-codex"));
     }
 }

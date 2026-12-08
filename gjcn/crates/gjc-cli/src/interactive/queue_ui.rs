@@ -54,6 +54,9 @@ impl App {
             self.shared.update_pending();
             return 0;
         };
+        // #8065: restored queued text does not carry original binary attachments; invalidate
+        // any stale pending_images and warn if the restored text references `[image N]`.
+        self.invalidate_images_for_restored_text(&text);
         self.editor.borrow_mut().inner.set_text(&text);
         self.shared.update_pending();
         1

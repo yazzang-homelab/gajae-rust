@@ -63,9 +63,10 @@ pub struct Record {
     /// 부모에게 돌려줄 `<task-summary>` 글(실패면 같은 글이 오류 미리보기로 쓰인다).
     pub result_text: Option<String>,
     pub effective_model: String,
-    /// 요청한 모델(원본 `requestedModel`)과, 대신 다른 모델로 갔는지(`modelFellBack`).
+    /// 요청한 모델(원본 `requestedModel`)과, 대신 다른 모델로 갔는지(`modelFellBack`)·사유(`modelFallbackReason`, `#7798`).
     pub requested_model: Option<String>,
     pub model_fell_back: bool,
+    pub model_fallback_reason: Option<String>,
     /// 첫 모델 요청 전의 설정 실패 요약(원본 `setupFailureSummary`: 스냅샷 글의 `Setup failure:` 줄).
     pub setup_failure: Option<String>,
     pub cancel: Cancel,
@@ -181,11 +182,18 @@ impl Hub {
     }
 
     /// 자식 세션이 열려 실제로 쓰는 모델이 정해졌다(원본 `recordSubagentModel`: 그 전의 조회에는 모델 줄이 없다).
+    #[allow(dead_code)]
     pub fn set_effective_model(&self, id: &str, model: &str, requested: &str, fell_back: bool) {
+        self.set_effective_model_with_reason(id, model, requested, fell_back, fell_back.then_some("no_credentials"));
+    }
+
+    /// 모델 폴백 사유(`no_credentials`, `rate_limit`, `server`, …)까지 함께 기록한다(`#7798`).
+    pub fn set_effective_model_with_reason(&self, id: &str, model: &str, requested: &str, fell_back: bool, reason: Option<&str>) {
         if let Some(r) = lock(&self.state).records.iter_mut().find(|r| r.id == id) {
             r.effective_model = model.to_string();
             r.requested_model = Some(requested.to_string());
             r.model_fell_back = fell_back;
+            r.model_fallback_reason = if fell_back { reason.map(str::to_string) } else { None };
         }
         self.bump();
     }

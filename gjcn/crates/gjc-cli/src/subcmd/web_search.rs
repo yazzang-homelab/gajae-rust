@@ -17,7 +17,7 @@ use gjc_ui::tool_render::web_search::{SearchRenderArgs, render_search_result};
 use serde_json::{Map, Value, json};
 
 /// 원본 `["auto", ...SEARCH_PROVIDER_ORDER]`.
-const PROVIDERS: [&str; 18] = ["auto", "duckduckgo", "insane", "tavily", "perplexity", "brave", "jina", "kimi", "anthropic", "gemini", "codex", "xai", "zai", "exa", "parallel", "kagi", "synthetic", "searxng"];
+const PROVIDERS: [&str; 19] = ["auto", "duckduckgo", "insane", "tavily", "perplexity", "brave", "jina", "kimi", "anthropic", "gemini", "codex", "xai", "zai", "exa", "parallel", "kagi", "synthetic", "searxng", "keenable"];
 const RECENCY: [&str; 4] = ["day", "week", "month", "year"];
 const XAI_MODES: [&str; 3] = ["web", "x", "web_and_x"];
 

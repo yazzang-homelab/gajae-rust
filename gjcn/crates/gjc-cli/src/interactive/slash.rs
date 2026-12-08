@@ -156,11 +156,26 @@ pub fn is_builtin_command_name(name: &str) -> bool {
     SLASH_COMMANDS.iter().any(|s| s.name == name)
 }
 
-/// 원본 `parseSlashCommand`: `/이름 [인자]`. 이름은 첫 공백까지다.
+/// 원본 `parseSlashCommand`: `/이름 [인자]` 또는 `/이름:인자`.
+/// 구분자는 가장 먼저 나오는 공백 또는 `:`이다(`393f8573e9`, `parse.ts`).
 pub fn parse(text: &str) -> Option<(String, String)> {
     let body = text.strip_prefix('/')?;
-    let (name, args) = match body.find(char::is_whitespace) {
-        Some(i) => (&body[..i], body[i..].trim()),
+    if body.is_empty() {
+        return None;
+    }
+    let first_ws = body.find(char::is_whitespace);
+    let first_colon = body.find(':');
+    let sep = match (first_ws, first_colon) {
+        (Some(w), Some(c)) => Some(w.min(c)),
+        (Some(w), None) => Some(w),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    let (name, args) = match sep {
+        Some(i) => {
+            let sep_len = body[i..].chars().next().map_or(1, char::len_utf8);
+            (&body[..i], body[i + sep_len..].trim())
+        }
         None => (body, ""),
     };
     (!name.is_empty()).then(|| (name.to_string(), args.to_string()))
@@ -172,4 +187,44 @@ pub fn builtin_name(name: &str) -> Option<&'static str> {
         return SLASH_COMMANDS.iter().find(|s| s.name == *target).map(|s| s.name);
     }
     SLASH_COMMANDS.iter().find(|s| s.name == name).map(|s| s.name)
+}
+
+/// 세션 초기화·종료 슬래시 명령(`clear`, `new`, `drop`, `exit` 및 별칭 `quit`) 여부(`393f8573e9`, `#8139`).
+/// 확장 `input` 처리기가 응답 대기 중이어도 이 명령들은 우회해 즉시 실행된다.
+/// 네 명령 모두 `allowArgs: false`이므로 인자가 비어 있어야 한다(`/clear:`는 인자 없음, `/clear note`는 아님).
+pub fn is_session_reset_slash_command(text: &str) -> bool {
+    let Some((name, args)) = parse(text.trim()) else {
+        return false;
+    };
+    let Some(canon) = builtin_name(&name) else {
+        return false;
+    };
+    matches!(canon, "clear" | "new" | "drop" | "exit") && args.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_splits_on_earliest_whitespace_or_colon() {
+        assert_eq!(parse("/clear"), Some(("clear".into(), String::new())));
+        assert_eq!(parse("/clear:"), Some(("clear".into(), String::new())));
+        assert_eq!(parse("/clear:   "), Some(("clear".into(), String::new())));
+        assert_eq!(parse("/clear note"), Some(("clear".into(), "note".into())));
+        assert_eq!(parse("/foo:bar baz"), Some(("foo".into(), "bar baz".into())));
+        assert_eq!(parse("/foo bar:baz"), Some(("foo".into(), "bar:baz".into())));
+        assert_eq!(parse("/"), None);
+        assert_eq!(parse("/:"), None);
+    }
+
+    #[test]
+    fn session_reset_classification_matches_upstream_rules() {
+        for cmd in ["/clear", "/clear:", "/new", "/new:", "/drop", "/exit", "/quit", "  /quit:  "] {
+            assert!(is_session_reset_slash_command(cmd), "expected reset for {cmd:?}");
+        }
+        for cmd in ["/clear note", "/new extra", "/quit now", "/help", "/resume", "/model", "hello", "/CLEAR"] {
+            assert!(!is_session_reset_slash_command(cmd), "expected non-reset for {cmd:?}");
+        }
+    }
 }

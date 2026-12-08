@@ -302,6 +302,11 @@ pub fn intercept(app: &mut App, action: &Action) -> Option<Flow> {
             if text.starts_with('/') {
                 return None;
             }
+            // #8065: `/btw` side chat takes text only — refuse attached/referenced images and
+            // preserve the composer draft so the user can close /btw or remove `[image N]`.
+            if app.reject_images_for_btw(text) {
+                return Some(Flow::Continue);
+            }
             if follow_up(app, text) {
                 app.editor.borrow_mut().inner.set_text("");
             }

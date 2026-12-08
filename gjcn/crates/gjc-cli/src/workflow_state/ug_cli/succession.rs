@@ -242,6 +242,11 @@ fn read_fence(paths: &Paths) -> Res<Option<Fence>> {
     Ok(parse_fence(read_json_or_null(&fence_path(paths))?))
 }
 
+/// 원본 `readUltragoalSuccessionFence`에서 넘긴 목표 id 목록.
+pub(super) fn read_fence_goal_ids(paths: &Paths) -> Res<Vec<String>> {
+    Ok(read_fence(paths)?.map_or_else(Vec::new, |f| f.selected))
+}
+
 /// 원본 `readUltragoalSuccessionAdoption`: 스키마가 맞으면 그대로.
 fn read_adoption(paths: &Paths) -> Res<Option<Value>> {
     Ok(read_json_or_null(&adoption_path(paths))?.filter(|v| v.is_object() && str_of(v, "schema") == Some(ADOPTION_SCHEMA)))
@@ -572,7 +577,7 @@ fn offer(store: &Store, paths: &Paths, target_repo: &str, goal_ids: &[String], s
             return Err(err("divergent_operation", format!("A concurrent succession offer fenced this session for a different operation; {op} is refused.")));
         }
     }
-    touch_activity(store, "ultragoal-succession", &fence_file);
+    touch_activity(store, "ultragoal-succession", &fence_file)?;
     let offer = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     Ok(Offered { operation_id: op, offer_path: offer_file, fence_path: fence_file, offer, reconciled: false })
 }

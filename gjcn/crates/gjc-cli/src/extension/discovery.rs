@@ -27,9 +27,28 @@ fn is_extension_file(name: &str) -> bool {
     name.ends_with(".ts") || name.ends_with(".js")
 }
 
+/// Plugin/extension manifests are tiny; refuse symlinks and oversized files (`MAX_PLUGIN_MANIFEST_BYTES`).
+const MAX_EXTENSION_MANIFEST_BYTES: u64 = 256 * 1024;
+
 /// 원본 `readExtensionManifest`: `package.json`의 `gjc`/`pi` 칸의 `extensions` 목록.
 fn read_manifest(dir: &Path) -> Option<Vec<String>> {
-    let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
+    use std::io::Read;
+    let manifest_path = dir.join("package.json");
+    let meta = std::fs::symlink_metadata(&manifest_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_EXTENSION_MANIFEST_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(&manifest_path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() || fd_meta.len() > MAX_EXTENSION_MANIFEST_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    let mut limited = file.take(MAX_EXTENSION_MANIFEST_BYTES + 1);
+    limited.read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_EXTENSION_MANIFEST_BYTES {
+        return None;
+    }
     let pkg: Value = serde_json::from_str(&text).ok()?;
     let manifest = pkg.get("gjc").or_else(|| pkg.get("pi"))?;
     let list = manifest.get("extensions")?.as_array()?;
