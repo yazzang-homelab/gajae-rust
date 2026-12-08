@@ -26,6 +26,8 @@ pub const CODEX_DEVICE_USERCODE_URL: &str = "https://auth.openai.com/api/account
 pub const CODEX_DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
 pub const CODEX_DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
 pub const CODEX_DEVICE_AUTH_URL: &str = "https://auth.openai.com/codex/device";
+pub const CODEX_WORKSPACE_LOOKUP_URL: &str = "https://chatgpt.com/backend-api/wham/accounts/check";
+const CODEX_WORKSPACE_LOOKUP_TIMEOUT_MS: u64 = 5_000;
 const DEVICE_POLL_SAFETY_MARGIN_MS: u64 = 3_000;
 const DEVICE_MAX_POLLS: u32 = 120;
 
@@ -105,8 +107,46 @@ pub fn codex_auth_url(state: &str, redirect_uri: &str, challenge: &str, originat
     format!("{CODEX_AUTHORIZE_URL}?{q}")
 }
 
+/// 원본 `fetchWorkspaceName`(#8007/#8011): ChatGPT 워크스페이스 표시 이름 조회(최선 노력, 실패 시 None).
+/// 개인 플랜(`structure == "personal"`)이고 이름이 비어 있으면 `"Personal"`을 돌려준다.
+pub async fn fetch_codex_workspace_name_at(url: &str, access_token: &str, workspace_id: &str) -> Option<String> {
+    let resp = client()
+        .get(url)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("ChatGPT-Account-Id", workspace_id)
+        .header("originator", CODEX_ORIGINATOR)
+        .timeout(Duration::from_millis(CODEX_WORKSPACE_LOOKUP_TIMEOUT_MS))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    let body: Value = serde_json::from_str(&text).ok()?;
+    let accounts = body.get("accounts")?.as_array()?;
+    let workspace = accounts
+        .iter()
+        .find(|a| a.get("id").and_then(Value::as_str) == Some(workspace_id))?;
+    if let Some(name) = workspace.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(name.to_string());
+    }
+    (workspace.get("structure").and_then(Value::as_str) == Some("personal")).then(|| "Personal".to_string())
+}
+
+pub async fn fetch_codex_workspace_name(access_token: &str, workspace_id: &str) -> Option<String> {
+    fetch_codex_workspace_name_at(CODEX_WORKSPACE_LOOKUP_URL, access_token, workspace_id).await
+}
+
 /// 원본 `exchangeCodeForToken`(`openai-codex.ts:137`): 폼 본문, 15초 제한, 액세스 토큰 JWT에서 계정 ID가 나와야 한다.
-pub async fn codex_exchange_at(url: &str, code: &str, verifier: &str, redirect_uri: &str) -> Result<Refreshed, String> {
+/// `workspace_lookup_url`이 주어지면 로그인 시점의 워크스페이스 이름(`organizationName`)을 함께 채운다.
+pub async fn codex_exchange_with_workspace_url(
+    url: &str,
+    workspace_lookup_url: Option<&str>,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<Refreshed, String> {
     let body = form_encode(&[("grant_type", "authorization_code"), ("client_id", CODEX_CLIENT_ID), ("code", code), ("code_verifier", verifier), ("redirect_uri", redirect_uri)]);
     let resp = client()
         .post(url)
@@ -127,15 +167,30 @@ pub async fn codex_exchange_at(url: &str, code: &str, verifier: &str, redirect_u
         }
         return Err(format!("Token exchange failed: {detail}"));
     }
-    let creds = codex_credentials(&text, now_ms())?;
-    if !creds.iter().any(|(k, v)| *k == "accountId" && v.is_some()) {
+    let mut creds = codex_credentials(&text, now_ms())?;
+    let account_id = creds
+        .iter()
+        .find_map(|(k, v)| (*k == "accountId").then(|| v.as_ref().and_then(Value::as_str).map(str::to_string)).flatten());
+    let Some(account_id) = account_id else {
         return Err("Failed to extract accountId from token".into());
+    };
+    let access_token = creds
+        .iter()
+        .find_map(|(k, v)| (*k == "access").then(|| v.as_ref().and_then(Value::as_str).map(str::to_string)).flatten());
+    if let (Some(lookup_url), Some(access)) = (workspace_lookup_url, access_token)
+        && let Some(org_name) = fetch_codex_workspace_name_at(lookup_url, &access, &account_id).await
+    {
+        creds.push(("organizationName", Some(Value::String(org_name))));
     }
     Ok(creds)
 }
 
+pub async fn codex_exchange_at(url: &str, code: &str, verifier: &str, redirect_uri: &str) -> Result<Refreshed, String> {
+    codex_exchange_with_workspace_url(url, None, code, verifier, redirect_uri).await
+}
+
 pub async fn codex_exchange(code: &str, verifier: &str, redirect_uri: &str) -> Result<Refreshed, String> {
-    codex_exchange_at(CODEX_TOKEN_URL, code, verifier, redirect_uri).await
+    codex_exchange_with_workspace_url(CODEX_TOKEN_URL, Some(CODEX_WORKSPACE_LOOKUP_URL), code, verifier, redirect_uri).await
 }
 
 /// 기기 코드 흐름의 시작 응답(원본 `loginOpenAICodexDevice`).
@@ -383,8 +438,21 @@ mod tests {
         let (base, seen) = serve(vec![(200, serde_json::json!({"access_token": ok, "refresh_token": "R", "expires_in": 10}).to_string()), (200, r#"{"access_token":"x.y.z","refresh_token":"R","expires_in":10}"#.into())]).await;
         let r = codex_exchange_at(&base, "CODE", "VER", "http://localhost:1455/auth/callback").await.unwrap();
         assert_eq!(seen.lock().unwrap()[0].body, "grant_type=authorization_code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code=CODE&code_verifier=VER&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback");
-        assert_eq!(r.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["access", "refresh", "expires", "accountId", "email"]);
+        assert_eq!(r.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["access", "refresh", "expires", "accountId", "email", "organizationId"]);
         assert_eq!(codex_exchange_at(&base, "C", "V", "r").await.unwrap_err(), "Failed to extract accountId from token");
+    }
+
+    #[tokio::test]
+    async fn codex_워크스페이스_이름은_팀명_또는_personal로_채운다() {
+        let ok = format!("h.{}.s", base64_url(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"ws-team"}}"#));
+        let (tok, _) = serve(vec![(200, serde_json::json!({"access_token": ok, "refresh_token": "R", "expires_in": 10}).to_string())]).await;
+        let (ws, seen) = serve(vec![(200, r#"{"accounts":[{"id":"ws-team","name":"Acme Eng","structure":"workspace"}]}"#.into())]).await;
+        let r = codex_exchange_with_workspace_url(&tok, Some(&ws), "C", "V", "http://r").await.unwrap();
+        assert_eq!(seen.lock().unwrap()[0].header("chatgpt-account-id"), Some("ws-team"));
+        assert_eq!(r.iter().find(|(k, _)| *k == "organizationName").and_then(|(_, v)| v.as_ref()), Some(&json!("Acme Eng")));
+
+        let (ws_p, _) = serve(vec![(200, r#"{"accounts":[{"id":"ws-p","name":"","structure":"personal"}]}"#.into())]).await;
+        assert_eq!(fetch_codex_workspace_name_at(&ws_p, "tok", "ws-p").await.as_deref(), Some("Personal"));
     }
 
     fn base64_url(s: &str) -> String {
@@ -404,7 +472,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 3);
         assert_eq!(seen.lock().unwrap()[0].body, r#"{"device_auth_id":"D1","user_code":"AB-CD"}"#);
         assert!(eseen.lock().unwrap()[0].body.contains("redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback") && eseen.lock().unwrap()[0].body.contains("code_verifier=CV"));
-        assert_eq!(r.len(), 5);
+        assert_eq!(r.len(), 6);
         let (bad, _) = serve(vec![(500, "{}".into())]).await;
         assert_eq!(codex_device_poll_at(&bad, &exch, &dev, 0.0, &|| false).await.unwrap_err(), "Device token polling failed: 500");
         assert_eq!(codex_device_poll_at(&bad, &exch, &dev, 0.0, &|| true).await.unwrap_err(), "Device authorization cancelled");

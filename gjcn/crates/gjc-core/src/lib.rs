@@ -16,7 +16,11 @@ pub use message::{
     AssistantContent, AssistantMessage, Cost, CustomMeta, DeveloperMessage, ImageContent, Message, StopReason, TextContent,
     ThinkingContent, ToolCall, ToolResultMessage, UnicodeEscapeEvidence, UnicodeEscapePosition, Usage, UserContent, UserContentBlock, UserMessage, now_ms, CacheTtl, ServerToolUse,
 };
-pub use model::{Api, CacheRetention, Context, Effort, LongContextPricing, Model, ModelCost, ProviderSessionState, RequestTransform, StreamOptions, ThinkingConfig, ToolChoice, ToolSpec};
+pub use model::{
+    AntigravityAcpConfig, AntigravityAcpMode, AntigravityAcpPermissionMode, Api, CacheRetention, Context, Effort,
+    LongContextPricing, Model, ModelCost, ProviderSessionState, RequestTransform, StreamOptions, ThinkingConfig,
+    ToolChoice, ToolSpec,
+};
 pub use sanitize::sanitize_text;
 pub use scope::{BashRestriction, BashRestrictionProfile, PendingAction, Reminder, SessionScope};
 pub use tool::{AgentTool, Concurrency, MatcherEntry, RawArgumentValidation, ToolContext, ToolError, ToolModel, ToolResult, ToolUpdate};

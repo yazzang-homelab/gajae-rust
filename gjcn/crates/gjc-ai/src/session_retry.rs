@@ -78,7 +78,7 @@ static IDLE_STREAM_STALL: LazyLock<Option<Regex>> =
 
 /// 원본 `isUsageLimitError`의 `USAGE_LIMIT_PATTERN`.
 static USAGE_LIMIT_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)usage.?limit|usage_limit_reached|usage_not_included|limit_reached|model.?limit|model_limit_reached|message.?limit|message_limit_reached|limit for this model|weekly/monthly\s+limit\s+exhausted|quota.?exceeded|out_of_credits|request would exceed your account.?s rate limit|resource has been exhausted[^\n]*(?:quota|limit)").ok()
+    Regex::new(r"(?i)usage.?limit|usage_limit_reached|usage_not_included|limit_reached|model.?limit|model_limit_reached|message.?limit|message_limit_reached|limit for this model|weekly/monthly\s+limit\s+exhausted|quota.?exceeded|quota.?reached|out_of_credits|credits_required|usage credits are required|request would exceed your account.?s rate limit|resource has been exhausted[^\n]*(?:quota|limit)").ok()
 });
 
 /// 원본 `#isLocalProviderAvailabilityErrorMessage`.
@@ -158,7 +158,7 @@ fn is_unexpected_socket_close_message(message: &str) -> bool {
 
 /// 원본 `isLocalModelEndpoint`.
 pub fn is_local_model_endpoint(model: &Model) -> bool {
-    if model.provider == "ollama" || model.provider == "lm-studio" || model.provider == "llama.cpp" || model.provider == "omlx" {
+    if matches!(model.provider.as_str(), "ollama" | "lm-studio" | "llama.cpp" | "omlx" | "rapid-mlx") {
         return true;
     }
     let rest = match model.base_url.split_once("://") {
@@ -412,6 +412,9 @@ pub fn classify_error_for_retry(msg: &AssistantMessage, model: &Model, context_w
     if msg.error_code.as_deref() == Some(REPETITION_GUARD_ERROR_CODE) {
         return Class::Terminal;
     }
+    if msg.error_code.as_deref() == Some(crate::thinking_loop::GEMINI_HEADER_RUNAWAY_ERROR_CODE) {
+        return Class::Terminal;
+    }
     if msg.error_code.as_deref() == Some(PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE) {
         return Class::Terminal;
     }
@@ -580,6 +583,32 @@ fn is_rate_limit_code(c: &str) -> bool {
     matches!(c, "rate_limit" | "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" | "429")
 }
 
+/// 원본 `isConcurrencyLimitCode`: 계정의 동시 실행 요청 수 한도에 걸린 429 코드.
+pub fn is_concurrency_limit_code(c: &str) -> bool {
+    matches!(
+        c.to_ascii_lowercase().as_str(),
+        "session_limit_reached"
+            | "concurrency_limit_exceeded"
+            | "concurrent_request_limit_exceeded"
+            | "too_many_concurrent_requests"
+    )
+}
+
+/// 메시지의 전송 사실이 동시성 포화 429(`trigger.class == "rate_limit" && trigger.concurrencyLimited`)인가.
+pub fn is_concurrency_limited_message(msg: &AssistantMessage) -> bool {
+    let Some(facts) = TransportFacts::from_message(msg) else {
+        return false;
+    };
+    let codes = facts.codes();
+    let (class, _) = classify_fallback_trigger(
+        facts.status.or(msg.error_status.map(u64::from)),
+        &codes,
+        facts.credential_model_unavailable,
+        None,
+    );
+    class == TriggerClass::RateLimit && codes.iter().any(|c| is_concurrency_limit_code(c))
+}
+
 /// 원본 `classifyFallbackTrigger`: 구조화된 코드 → 상태 순으로 트리거를 분류한다.
 fn classify_fallback_trigger(status: Option<u64>, codes: &[String], credential_model_unavailable: bool, retry_after_ms: Option<u64>) -> (TriggerClass, Option<u64>) {
     let code = codes.first().map(|c| c.to_lowercase());
@@ -608,34 +637,9 @@ fn classify_fallback_trigger(status: Option<u64>, codes: &[String], credential_m
     (TriggerClass::Other, None)
 }
 
-/// 원본 `extractRetryHint`의 본문 문구 부분(`QUOTA_RESET_PATTERN` → `PLEASE_RETRY` → `RETRY_DELAY_FIELD` → `TRY_AGAIN`).
+/// 원본 `extractRetryHint`의 본문 문구 부분(`quotaResetDelay` → `Resets in/after` → `Please retry in` → `retryDelay` → `try again in`).
 fn extract_retry_hint_body(body: &str, _now_ms: u64) -> Option<u64> {
-    static QUOTA_RESET: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)reset after (?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s").ok());
-    static PLEASE_RETRY: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)Please retry in ([0-9.]+)(ms|s)").ok());
-    static RETRY_DELAY_FIELD: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"(?i)"retryDelay":\s*"([0-9.]+)(ms|s)""#).ok());
-    static TRY_AGAIN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)try again in\s+(\d+(?:\.\d+)?)\s*(ms|s)(?:ec)?").ok());
-    if let Some(c) = QUOTA_RESET.as_ref().and_then(|r| r.captures(body)) {
-        let h = c.get(1).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0);
-        let m = c.get(2).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0);
-        let s = c.get(3).and_then(|m| m.as_str().parse::<f64>().ok());
-        if let Some(s) = s.filter(|s| !s.is_nan()) {
-            let total = ((h * 60.0 + m) * 60.0 + s) * 1000.0;
-            if total > 0.0 {
-                return Some(total as u64);
-            }
-        }
-    }
-    for re in [&PLEASE_RETRY, &RETRY_DELAY_FIELD, &TRY_AGAIN] {
-        if let Some(c) = re.as_ref().and_then(|r| r.captures(body))
-            && let (Some(v), Some(unit)) = (c.get(1), c.get(2))
-            && let Ok(v) = v.as_str().parse::<f64>()
-            && v.is_finite()
-            && v > 0.0
-        {
-            return Some(if unit.as_str().eq_ignore_ascii_case("ms") { v as u64 } else { (v * 1000.0) as u64 });
-        }
-    }
-    None
+    crate::bedrock::extract_retry_hint(None, Some(body)).map(|ms| ms.floor().max(0.0) as u64)
 }
 
 /// 원본 `parseRetryAfterSeconds`/`parseRetryAfterMilliseconds`의 숫자 부분.

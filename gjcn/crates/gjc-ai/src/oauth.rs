@@ -53,10 +53,6 @@ fn num(v: i64) -> Option<Value> {
     Some(Value::from(v))
 }
 
-fn b64(s: &str) -> String {
-    String::from_utf8(base64::engine::general_purpose::STANDARD.decode(s).unwrap_or_default()).unwrap_or_default()
-}
-
 /// 원본 JWT 본문 해석. `Buffer.from(payload, "base64")`는 표준·url-safe 알파벳과 빠진 패딩을 모두 받는다.
 fn jwt_payload(token: &str) -> Option<Value> {
     let parts: Vec<&str> = token.split('.').collect();
@@ -175,19 +171,37 @@ pub async fn refresh_codex_at(url: &str, refresh: &str) -> Result<Refreshed, Str
         }
         return Err(format!("OpenAI Codex token refresh failed: {detail}"));
     }
-    codex_credentials(&text, now_ms())
+    codex_credentials_with_fallback(&text, Some(refresh), now_ms())
 }
 
 pub fn codex_credentials(body: &str, now: i64) -> Result<Refreshed, String> {
+    codex_credentials_with_fallback(body, None, now)
+}
+
+/// 원본 `getTokenIdentity`: `chatgpt_account_id`를 `accountId`와 `organizationId` 양쪽에 기록해
+/// 같은 ChatGPT 로그인의 워크스페이스별 자격을 독립 행으로 구분한다(#8007/#8011).
+pub fn codex_credentials_with_fallback(body: &str, refresh_fallback: Option<&str>, now: i64) -> Result<Refreshed, String> {
     let data: Value = serde_json::from_str(body).map_err(|e| format!("Unexpected token response: {e}"))?;
     let access = data.get("access_token").and_then(Value::as_str).filter(|a| !a.is_empty());
-    let new_refresh = data.get("refresh_token").and_then(Value::as_str).filter(|a| !a.is_empty());
+    let new_refresh = data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|a| !a.is_empty())
+        .or_else(|| refresh_fallback.filter(|r| !r.is_empty()));
     let expires_in = data.get("expires_in").and_then(Value::as_f64);
     let (Some(access), Some(new_refresh), Some(expires_in)) = (access, new_refresh, expires_in) else {
         return Err("Token response missing required fields".into());
     };
     let (account, email) = codex_token_profile(access);
-    Ok(vec![("access", s(access)), ("refresh", s(new_refresh)), ("expires", num(now + (expires_in * 1000.0) as i64)), ("accountId", opt_s(account)), ("email", opt_s(email))])
+    let org_id = account.clone();
+    Ok(vec![
+        ("access", s(access)),
+        ("refresh", s(new_refresh)),
+        ("expires", num(now + (expires_in * 1000.0) as i64)),
+        ("accountId", opt_s(account)),
+        ("email", opt_s(email)),
+        ("organizationId", opt_s(org_id)),
+    ])
 }
 
 // ───────────────────────── GitHub Copilot ─────────────────────────
@@ -197,35 +211,6 @@ pub fn codex_credentials(body: &str, now: i64) -> Result<Refreshed, String> {
 pub fn refresh_copilot(refresh: &str, enterprise_url: Option<&str>, now: i64) -> Refreshed {
     let far_future = now + (10.0 * 365.25 * 24.0 * 60.0 * 60.0 * 1000.0) as i64;
     vec![("refresh", s(refresh)), ("access", s(refresh)), ("expires", num(far_future)), ("enterpriseUrl", enterprise_url.map(|e| Value::String(e.to_string())))]
-}
-
-// ───────────────────────── Google Cloud Code Assist · Antigravity ─────────────────────────
-
-pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const GEMINI_CLIENT_ID_B64: &str = "NjgxMjU1ODA5Mzk1LW9vOGZ0Mm9wcmRybnA5ZTNhcWY2YXYzaG1kaWIxMzVqLmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29t";
-const GEMINI_CLIENT_SECRET_B64: &str = "R09DU1BYLTR1SGdNUG0tMW83U2stZ2VWNkN1NWNsWEZzeGw=";
-const ANTIGRAVITY_CLIENT_ID_B64: &str = "MTA3MTAwNjA2MDU5MS10bWhzc2luMmgyMWxjcmUyMzV2dG9sb2poNGc0MDNlcC5hcHBzLmdvb2dsZXVzZXJjb250ZW50LmNvbQ==";
-const ANTIGRAVITY_CLIENT_SECRET_B64: &str = "R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY=";
-
-/// 원본 `refreshGoogleCloudToken`/`refreshAntigravityToken`: 폼 본문, 제한 시간 없음, 만료는 5분 앞당긴다.
-/// `label`은 오류 문구 머리(`Google Cloud`/`Antigravity`).
-pub async fn refresh_google_at(url: &str, label: &str, antigravity: bool, refresh: &str, project_id: &str) -> Result<Refreshed, String> {
-    let (id, secret) = if antigravity { (b64(ANTIGRAVITY_CLIENT_ID_B64), b64(ANTIGRAVITY_CLIENT_SECRET_B64)) } else { (b64(GEMINI_CLIENT_ID_B64), b64(GEMINI_CLIENT_SECRET_B64)) };
-    let body = form_encode(&[("client_id", &id), ("client_secret", &secret), ("refresh_token", refresh), ("grant_type", "refresh_token")]);
-    let resp = client().post(url).header("Content-Type", "application/x-www-form-urlencoded").body(body).send().await.map_err(|e| crate::bedrock::network_message(&e))?;
-    let (status, text) = read_body(resp).await;
-    if !(200..300).contains(&status) {
-        return Err(format!("{label} token refresh failed: {text}"));
-    }
-    google_credentials(&text, refresh, project_id, now_ms())
-}
-
-pub fn google_credentials(body: &str, refresh: &str, project_id: &str, now: i64) -> Result<Refreshed, String> {
-    let data: Value = serde_json::from_str(body).map_err(|e| format!("Unexpected token response: {e}"))?;
-    let access = data.get("access_token").and_then(Value::as_str).ok_or("token response missing access_token")?;
-    let expires_in = data.get("expires_in").and_then(Value::as_f64).ok_or("token response missing expires_in")?;
-    let new_refresh = data.get("refresh_token").and_then(Value::as_str).filter(|r| !r.is_empty()).unwrap_or(refresh);
-    Ok(vec![("refresh", s(new_refresh)), ("access", s(access)), ("expires", num(now + (expires_in * 1000.0) as i64 - FIVE_MIN_MS)), ("projectId", s(project_id))])
 }
 
 // ───────────────────────── GitLab Duo ─────────────────────────
@@ -522,8 +507,6 @@ pub async fn refresh_token(provider: &str, cred: &Map<String, Value>, agent_dir:
     match provider {
         "anthropic" => refresh_anthropic_at(ANTHROPIC_TOKEN_URL, refresh).await.map(own),
         "github-copilot" => Ok(own(refresh_copilot(refresh, get("enterpriseUrl"), now_ms()))),
-        "google-gemini-cli" => refresh_google_at(GOOGLE_TOKEN_URL, "Google Cloud", false, refresh, get("projectId").ok_or("Google Cloud credentials missing projectId")?).await.map(own),
-        "google-antigravity" => refresh_google_at(GOOGLE_TOKEN_URL, "Antigravity", true, refresh, get("projectId").ok_or("Antigravity credentials missing projectId")?).await.map(own),
         "openai-codex" | "openai-codex-device" => refresh_codex_at(CODEX_TOKEN_URL, refresh).await.map(own),
         "kimi-code" => refresh_kimi_at(&kimi_host(), agent_dir, refresh).await.map(own),
         "gitlab-duo" => refresh_gitlab_at(GITLAB_TOKEN_URL, refresh).await.map(own),
@@ -541,7 +524,7 @@ pub async fn refresh_token(provider: &str, cred: &Map<String, Value>, agent_dir:
 const STATIC_PROVIDERS: &[&str] = &[
     "kilo", "perplexity", "huggingface", "opencode-zen", "opencode-go", "commandcode-goat", "cerebras", "deepinfra", "fireworks", "firepass", "fugu", "nvidia", "nanogpt", "synthetic", "together", "litellm",
     "lm-studio", "alibaba-token-plan", "ollama", "ollama-cloud", "xiaomi", "zai", "qianfan", "venice", "openrouter", "minimax-code", "minimax-code-cn", "moonshot", "kagi", "cloudflare-ai-gateway", "mara",
-    "vercel-ai-gateway", "qwen-portal", "zenmux", "bizrouter", "opengateway", "vllm", "sglang",
+    "vercel-ai-gateway", "qwen-portal", "zenmux", "bizrouter", "opengateway", "vllm", "sglang", "rapid-mlx", "keenable",
 ];
 
 #[cfg(test)]
@@ -656,8 +639,9 @@ pub(crate) mod tests {
         let req = seen.lock().unwrap()[0].clone();
         assert_eq!(req.header("content-type"), Some("application/x-www-form-urlencoded"));
         assert_eq!(req.body, "grant_type=refresh_token&refresh_token=R+1%26&client_id=app_EMoamEEZ73f0CkXaXp7hrann");
-        assert_eq!(keys(&r), ["access", "refresh", "expires", "accountId", "email"]);
+        assert_eq!(keys(&r), ["access", "refresh", "expires", "accountId", "email", "organizationId"]);
         assert_eq!(get(&r, "accountId"), Some(&json!("cg-1")));
+        assert_eq!(get(&r, "organizationId"), Some(&json!("cg-1")));
         assert_eq!(get(&r, "email"), Some(&json!("me@x.io")));
     }
 
@@ -668,19 +652,6 @@ pub(crate) mod tests {
         assert_eq!(refresh_codex_at(&base, "r").await.unwrap_err(), "OpenAI Codex token refresh failed: 401 token_expired: gone");
         assert_eq!(refresh_codex_at(&base, "r").await.unwrap_err(), "OpenAI Codex token refresh failed: 500");
         assert_eq!(codex_credentials(r#"{"access_token":"a","expires_in":1}"#, 0).unwrap_err(), "Token response missing required fields");
-    }
-
-    #[tokio::test]
-    async fn google_갱신은_클라이언트_자격을_폼으로_보내고_프로젝트를_이어받는다() {
-        let (base, seen) = serve(vec![(200, r#"{"access_token":"A2","expires_in":3599}"#.into())]).await;
-        let r = refresh_google_at(&base, "Google Cloud", false, "R1", "proj-1").await.unwrap();
-        let req = seen.lock().unwrap()[0].clone();
-        let want = format!("client_id={}&client_secret={}&refresh_token=R1&grant_type=refresh_token", b64(GEMINI_CLIENT_ID_B64), b64(GEMINI_CLIENT_SECRET_B64));
-        assert!(req.body.starts_with(&want), "{}", req.body);
-        assert_eq!(keys(&r), ["refresh", "access", "expires", "projectId"]);
-        assert_eq!(get(&r, "refresh"), Some(&json!("R1")));
-        let (base, _) = serve(vec![(400, "bad".into())]).await;
-        assert_eq!(refresh_google_at(&base, "Antigravity", true, "R", "p").await.unwrap_err(), "Antigravity token refresh failed: bad");
     }
 
     #[tokio::test]
@@ -774,6 +745,7 @@ pub(crate) mod tests {
         assert_eq!(credentials_map(r), cred);
         assert!(refresh_token("kiro", &cred, std::path::Path::new("/x")).await.unwrap_err().contains("not implemented"));
         assert_eq!(refresh_token("nope", &cred, std::path::Path::new("/x")).await.unwrap_err(), "Unknown OAuth provider: nope");
-        assert_eq!(refresh_token("google-gemini-cli", &cred, std::path::Path::new("/x")).await.unwrap_err(), "Google Cloud credentials missing projectId");
+        assert_eq!(refresh_token("google-gemini-cli", &cred, std::path::Path::new("/x")).await.unwrap_err(), "Unknown OAuth provider: google-gemini-cli");
+        assert_eq!(refresh_token("google-antigravity", &cred, std::path::Path::new("/x")).await.unwrap_err(), "Unknown OAuth provider: google-antigravity");
     }
 }

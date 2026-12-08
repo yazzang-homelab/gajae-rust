@@ -20,7 +20,7 @@ use crate::common::{
 use crate::partial_json::{finalize_tool_arguments, parse_streaming_value};
 use crate::unicode_escape::capture_unicode_escape_evidence;
 use crate::sse::SseEvent;
-use crate::transform::{ThinkingRepair, transform_messages_with_repair};
+use crate::transform::{ThinkingRepair, TransformOptions, transform_messages_with_options};
 use gjc_core::{
     AssistantContent, AssistantMessage, AssistantMessageEvent as E, Context, DeveloperMessage, Effort, Message, Model, StopReason,
     StreamOptions, TextContent, ThinkingContent, ToolCall, ToolResultMessage, UserContent, UserContentBlock, UserMessage,
@@ -37,11 +37,54 @@ const INTERLEAVED_THINKING_BETA: &str = "interleaved-thinking-2025-05-14";
 const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const OUTPUT_FALLBACK_BUFFER: u64 = 4_000;
 
-/// `normalizeAnthropicBaseUrl`: 공백 제거 → 끝 `/` 제거 → 끝 `/v1` 제거. 비면 기본 주소.
+/// `normalizeAnthropicBaseUrl`: 공백 제거 → 경로 끝 `/` 제거 → 경로 끝 `/v1` 제거(서명된 쿼리/프래그먼트는 그대로 보존).
+/// 비면 기본 주소.
 pub fn normalize_base_url(base: &str) -> String {
-    let t = base.trim().trim_end_matches('/');
-    let t = t.strip_suffix("/v1").unwrap_or(t);
-    if t.is_empty() { DEFAULT_BASE_URL.to_string() } else { t.to_string() }
+    let trimmed = base.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_BASE_URL.to_string();
+    }
+    let suffix_start = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    let path = &trimmed[..suffix_start];
+    let suffix = &trimmed[suffix_start..];
+    let without_trailing = path.trim_end_matches('/');
+    let origin = without_trailing.strip_suffix("/v1").unwrap_or(without_trailing);
+    if origin.is_empty() && suffix.is_empty() {
+        DEFAULT_BASE_URL.to_string()
+    } else {
+        format!("{origin}{suffix}")
+    }
+}
+
+/// 원본 `splitAnthropicBaseUrlQuery`: 정규화된 baseUrl에서 쿼리 없는 경로 부분과 원문 쿼리를 가른다.
+fn split_base_url_query(base: &str) -> (&str, &str) {
+    let Some(suffix_start) = base.find(['?', '#']) else {
+        return (base, "");
+    };
+    let suffix = &base[suffix_start..];
+    let query = suffix
+        .strip_prefix('?')
+        .map(|q| q.split('#').next().unwrap_or(""))
+        .unwrap_or("");
+    (&base[..suffix_start], query)
+}
+
+/// 원본 `buildAnthropicMessagesUrl`: 경로에 `/v1/messages`를 한 번만 붙이고 base 쿼리를 `extra_query` 앞에 원문 그대로 되살린다.
+pub fn build_anthropic_messages_url(base_url: &str, extra_query: Option<&str>) -> String {
+    let normalized = normalize_base_url(base_url);
+    let (origin, base_query) = split_base_url_query(&normalized);
+    let extra = extra_query.unwrap_or("");
+    let search = match (base_query.is_empty(), extra.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => base_query.to_string(),
+        (true, false) => extra.to_string(),
+        (false, false) => format!("{base_query}&{extra}"),
+    };
+    if search.is_empty() {
+        format!("{origin}/v1/messages")
+    } else {
+        format!("{origin}/v1/messages?{search}")
+    }
 }
 
 fn thinking_budget(effort: Effort) -> u64 {
@@ -185,7 +228,13 @@ pub fn convert_messages(messages: &[Message], model: &Model) -> Vec<Value> {
 /// [`convert_messages`]에 사고 재전송 수선(`thinkingRepair`)을 더한 것.
 fn convert_messages_with_repair(messages: &[Message], model: &Model, repair: ThinkingRepair) -> Vec<Value> {
     let norm = |id: &str, _: &Model, _: &AssistantMessage| normalize_tool_call_id(id);
-    let transformed = transform_messages_with_repair(messages, model, Some(&norm), repair);
+    // 원본 #8258: 클라이언트 압축 요약 뒤 유지된 턴의 사고 블록은 서명을 검증하는 끝점에서 거절되므로 미리 뺀다.
+    let transformed = transform_messages_with_options(
+        messages,
+        model,
+        Some(&norm),
+        TransformOptions { repair, drop_prefix_invalidated_thinking: !is_unsigned_endpoint(model) },
+    );
     let mut params: Vec<Value> = Vec::new();
     let mut i = 0usize;
     while i < transformed.len() {
@@ -493,7 +542,7 @@ pub(crate) fn build_request_with(model: &Model, context: &Context, options: &Str
     // 원본 `resolveAnthropicBaseUrl`: glm-zcode는 디스커버리·캐시·번들 주소와 무관하게 Z.AI 끝점으로 고정한다.
     let base = if model.provider == "glm-zcode" { crate::zcode::resolve_base_url() } else { normalize_base_url(&model.base_url) };
     let canonical = host_of(&base).as_deref() == Some("api.anthropic.com");
-    let url = format!("{base}/v1/messages");
+    let url = build_anthropic_messages_url(&base, None);
 
     // 헤더
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -597,11 +646,12 @@ pub(crate) fn build_request_with(model: &Model, context: &Context, options: &Str
     let mut billing_max_tokens = max_tokens;
     let mode = model.thinking.as_ref().and_then(|t| t.mode.as_deref());
     // 원본 `stream.ts`의 `thinkingEnabled`: MiniMax 직통은 M3 스위치일 때만 정하고(M2.x는 정하지 않음), 그 밖은 추론 모델에 강도가 있을 때다.
+    let effective_reasoning = if options.disable_reasoning { None } else { options.reasoning };
     let minimax = minimax_thinking_mode(model);
     let thinking_enabled = match minimax {
-        Some(MiniMaxThinkingMode::Toggle) => Some(options.reasoning.is_some()),
+        Some(MiniMaxThinkingMode::Toggle) => Some(effective_reasoning.is_some()),
         Some(MiniMaxThinkingMode::AlwaysOn) => None,
-        None => Some(model.reasoning && options.reasoning.is_some()),
+        None => Some(model.reasoning && effective_reasoning.is_some()),
     };
     // Claude 예산·어댑티브 사고는 MiniMax 직통이 아닐 때만 쓴다.
     let thinking_on = minimax.is_none() && thinking_enabled == Some(true);
@@ -615,7 +665,7 @@ pub(crate) fn build_request_with(model: &Model, context: &Context, options: &Str
     } else if model.reasoning && minimax == Some(MiniMaxThinkingMode::Toggle) {
         // MiniMax Messages 끝점은 기본이 끔이고 켜기·끄기만 받는다. Claude 예산·강도는 보내지 않는다.
         thinking = Some(json!({"type": if thinking_enabled == Some(true) { "adaptive" } else { "disabled" }}));
-    } else if let (true, Some(effort)) = (thinking_on, options.reasoning) {
+    } else if let (true, Some(effort)) = (thinking_on, effective_reasoning) {
         if adaptive {
             let mut t = json!({"type": "adaptive"});
             if supports_adaptive_thinking_display(&model.id) {
@@ -2178,5 +2228,66 @@ data: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":1,"out
         let tc = msg.tool_calls().next().unwrap();
         assert_eq!(tc.incomplete_arguments_reason.as_deref(), Some("truncated"));
         assert_eq!(tc.arguments, json!({"k": 1}));
+    }
+
+    #[test]
+    fn signed_base_url_query_preserved_and_fable_restrictions_and_prefix_invalidation() {
+        assert_eq!(
+            normalize_base_url("https://proxy.example/anthropic/v1/?sig=abc/v1"),
+            "https://proxy.example/anthropic?sig=abc/v1"
+        );
+        assert_eq!(
+            build_anthropic_messages_url("https://proxy.example/v1?sig=abc/v1", Some("beta=true")),
+            "https://proxy.example/v1/messages?sig=abc/v1&beta=true"
+        );
+
+        let mut fable = m();
+        fable.id = "claude-fable-5-2".into();
+        fable.reasoning = true;
+        fable.thinking = Some(gjc_core::ThinkingConfig {
+            mode: Some("anthropic-adaptive".into()),
+            levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
+            ..Default::default()
+        });
+        let ctx = Context { system_prompt: vec![], messages: vec![Message::user_text("hi")], tools: None };
+        let mut opts = StreamOptions { temperature: Some(0.5), ..Default::default() };
+        // Fable 5.2 omits temperature and does not emit thinking.type = "disabled" when off.
+        let req_off = build_request(&fable, &ctx, &opts);
+        assert!(req_off.body.get("temperature").is_none());
+        assert!(req_off.body.get("thinking").is_none());
+        // Fable 5.2 supports max effort on adaptive thinking.
+        opts.reasoning = Some(Effort::Max);
+        let req_max = build_request(&fable, &ctx, &opts);
+        assert_eq!(req_max.body["thinking"]["type"], "adaptive");
+        assert_eq!(req_max.body["output_config"]["effort"], "max");
+
+        // Prefix-invalidated thinking dropped on signing Anthropic endpoint, kept on non-signing zai endpoint.
+        let mut prev = AssistantMessage::empty("anthropic-messages", "anthropic", "claude-fable-5-2");
+        prev.content = vec![
+            AssistantContent::Thinking(ThinkingContent {
+                thinking: "old thought".into(),
+                thinking_signature: Some("sig-1".into()),
+                ..Default::default()
+            }),
+            AssistantContent::Text(TextContent { text: "reply".into(), text_signature: None }),
+        ];
+        prev.mark_thinking_prefix_invalidated();
+        let converted = convert_messages(&[Message::Assistant(prev), Message::user_text("next")], &fable);
+        assert_eq!(converted[0]["content"], json!([{"type": "text", "text": "reply"}]));
+
+        let mut zai = model(Api::AnthropicMessages, "zai", "glm-5");
+        zai.base_url = "https://api.z.ai/api/anthropic".into();
+        let mut z_prev = AssistantMessage::empty("anthropic-messages", "zai", "glm-5");
+        z_prev.content = vec![
+            AssistantContent::Thinking(ThinkingContent {
+                thinking: "zai thought".into(),
+                thinking_signature: None,
+                ..Default::default()
+            }),
+            AssistantContent::Text(TextContent { text: "ok".into(), text_signature: None }),
+        ];
+        z_prev.mark_thinking_prefix_invalidated();
+        let z_conv = convert_messages(&[Message::Assistant(z_prev), Message::user_text("next")], &zai);
+        assert_eq!(z_conv[0]["content"][0]["type"], "thinking");
     }
 }

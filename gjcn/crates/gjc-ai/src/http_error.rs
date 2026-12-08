@@ -86,7 +86,7 @@ fn sdk_message(api: Api, status: u16, body: &str) -> String {
         Api::AnthropicMessages => parsed.as_ref(),
         Api::OpenAiCompletions | Api::OpenAiResponses | Api::AzureOpenAiResponses | Api::GrokCliResponses => parsed.as_ref().and_then(|v| v.get("error")),
         // Bedrock은 SDK 문구를 쓰지 않는다(`Bedrock HTTP <상태>: <본문>`, `bedrock.rs`). 이 함수에 오지 않는다.
-        Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::OpenAiCodexResponses => None,
+        Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::OpenAiCodexResponses | Api::AntigravityAcp => None,
     };
     let message = error.and_then(|e| e.get("message")).filter(|m| truthy(m));
     let text = match message {

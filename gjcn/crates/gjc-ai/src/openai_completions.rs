@@ -20,17 +20,18 @@ use crate::partial_json::{finalize_tool_arguments, parse_streaming_json};
 use crate::unicode_escape::capture_unicode_escape_evidence;
 use crate::sse::SseEvent;
 use crate::stream_filters::{
-    DEFAULT_REPETITION_THRESHOLD, MINIMAX_THINK_CLOSE_TAGS, MINIMAX_THINK_OPEN_TAGS, REPETITION_GUARD_STOP_MESSAGE, StreamRepetitionGuard,
-    ToolCallHealer, ToolFenceStripper, find_first_tag, model_may_leak_kimi_tool_calls, strip_deepseek_special_tokens,
+    DEFAULT_REPETITION_THRESHOLD, DsmlToolCallHealer, HealedToolCall, MINIMAX_THINK_CLOSE_TAGS, MINIMAX_THINK_OPEN_TAGS,
+    REPETITION_GUARD_STOP_MESSAGE, StreamRepetitionGuard, ToolCallHealer, ToolFenceStripper, VeniceMalformedDsmlFilter,
+    find_first_tag, model_may_leak_kimi_tool_calls, strip_deepseek_special_tokens,
     trailing_partial_deepseek_token_len, trailing_partial_tag_len,
 };
 use crate::transform::transform_messages;
 use gjc_core::{
     AssistantContent, AssistantMessage, AssistantMessageEvent as E, Context, DeveloperMessage, Effort, Message, Model, StopReason,
-    StreamOptions, TextContent, ThinkingContent, ToolCall, ToolSpec, UserContent, UserContentBlock, UserMessage,
+    StreamOptions, TextContent, ThinkingContent, ToolCall, ToolChoice, ToolSpec, UserContent, UserContentBlock, UserMessage,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// 요청 주소가 추론 강도 제어를 확인해 둔 곳인가(원본 `isAuditedOpenAIReasoningTransport`, `openai-completions-compat.ts:103`).
@@ -931,6 +932,20 @@ pub struct Decoder {
     /// 원본 `stripDeepseekChatTemplateTokens`(nvidia·deepseek 공급자의 deepseek 모델): 새어 나온 템플릿 토큰을 글에서 지운다.
     deepseek_strip: bool,
     deepseek_buf: String,
+    /// 원본 #8154: Venice DeepSeek의 깨진 `_i` DSML 누출 필터.
+    venice_filter: VeniceMalformedDsmlFilter,
+    /// 원본 #7807: DeepSeek DSML 도구 호출 복구기(스트림 끝에서 구조화 호출과 대조).
+    dsml: Option<DsmlToolCallHealer>,
+    recovered_dsml: Vec<(HealedToolCall, usize)>,
+    offered_tool_names: HashSet<String>,
+    submitted_tool_names: HashSet<String>,
+    effective_tool_choice: Option<Value>,
+    logical_tool_choice: Option<ToolChoice>,
+    /// 블록마다 고유 ID(`asm.msg.content`와 1:1 유지)와 지연 블록 이벤트 버퍼(DSML 복구 삽입 시 contentIndex 일관성 유지).
+    next_block_id: usize,
+    block_ids: Vec<usize>,
+    defer_events: bool,
+    deferred_events: Vec<(usize, E)>,
     /// 원본 `kimiHealer`: 글로 새어 나온 Kimi 도구 호출 구간을 호출로 되살린다.
     kimi: Option<ToolCallHealer>,
     healed_emitted: bool,
@@ -940,7 +955,62 @@ pub struct Decoder {
     thinking_guard: StreamRepetitionGuard,
     /// 감시가 걸린 시각과 그 뒤 소비한 청크 수(원본 `repetitionTrippedAt`·`repetitionDrainedChunks`).
     repetition: Option<(Instant, usize)>,
+    /// 원본 #7926: Gemini 추론 요약 머리말 폭주 감지기.
+    gemini_header_run: Option<crate::thinking_loop::GeminiHeaderRunDetector>,
+    gemini_header_runaway_self_abort: bool,
     abort_requested: bool,
+}
+
+/// 원본 `extractToolChoiceLevel`: OpenAI 와이어 `tool_choice`에서 요청 등급과 지정 도구 이름을 뽑는다.
+fn extract_wire_tool_choice_level(choice: Option<&Value>) -> (&'static str, Option<String>) {
+    match choice {
+        Some(Value::String(s)) if s == "none" => ("none", None),
+        Some(Value::String(s)) if s == "required" => ("required", None),
+        Some(Value::Object(obj)) if obj.get("type").and_then(Value::as_str) == Some("function") => {
+            if let Some(name) = obj.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) {
+                ("named", Some(name.to_string()))
+            } else {
+                ("auto", None)
+            }
+        }
+        _ => ("auto", None),
+    }
+}
+
+/// 원본 `areJsonValuesEqual`: JSON 숫자 정수/실수 동등성(예: `1 == 1.0`)을 포함한 구조적 값 비교.
+fn are_json_values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => x == y || x.as_f64().zip(y.as_f64()).is_some_and(|(fx, fy)| fx == fy),
+        (Value::Array(xs), Value::Array(ys)) => xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| are_json_values_equal(x, y)),
+        (Value::Object(xo), Value::Object(yo)) => {
+            xo.len() == yo.len() && xo.iter().all(|(k, xv)| yo.get(k).is_some_and(|yv| are_json_values_equal(xv, yv)))
+        }
+        _ => false,
+    }
+}
+
+fn remap_event_content_index(ev: &mut E, new_index: usize) -> Option<usize> {
+    match ev {
+        E::TextStart { content_index, .. }
+        | E::TextDelta { content_index, .. }
+        | E::TextEnd { content_index, .. }
+        | E::ThinkingStart { content_index, .. }
+        | E::ThinkingDelta { content_index, .. }
+        | E::ThinkingEnd { content_index, .. }
+        | E::ReasoningSummaryStart { content_index, .. }
+        | E::ReasoningSummaryDelta { content_index, .. }
+        | E::ReasoningSummaryEnd { content_index, .. }
+        | E::ToolCallStart { content_index, .. }
+        | E::ToolCallDelta { content_index, .. }
+        | E::ToolCallEnd { content_index, .. } => {
+            *content_index = new_index;
+            Some(new_index)
+        }
+        _ => None,
+    }
 }
 
 /// 감시가 걸린 뒤 늦게 오는 도구 호출을 기다리는 창(원본 `REPETITION_DRAIN_*`).
@@ -960,6 +1030,10 @@ fn map_finish_reason(r: &str) -> (StopReason, Option<String>) {
 
 impl Decoder {
     pub fn new(model: &Model) -> Self {
+        let is_deepseek_id = model.id.to_ascii_lowercase().contains("deepseek");
+        let deepseek_strip = is_deepseek_id && (model.provider == "nvidia" || model.provider == "deepseek");
+        let dsml = (is_deepseek_id && !deepseek_strip)
+            .then(|| DsmlToolCallHealer::new(DsmlToolCallHealer::random_id_prefix(), false));
         Self {
             asm: Assembler::new(model),
             model: model.clone(),
@@ -970,16 +1044,94 @@ impl Decoder {
             minimax_tags: model.provider == "minimax-code" || model.provider == "minimax-code-cn",
             tag_buf: String::new(),
             in_tag_thinking: false,
-            deepseek_strip: model.id.to_lowercase().contains("deepseek") && (model.provider == "nvidia" || model.provider == "deepseek"),
+            deepseek_strip,
             deepseek_buf: String::new(),
+            venice_filter: VeniceMalformedDsmlFilter::new(false),
+            dsml,
+            recovered_dsml: Vec::new(),
+            offered_tool_names: HashSet::new(),
+            submitted_tool_names: HashSet::new(),
+            effective_tool_choice: None,
+            logical_tool_choice: None,
+            next_block_id: 0,
+            block_ids: Vec::new(),
+            defer_events: false,
+            deferred_events: Vec::new(),
             kimi: model_may_leak_kimi_tool_calls(&model.provider, &model.id).then(ToolCallHealer::default),
             healed_emitted: false,
             fence: ToolFenceStripper::default(),
             last_thinking_sig: None,
             thinking_guard: StreamRepetitionGuard::new(DEFAULT_REPETITION_THRESHOLD),
             repetition: None,
+            gemini_header_run: crate::thinking_loop::is_gemini_model(&model.id)
+                .then(crate::thinking_loop::GeminiHeaderRunDetector::new),
+            gemini_header_runaway_self_abort: false,
             abort_requested: false,
         }
+    }
+
+    /// 요청에 실어 보낸 도구·`tool_choice` 정보를 디코더에 알려 DSML 복구 게이트 및 Venice 필터를 구성한다(#7807, #8154).
+    pub fn with_request_context(mut self, offered_tools: &[ToolSpec], body: &Value, logical_tool_choice: Option<ToolChoice>) -> Self {
+        self.offered_tool_names = offered_tools.iter().map(|t| t.name.clone()).collect();
+        self.submitted_tool_names = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                (t.get("type").and_then(Value::as_str) == Some("function"))
+                    .then(|| t.pointer("/function/name").and_then(Value::as_str).map(str::to_string))
+                    .flatten()
+            })
+            .collect();
+        self.effective_tool_choice = body
+            .get("tool_choice")
+            .cloned()
+            .or_else(|| self.model.compat.pointer("/extraBody/tool_choice").cloned());
+        self.logical_tool_choice = logical_tool_choice;
+
+        let wire_level = extract_wire_tool_choice_level(self.effective_tool_choice.as_ref()).0;
+        let logical_level = crate::tool_choice::requested_tool_choice_level(logical_tool_choice.as_ref()).0;
+        let check_malformed_venice = self.model.provider == "venice"
+            && self.model.id.to_ascii_lowercase().contains("deepseek")
+            && !self.submitted_tool_names.is_empty()
+            && wire_level != "none"
+            && logical_level != crate::tool_choice::Support::None;
+        self.venice_filter = VeniceMalformedDsmlFilter::new(check_malformed_venice);
+        if self.model.id.to_ascii_lowercase().contains("deepseek") && !self.deepseek_strip {
+            self.dsml = Some(DsmlToolCallHealer::new(DsmlToolCallHealer::random_id_prefix(), check_malformed_venice));
+        }
+        self
+    }
+
+    fn alloc_block_id(&mut self) -> usize {
+        let id = self.next_block_id;
+        self.next_block_id += 1;
+        id
+    }
+
+    fn push_block(&mut self, block: AssistantContent) -> usize {
+        let idx = self.asm.msg.content.len();
+        self.asm.msg.content.push(block);
+        let id = self.alloc_block_id();
+        self.block_ids.push(id);
+        idx
+    }
+
+    fn publish_block_event(&mut self, idx: usize, ev: E, out: &mut Vec<E>) {
+        if self.defer_events {
+            if let Some(&bid) = self.block_ids.get(idx) {
+                self.deferred_events.push((bid, ev));
+            } else {
+                out.push(ev);
+            }
+        } else {
+            out.push(ev);
+        }
+    }
+
+    fn count_tool_calls(&self) -> usize {
+        self.asm.msg.content.iter().filter(|b| matches!(b, AssistantContent::ToolCall(_))).count()
     }
 
     /// 보낸 요청의 `service_tier`(원본은 이 값을 바로 `output.serviceTier`로 적는다).
@@ -1134,28 +1286,66 @@ impl Decoder {
     }
 
     /// 원본 `emitHealedToolCall`: 되살린 호출을 시작·델타·끝 이벤트로 한 번에 낸다.
+    /// `before_block_id`가 있으면 그 블록 바로 앞에 끼워 넣는다(DSML 복구 시 원래 발화 순서를 지킨다).
+    fn emit_healed_tool_call(&mut self, call: HealedToolCall, before_block_id: Option<usize>, out: &mut Vec<E>) {
+        self.finish_current(out);
+        let escaped = call.escaped_unicode_argument_evidence.is_some();
+        let mut tc = ToolCall {
+            id: call.id,
+            name: call.name,
+            arguments: parse_streaming_json(&call.arguments),
+            escaped_non_ascii_arguments: escaped.then_some(true),
+            escaped_unicode_argument_evidence: call.escaped_unicode_argument_evidence,
+            ..Default::default()
+        };
+        if call.incomplete {
+            tc.incomplete_arguments = Some(true);
+            tc.incomplete_arguments_reason = Some("malformed".into());
+        }
+        let bid = self.alloc_block_id();
+        let idx = if let Some(target_bid) = before_block_id
+            && let Some(pos) = self.block_ids.iter().position(|&id| id == target_bid)
+        {
+            self.asm.msg.content.insert(pos, AssistantContent::ToolCall(tc));
+            self.block_ids.insert(pos, bid);
+            pos
+        } else {
+            let pos = self.asm.msg.content.len();
+            self.asm.msg.content.push(AssistantContent::ToolCall(tc));
+            self.block_ids.push(bid);
+            pos
+        };
+        let snap1 = self.asm.msg.snapshot();
+        self.publish_block_event(idx, E::ToolCallStart { content_index: idx, partial: snap1 }, out);
+        let snap2 = self.asm.msg.snapshot();
+        self.publish_block_event(idx, E::ToolCallDelta { content_index: idx, delta: call.arguments.clone(), partial: snap2 }, out);
+        self.cur = Cur::Tool { idx, partial: call.arguments, wire_index: None };
+        self.finish_current(out);
+        self.healed_emitted = true;
+    }
+
     fn flush_healed_tool_calls(&mut self, out: &mut Vec<E>) {
         let calls = match &mut self.kimi {
             Some(h) => h.drain_completed(),
             None => return,
         };
         for call in calls {
-            self.finish_current(out);
-            let idx = self.asm.msg.content.len();
-            let escaped = call.escaped_unicode_argument_evidence.is_some();
-            self.asm.msg.content.push(AssistantContent::ToolCall(ToolCall {
-                id: call.id,
-                name: call.name,
-                arguments: parse_streaming_json(&call.arguments),
-                escaped_non_ascii_arguments: escaped.then_some(true),
-                escaped_unicode_argument_evidence: call.escaped_unicode_argument_evidence,
-                ..Default::default()
-            }));
-            out.push(E::ToolCallStart { content_index: idx, partial: self.asm.msg.snapshot() });
-            out.push(E::ToolCallDelta { content_index: idx, delta: call.arguments.clone(), partial: self.asm.msg.snapshot() });
-            self.cur = Cur::Tool { idx, partial: call.arguments, wire_index: None };
-            self.finish_current(out);
-            self.healed_emitted = true;
+            self.emit_healed_tool_call(call, None, out);
+        }
+    }
+
+    fn collect_dsml_tool_calls(&mut self) {
+        let calls = match &mut self.dsml {
+            Some(h) => h.drain_completed(),
+            None => return,
+        };
+        if calls.is_empty() {
+            return;
+        }
+        let structured_before = self.count_tool_calls();
+        self.defer_events = true;
+        for call in calls {
+            self.recovered_dsml.push((call, structured_before));
         }
     }
 
@@ -1202,12 +1392,16 @@ impl Decoder {
             Cur::None => {}
             Cur::Text(idx) => {
                 if let Some(AssistantContent::Text(t)) = self.asm.msg.content.get(idx) {
-                    out.push(E::TextEnd { content_index: idx, content: t.text.clone(), partial: self.asm.msg.snapshot() });
+                    let content = t.text.clone();
+                    let snap = self.asm.msg.snapshot();
+                    self.publish_block_event(idx, E::TextEnd { content_index: idx, content, partial: snap }, out);
                 }
             }
             Cur::Thinking(idx, _) => {
                 if let Some(AssistantContent::Thinking(t)) = self.asm.msg.content.get(idx) {
-                    out.push(E::ThinkingEnd { content_index: idx, content: t.thinking.clone(), partial: self.asm.msg.snapshot() });
+                    let content = t.thinking.clone();
+                    let snap = self.asm.msg.snapshot();
+                    self.publish_block_event(idx, E::ThinkingEnd { content_index: idx, content, partial: snap }, out);
                 }
             }
             Cur::Tool { idx, partial, .. } => {
@@ -1223,13 +1417,25 @@ impl Decoder {
                     call = Some(tc.clone());
                 }
                 if let Some(tool_call) = call {
-                    out.push(E::ToolCallEnd { content_index: idx, tool_call, partial: self.asm.msg.snapshot() });
+                    let snap = self.asm.msg.snapshot();
+                    self.publish_block_event(idx, E::ToolCallEnd { content_index: idx, tool_call, partial: snap }, out);
                 }
             }
         }
     }
 
     fn finalize(&mut self, out: &mut Vec<E>) {
+        let venice_tail = self.venice_filter.flush_tail();
+        if !venice_tail.is_empty() {
+            let clean = match &mut self.dsml {
+                Some(h) => h.feed(&venice_tail),
+                None => venice_tail,
+            };
+            if !clean.is_empty() {
+                self.append_text_delta(&clean, out);
+            }
+            self.collect_dsml_tool_calls();
+        }
         if self.minimax_tags && !self.tag_buf.is_empty() {
             let rest = std::mem::take(&mut self.tag_buf);
             if self.in_tag_thinking { self.append_thinking_delta(&rest, None, out) } else { self.append_text_delta(&rest, out) }
@@ -1244,18 +1450,127 @@ impl Decoder {
         // 줄바꿈 없이 끝난 마지막 반복도 센다(정상 종료 갈래에서만).
         self.thinking_guard.finalize();
         self.note_repetition_trip();
+
+        // 길이 제한으로 잘린 구조화 도구 호출을 먼저 닫아 표시한다(복구 호출이 닫기 전에).
+        if self.asm.msg.stop_reason == StopReason::Length
+            && let Cur::Tool { idx, partial, .. } = &self.cur
+            && !crate::partial_json::is_complete_json(partial)
+            && let Some(AssistantContent::ToolCall(tc)) = self.asm.msg.content.get_mut(*idx)
+        {
+            tc.incomplete_arguments = Some(true);
+            tc.incomplete_arguments_reason = Some("truncated".into());
+        }
+
         if let Some(h) = &mut self.kimi {
             let trailing = h.flush_pending();
             self.append_text_delta(&trailing, out);
             self.flush_healed_tool_calls(out);
-            // 표지를 흘리는 호스트는 대개 `finish_reason: stop`을 보낸다. 자연 종료만 toolUse로 올린다.
-            if self.healed_emitted && self.asm.msg.stop_reason == StopReason::Stop {
-                self.asm.msg.stop_reason = StopReason::ToolUse;
+        }
+
+        if self.dsml.is_some() {
+            let trailing = self.dsml.as_mut().map(DsmlToolCallHealer::flush_pending).unwrap_or_default();
+            if !trailing.is_empty() {
+                self.append_text_delta(&trailing, out);
+            }
+            self.collect_dsml_tool_calls();
+
+            let (wire_level, wire_target) = extract_wire_tool_choice_level(self.effective_tool_choice.as_ref());
+            let (logical_level, logical_target) = crate::tool_choice::requested_tool_choice_level(self.logical_tool_choice.as_ref());
+            let reject_all = wire_level == "none" || logical_level == crate::tool_choice::Support::None;
+            let allowed_names: Vec<String> = [wire_target, logical_target.map(str::to_string)].into_iter().flatten().collect();
+
+            // 구조화 호출 목록(이름, 인자, incomplete, block_id)을 미리 떠서 대조한다.
+            let structured: Vec<(String, Value, bool, usize)> = self
+                .asm
+                .msg
+                .content
+                .iter()
+                .zip(self.block_ids.iter().copied())
+                .filter_map(|(b, bid)| match b {
+                    AssistantContent::ToolCall(tc) => Some((
+                        tc.name.clone(),
+                        tc.arguments.clone(),
+                        tc.incomplete_arguments == Some(true),
+                        bid,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let mut matched_structured: HashSet<usize> = HashSet::new();
+            let recovered = std::mem::take(&mut self.recovered_dsml);
+            for (call, structured_before) in recovered {
+                if reject_all
+                    || call.incomplete
+                    || !self.offered_tool_names.contains(&call.name)
+                    || !self.submitted_tool_names.contains(&call.name)
+                    || !allowed_names.iter().all(|n| n == &call.name)
+                {
+                    continue;
+                }
+                let recovered_args = parse_streaming_json(&call.arguments);
+                let dup_idx = structured.iter().enumerate().position(|(i, (name, args, inc, _))| {
+                    !matched_structured.contains(&i)
+                        && !*inc
+                        && name == &call.name
+                        && are_json_values_equal(args, &recovered_args)
+                });
+                if let Some(idx) = dup_idx {
+                    matched_structured.insert(idx);
+                    continue;
+                }
+                let before_bid = structured.get(structured_before).map(|(_, _, _, bid)| *bid);
+                self.emit_healed_tool_call(call, before_bid, out);
             }
         }
+
+        if self.healed_emitted && self.asm.msg.stop_reason == StopReason::Stop {
+            // 표지를 흘리는 호스트는 대개 `finish_reason: stop`을 보낸다. 자연 종료만 toolUse로 올린다.
+            self.asm.msg.stop_reason = StopReason::ToolUse;
+        }
         self.finish_current(out);
+
+        if self.defer_events {
+            let final_index_by_id: std::collections::HashMap<usize, usize> =
+                self.block_ids.iter().enumerate().map(|(i, &bid)| (bid, i)).collect();
+            let mut ordered: Vec<(usize, E)> = std::mem::take(&mut self.deferred_events)
+                .into_iter()
+                .map(|(bid, mut ev)| {
+                    let idx = final_index_by_id.get(&bid).copied().unwrap_or(usize::MAX);
+                    remap_event_content_index(&mut ev, idx);
+                    (idx, ev)
+                })
+                .collect();
+            ordered.sort_by_key(|(idx, _)| *idx);
+            for (_, ev) in ordered {
+                out.push(ev);
+            }
+            self.defer_events = false;
+        }
+
         if self.repetition.is_some() {
             self.repetition_stop(out);
+            return;
+        }
+        if self.gemini_header_runaway_self_abort {
+            let count = self.gemini_header_run.as_ref().map_or(0, |d| d.count());
+            let f = Failure {
+                message: crate::thinking_loop::runaway_error_message(count),
+                code: Some(crate::thinking_loop::GEMINI_HEADER_RUNAWAY_ERROR_CODE.into()),
+                ..Default::default()
+            };
+            self.asm.fail(out, f);
+            return;
+        }
+        if self.venice_filter.detected_malformed()
+            && matches!(self.asm.msg.stop_reason, StopReason::Stop | StopReason::ToolUse)
+            && self.count_tool_calls() == 0
+        {
+            let f = Failure {
+                message: "Venice DeepSeek returned malformed tool-call markup without a structured tool call.".into(),
+                code: Some("venice_deepseek_malformed_tool_call".into()),
+                ..Default::default()
+            };
+            self.asm.fail(out, f);
             return;
         }
         let u = &self.asm.msg.usage;
@@ -1344,8 +1659,11 @@ impl Decoder {
             self.asm.msg.error_message = Some("Provider returned a safety refusal".into());
         }
 
-        let content = streaming_content_text(delta.get("content"));
+        let content = self.venice_filter.feed(&streaming_content_text(delta.get("content")));
         if !content.is_empty() {
+            if let Some(detector) = &mut self.gemini_header_run {
+                detector.reset();
+            }
             self.asm.mark_first_token();
             if self.minimax_tags {
                 self.tag_buf.push_str(&content);
@@ -1353,6 +1671,12 @@ impl Decoder {
             } else if self.deepseek_strip {
                 self.deepseek_buf.push_str(&content);
                 self.flush_deepseek(false, out);
+            } else if self.dsml.is_some() {
+                let clean = self.dsml.as_mut().map(|h| h.feed(&content)).unwrap_or_default();
+                if !clean.is_empty() {
+                    self.append_text_delta(&clean, out);
+                }
+                self.collect_dsml_tool_calls();
             } else if let Some(h) = &mut self.kimi {
                 // 같은 청크에 구조화 tool_calls도 있으면 표지만 지우고 되살린 호출은 버린다(이중 실행 방지).
                 if delta.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
@@ -1373,12 +1697,26 @@ impl Decoder {
             .find_map(|f| delta.get(f).and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| (f, s)));
         if let Some((field, text)) = reasoning {
             self.append_thinking_delta(text, Some(field), out);
+            if let Some(detector) = &mut self.gemini_header_run
+                && detector.push(text)
+            {
+                self.gemini_header_runaway_self_abort = true;
+            }
         }
 
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            if !calls.is_empty()
+                && let Some(detector) = &mut self.gemini_header_run
+            {
+                detector.reset();
+            }
             for tc in calls {
                 self.tool_delta(tc, out);
             }
+        }
+
+        if self.gemini_header_runaway_self_abort && self.repetition.is_none() {
+            self.abort_requested = true;
         }
 
         if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
@@ -1403,18 +1741,19 @@ impl Decoder {
             Cur::Text(i) => *i,
             _ => {
                 self.finish_current(out);
-                let idx = self.asm.msg.content.len();
-                self.asm.msg.content.push(AssistantContent::Text(TextContent { text: String::new(), text_signature: None }));
+                let idx = self.push_block(AssistantContent::Text(TextContent { text: String::new(), text_signature: None }));
                 self.cur = Cur::Text(idx);
                 self.asm.mark_first_token();
-                out.push(E::TextStart { content_index: idx, partial: self.asm.msg.snapshot() });
+                let snap = self.asm.msg.snapshot();
+                self.publish_block_event(idx, E::TextStart { content_index: idx, partial: snap }, out);
                 idx
             }
         };
         if let Some(AssistantContent::Text(t)) = self.asm.msg.content.get_mut(idx) {
             t.text.push_str(text);
         }
-        out.push(E::TextDelta { content_index: idx, delta: text.to_string(), partial: self.asm.msg.snapshot() });
+        let snap = self.asm.msg.snapshot();
+        self.publish_block_event(idx, E::TextDelta { content_index: idx, delta: text.to_string(), partial: snap }, out);
     }
 
     /// 원본 `appendThinking`: 서명이 있고 지금 블록 서명과 다르면 새 블록, 서명이 없으면 지금 추론 블록에 잇는다.
@@ -1423,8 +1762,7 @@ impl Decoder {
             Cur::Thinking(i, f) if sig.is_none() || f.as_deref() == sig => *i,
             _ => {
                 self.finish_current(out);
-                let idx = self.asm.msg.content.len();
-                self.asm.msg.content.push(AssistantContent::Thinking(ThinkingContent {
+                let idx = self.push_block(AssistantContent::Thinking(ThinkingContent {
                     thinking: String::new(),
                     thinking_signature: sig.map(str::to_string),
                     ..Default::default()
@@ -1432,14 +1770,16 @@ impl Decoder {
                 self.cur = Cur::Thinking(idx, sig.map(str::to_string));
                 // 첫 토큰 시각은 부르는 쪽(`append_thinking_delta`)이 찍는다. 도구 호출만 있는 응답에는 `ttft`가 없다
                 // (실측 `parity/out/host/wire-orig.txt`).
-                out.push(E::ThinkingStart { content_index: idx, partial: self.asm.msg.snapshot() });
+                let snap = self.asm.msg.snapshot();
+                self.publish_block_event(idx, E::ThinkingStart { content_index: idx, partial: snap }, out);
                 idx
             }
         };
         if let Some(AssistantContent::Thinking(t)) = self.asm.msg.content.get_mut(idx) {
             t.thinking.push_str(text);
         }
-        out.push(E::ThinkingDelta { content_index: idx, delta: text.to_string(), partial: self.asm.msg.snapshot() });
+        let snap = self.asm.msg.snapshot();
+        self.publish_block_event(idx, E::ThinkingDelta { content_index: idx, delta: text.to_string(), partial: snap }, out);
     }
 
     fn tool_delta(&mut self, tc: &Value, out: &mut Vec<E>) {
@@ -1464,15 +1804,15 @@ impl Decoder {
         };
         if !continues {
             self.finish_current(out);
-            let idx = self.asm.msg.content.len();
-            self.asm.msg.content.push(AssistantContent::ToolCall(ToolCall {
+            let idx = self.push_block(AssistantContent::ToolCall(ToolCall {
                 id: id.unwrap_or("").to_string(),
                 name: name.unwrap_or("").to_string(),
                 arguments: json!({}),
                 ..Default::default()
             }));
             self.cur = Cur::Tool { idx, partial: String::new(), wire_index };
-            out.push(E::ToolCallStart { content_index: idx, partial: self.asm.msg.snapshot() });
+            let snap = self.asm.msg.snapshot();
+            self.publish_block_event(idx, E::ToolCallStart { content_index: idx, partial: snap }, out);
         }
         let Cur::Tool { idx, partial, .. } = &mut self.cur else { return };
         let idx = *idx;
@@ -1488,7 +1828,8 @@ impl Decoder {
             partial.push_str(args);
             call.arguments = parse_streaming_json(partial);
         }
-        out.push(E::ToolCallDelta { content_index: idx, delta: args.to_string(), partial: self.asm.msg.snapshot() });
+        let snap = self.asm.msg.snapshot();
+        self.publish_block_event(idx, E::ToolCallDelta { content_index: idx, delta: args.to_string(), partial: snap }, out);
     }
 }
 
@@ -2193,5 +2534,63 @@ mod tests {
         ds.id = "deepseek/deepseek-chat".into();
         ds.base_url = "https://openrouter.ai/api/v1".into();
         assert!(build_request(&ds, &ctx, &opts).body["tools"][0]["function"].get("strict").is_none());
+    }
+
+    #[test]
+    fn dsml_recovery_venice_malformed_and_gemini_header_runaway() {
+        let bash_tool = ToolSpec {
+            name: "bash".into(),
+            description: "run".into(),
+            parameters: json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+            ..Default::default()
+        };
+        let req_body = json!({"tools": [{"type": "function", "function": {"name": "bash"}}]});
+
+        // 1. DSML recovery emits recovered tool call and promotes stop -> toolUse.
+        let ds_model = model(Api::OpenAiCompletions, "openrouter", "deepseek/deepseek-v3.2");
+        let mut dec = Decoder::new(&ds_model).with_request_context(std::slice::from_ref(&bash_tool), &req_body, None);
+        let chunk = json!({
+            "choices": [{
+                "delta": {"content": "Checking.\n<｜DSML｜tool_calls><｜DSML｜invoke name=\"bash\"><｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"},
+                "finish_reason": "stop"
+            }]
+        });
+        let mut evs = dec.on_event(&SseEvent { event: None, data: chunk.to_string(), id: None, raw: vec![], carried: vec![] });
+        evs.extend(dec.finish());
+        let msg = check_invariants(&evs);
+        assert_eq!(msg.stop_reason, StopReason::ToolUse);
+        let calls: Vec<_> = msg.tool_calls().collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments, json!({"command": "ls"}));
+
+        // 2. Venice malformed `_i` + `command` payload fails with venice_deepseek_malformed_tool_call.
+        let venice = model(Api::OpenAiCompletions, "venice", "deepseek-v3.2");
+        let mut vdec = Decoder::new(&venice).with_request_context(std::slice::from_ref(&bash_tool), &req_body, None);
+        let vchunk = json!({
+            "choices": [{
+                "delta": {"content": "Let me check <｜DSML｜ invoke name=\"_i\" string=\"true\">test</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>"},
+                "finish_reason": "stop"
+            }]
+        });
+        let mut vevs = vdec.on_event(&SseEvent { event: None, data: vchunk.to_string(), id: None, raw: vec![], carried: vec![] });
+        vevs.extend(vdec.finish());
+        let vmsg = check_invariants(&vevs);
+        assert_eq!(vmsg.stop_reason, StopReason::Error);
+        assert_eq!(vmsg.error_code.as_deref(), Some("venice_deepseek_malformed_tool_call"));
+
+        // 3. Gemini reasoning-summary header runaway trips abort_requested and fails with gemini_header_runaway.
+        let gem = model(Api::OpenAiCompletions, "openrouter", "google/gemini-3-pro-preview");
+        let mut gdec = Decoder::new(&gem);
+        let mut gevs = Vec::new();
+        for i in 0..64 {
+            let c = json!({"choices": [{"delta": {"reasoning": format!("**Step {i}**\n")}}]});
+            gevs.extend(gdec.on_event(&SseEvent { event: None, data: c.to_string(), id: None, raw: vec![], carried: vec![] }));
+        }
+        assert!(gdec.abort_requested());
+        gevs.extend(gdec.finish());
+        let gmsg = check_invariants(&gevs);
+        assert_eq!(gmsg.stop_reason, StopReason::Error);
+        assert_eq!(gmsg.error_code.as_deref(), Some(crate::thinking_loop::GEMINI_HEADER_RUNAWAY_ERROR_CODE));
     }
 }

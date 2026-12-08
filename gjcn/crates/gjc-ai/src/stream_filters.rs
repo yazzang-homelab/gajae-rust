@@ -34,6 +34,8 @@ pub struct HealedToolCall {
     pub arguments: String,
     /// 정규화 전 날 인자에 안전하지 않은 유니코드 이스케이프가 있었는지와 그 증거.
     pub escaped_unicode_argument_evidence: Option<UnicodeEscapeEvidence>,
+    /// 매개변수가 열린 채 끝나거나 구문이 깨진 호출(실행하지 않고 거부해야 한다).
+    pub incomplete: bool,
 }
 
 /// 원본 `modelMayLeakKimiToolCalls`.
@@ -161,7 +163,13 @@ impl ToolCallHealer {
                 .and_then(|v| serde_json::to_string(&v).ok())
                 .unwrap_or_else(|| raw_args.to_string())
         };
-        self.completed.push(HealedToolCall { id: healed_tool_call_id(), name, arguments, escaped_unicode_argument_evidence: evidence });
+        self.completed.push(HealedToolCall {
+            id: healed_tool_call_id(),
+            name,
+            arguments,
+            escaped_unicode_argument_evidence: evidence,
+            incomplete: false,
+        });
         self.in_call = false;
         self.in_args = false;
         self.pending_id.clear();
@@ -400,6 +408,465 @@ pub fn trailing_partial_deepseek_token_len(text: &str) -> usize {
     tail.len()
 }
 
+// ── DeepSeek DSML 도구 호출 복구 (#7807) & Venice 변형 필터 (#8154) ─────────
+
+const MAX_DSML_TAG_HOLD: usize = 512;
+
+const DSML_TAG_PREFIXES: &[(&str, bool)] = &[
+    ("</｜DSML｜", true),
+    ("</|DSML|", true),
+    ("<｜DSML｜", false),
+    ("<|DSML|", false),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DsmlTagKind {
+    Invoke,
+    Parameter,
+    Wrapper,
+    Unknown,
+}
+
+#[derive(Debug)]
+struct DsmlTag {
+    length: usize,
+    kind: DsmlTagKind,
+    closing: bool,
+    name: Option<String>,
+    string_attr: Option<bool>,
+}
+
+enum DsmlParseResult {
+    Partial,
+    Tag(DsmlTag),
+    NotTag,
+}
+
+fn read_dsml_attribute(attributes: &str, name: &str) -> Option<String> {
+    let pattern = format!(r#"(?:^|\s){name}\s*=\s*(?:"([^"]*)"|'([^']*)')"#);
+    let re = Regex::new(&pattern).ok()?;
+    let caps = re.captures(attributes)?;
+    caps.get(1).or_else(|| caps.get(2)).map(|m| m.as_str().to_string())
+}
+
+/// 원본 `DsmlToolCallHealer`(`utils/tool-call-healing.ts`, #7807):
+/// `delta.content`로 누출된 DeepSeek DSML 도구 호출 마크업을 스트리밍 안전하게 복구한다.
+#[derive(Debug)]
+pub struct DsmlToolCallHealer {
+    buffer: String,
+    offset: usize,
+    in_wrapper: bool,
+    in_call: bool,
+    nesting_depth: usize,
+    in_parameter: bool,
+    incomplete: bool,
+    pending_name: String,
+    pending_invoke_string: Option<bool>,
+    pending_parameter_name: String,
+    pending_parameter_string: bool,
+    pending_value: String,
+    pending_arguments: Vec<String>,
+    next_id: usize,
+    id_prefix: String,
+    strip_orphan_parameter_close: bool,
+    literal_parameter_close: Option<&'static str>,
+    completed: Vec<HealedToolCall>,
+}
+
+impl DsmlToolCallHealer {
+    pub fn new(id_prefix: impl Into<String>, strip_orphan_parameter_close: bool) -> Self {
+        Self {
+            buffer: String::new(),
+            offset: 0,
+            in_wrapper: false,
+            in_call: false,
+            nesting_depth: 0,
+            in_parameter: false,
+            incomplete: false,
+            pending_name: String::new(),
+            pending_invoke_string: None,
+            pending_parameter_name: String::new(),
+            pending_parameter_string: true,
+            pending_value: String::new(),
+            pending_arguments: Vec::new(),
+            next_id: 1,
+            id_prefix: id_prefix.into(),
+            strip_orphan_parameter_close,
+            literal_parameter_close: None,
+            completed: Vec::new(),
+        }
+    }
+
+    /// 스트림마다 고유한 접두사(`dsml_<24hex>`)를 만든다.
+    pub fn random_id_prefix() -> String {
+        let mut bytes = [0u8; 12];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        format!("dsml_{hex}")
+    }
+
+    pub fn feed(&mut self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        self.compact();
+        self.buffer.push_str(text);
+        self.consume()
+    }
+
+    pub fn drain_completed(&mut self) -> Vec<HealedToolCall> {
+        std::mem::take(&mut self.completed)
+    }
+
+    pub fn flush_pending(&mut self) -> String {
+        let tail = self.remaining().to_string();
+        self.buffer.clear();
+        self.offset = 0;
+        if self.in_call { String::new() } else { tail }
+    }
+
+    fn remaining(&self) -> &str {
+        if self.offset == 0 { &self.buffer } else { &self.buffer[self.offset..] }
+    }
+
+    fn compact(&mut self) {
+        if self.offset > 0 {
+            self.buffer.drain(..self.offset);
+            self.offset = 0;
+        }
+    }
+
+    fn is_recognized_prefix(&self) -> bool {
+        let rem = self.remaining();
+        DSML_TAG_PREFIXES.iter().any(|(prefix, _)| rem.starts_with(prefix))
+    }
+
+    fn abandon_call(&mut self) {
+        self.in_call = false;
+        self.nesting_depth = 0;
+        self.in_parameter = false;
+        self.incomplete = false;
+        self.pending_name.clear();
+        self.pending_invoke_string = None;
+        self.pending_parameter_name.clear();
+        self.pending_parameter_string = true;
+        self.pending_value.clear();
+        self.pending_arguments.clear();
+    }
+
+    fn consume(&mut self) -> String {
+        let mut clean = String::new();
+        while self.offset < self.buffer.len() {
+            if self.buffer.as_bytes()[self.offset] == b'<' {
+                match self.parse_tag() {
+                    DsmlParseResult::Partial => {
+                        let limit = if self.is_recognized_prefix() { MAX_DSML_TAG_HOLD } else { MAX_PARTIAL_HOLD };
+                        if self.remaining().encode_utf16().count() <= limit {
+                            break;
+                        }
+                        self.offset += 1;
+                        if self.in_call {
+                            self.incomplete = true;
+                            self.pending_value.push('<');
+                        } else {
+                            clean.push('<');
+                        }
+                        continue;
+                    }
+                    DsmlParseResult::Tag(tag) => {
+                        if !self.in_wrapper && tag.kind != DsmlTagKind::Wrapper {
+                            let raw_tag = &self.buffer[self.offset..self.offset + tag.length];
+                            if raw_tag == r#"<｜DSML｜ invoke name="_i" string="true">"# {
+                                self.literal_parameter_close = Some("</｜DSML｜ parameter>");
+                            } else if raw_tag == r#"<|DSML| invoke name="_i" string="true">"# {
+                                self.literal_parameter_close = Some("</|DSML| parameter>");
+                            }
+                            let literal_close = self.literal_parameter_close == Some(raw_tag);
+                            if literal_close {
+                                self.literal_parameter_close = None;
+                            }
+                            if literal_close
+                                || !self.strip_orphan_parameter_close
+                                || (raw_tag != "</｜DSML｜ parameter>" && raw_tag != "</|DSML| parameter>")
+                            {
+                                clean.push_str(raw_tag);
+                            }
+                            self.offset += tag.length;
+                            continue;
+                        }
+                        self.offset += tag.length;
+                        self.handle_tag(tag);
+                        continue;
+                    }
+                    DsmlParseResult::NotTag => {}
+                }
+            }
+            let ch = self.remaining().chars().next().expect("남은 글이 있다");
+            self.offset += ch.len_utf8();
+            if self.in_call {
+                self.pending_value.push(ch);
+            } else {
+                clean.push(ch);
+            }
+        }
+        clean
+    }
+
+    fn parse_tag(&self) -> DsmlParseResult {
+        let rem = self.remaining();
+        let matched = DSML_TAG_PREFIXES.iter().find(|(prefix, _)| rem.starts_with(prefix));
+        let Some(&(prefix, closing)) = matched else {
+            if DSML_TAG_PREFIXES.iter().any(|(prefix, _)| prefix.starts_with(rem)) {
+                return DsmlParseResult::Partial;
+            }
+            return DsmlParseResult::NotTag;
+        };
+        let Some(rel_end) = rem[prefix.len()..].find('>') else {
+            return DsmlParseResult::Partial;
+        };
+        let end = prefix.len() + rel_end;
+        let body = rem[prefix.len()..end].trim();
+        let length = end + 1;
+        static TAG_RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?s)^([A-Za-z_][\w-]*)(?:\s+(.*))?$").expect("정규식"));
+        let Some(caps) = TAG_RE.captures(body) else {
+            return DsmlParseResult::Tag(DsmlTag { length, kind: DsmlTagKind::Unknown, closing, name: None, string_attr: None });
+        };
+        let tag_name = &caps[1];
+        if tag_name == "calls" || tag_name == "tool_calls" {
+            return DsmlParseResult::Tag(DsmlTag { length, kind: DsmlTagKind::Wrapper, closing, name: None, string_attr: None });
+        }
+        let kind = match tag_name {
+            "invoke" => DsmlTagKind::Invoke,
+            "parameter" => DsmlTagKind::Parameter,
+            _ => {
+                return DsmlParseResult::Tag(DsmlTag { length, kind: DsmlTagKind::Unknown, closing, name: None, string_attr: None });
+            }
+        };
+        if closing {
+            return DsmlParseResult::Tag(DsmlTag { length, kind, closing: true, name: None, string_attr: None });
+        }
+        let attrs = caps.get(2).map_or("", |m| m.as_str());
+        let name = read_dsml_attribute(attrs, "name");
+        let string_attr = read_dsml_attribute(attrs, "string").map(|v| v != "false");
+        DsmlParseResult::Tag(DsmlTag { length, kind, closing: false, name, string_attr })
+    }
+
+    fn handle_tag(&mut self, tag: DsmlTag) {
+        match tag.kind {
+            DsmlTagKind::Wrapper => {
+                if tag.closing {
+                    if self.in_call {
+                        self.incomplete = true;
+                        self.finalize_call();
+                    }
+                    self.in_wrapper = false;
+                } else if self.in_call {
+                    self.incomplete = true;
+                } else {
+                    self.in_wrapper = true;
+                }
+            }
+            DsmlTagKind::Invoke => {
+                if tag.closing {
+                    if self.in_call {
+                        if self.nesting_depth > 0 {
+                            self.nesting_depth -= 1;
+                        } else {
+                            self.incomplete = self.incomplete || self.in_parameter;
+                            self.reject_unassigned_text();
+                            self.finalize_call();
+                        }
+                    }
+                } else if self.in_call {
+                    self.nesting_depth += 1;
+                    self.incomplete = true;
+                } else {
+                    self.in_call = true;
+                    self.nesting_depth = 0;
+                    self.in_parameter = false;
+                    self.pending_name = tag.name.unwrap_or_default().trim().to_string();
+                    self.pending_invoke_string = tag.string_attr;
+                    self.pending_parameter_name.clear();
+                    self.pending_parameter_string = true;
+                    self.pending_value.clear();
+                    self.pending_arguments.clear();
+                    self.incomplete = false;
+                }
+            }
+            DsmlTagKind::Unknown => {
+                if self.in_call {
+                    self.incomplete = true;
+                }
+            }
+            DsmlTagKind::Parameter => {
+                if !self.in_call {
+                    return;
+                }
+                if !tag.closing {
+                    if self.in_parameter {
+                        self.incomplete = true;
+                    } else {
+                        self.reject_unassigned_text();
+                    }
+                    self.in_parameter = true;
+                    self.pending_parameter_name = tag.name.unwrap_or_default();
+                    self.pending_parameter_string = tag.string_attr != Some(false);
+                    self.pending_value.clear();
+                    return;
+                }
+                if self.in_parameter {
+                    let pname = std::mem::take(&mut self.pending_parameter_name);
+                    let pval = std::mem::take(&mut self.pending_value);
+                    let is_str = self.pending_parameter_string;
+                    self.add_argument(&pname, &pval, is_str);
+                } else if let Some(invoke_str) = self.pending_invoke_string {
+                    let pname = self.pending_name.clone();
+                    let pval = std::mem::take(&mut self.pending_value);
+                    self.add_argument(&pname, &pval, invoke_str);
+                } else {
+                    self.incomplete = true;
+                    self.reject_unassigned_text();
+                }
+                self.in_parameter = false;
+                self.pending_parameter_name.clear();
+                self.pending_parameter_string = true;
+                self.pending_value.clear();
+            }
+        }
+    }
+
+    fn reject_unassigned_text(&mut self) {
+        if !self.pending_value.trim().is_empty() {
+            self.incomplete = true;
+        }
+        self.pending_value.clear();
+    }
+
+    fn add_argument(&mut self, name: &str, value: &str, is_string: bool) {
+        let raw_json = if is_string {
+            serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into())
+        } else {
+            let candidate = value.trim();
+            let valid = serde_json::from_str::<Value>(candidate).is_ok()
+                || crate::jsc_json::repair_json(candidate)
+                    .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                    .is_some();
+            if valid {
+                candidate.to_string()
+            } else {
+                self.incomplete = true;
+                return;
+            }
+        };
+        let key_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
+        self.pending_arguments.push(format!("{key_json}:{raw_json}"));
+    }
+
+    fn finalize_call(&mut self) {
+        let raw_args = if self.pending_arguments.is_empty() {
+            "{}".to_string()
+        } else {
+            format!("{{{}}}", self.pending_arguments.join(","))
+        };
+        let evidence = collect_unsafe_unicode_escape_evidence(&raw_args);
+        let args_json = serde_json::from_str::<Value>(&raw_args)
+            .ok()
+            .or_else(|| crate::jsc_json::repair_json(&raw_args).and_then(|r| serde_json::from_str(&r).ok()))
+            .and_then(|v| serde_json::to_string(&v).ok())
+            .unwrap_or(raw_args);
+        let id = format!("{}_{}", self.id_prefix, self.next_id);
+        self.next_id += 1;
+        self.completed.push(HealedToolCall {
+            id,
+            name: self.pending_name.clone(),
+            arguments: args_json,
+            escaped_unicode_argument_evidence: evidence,
+            incomplete: self.incomplete,
+        });
+        self.abandon_call();
+    }
+}
+
+/// Venice DeepSeek의 깨진 `_i` + `command` DSML 누출 필터(원본 `filterMalformedVenice`, #8154).
+#[derive(Debug, Default)]
+pub struct VeniceMalformedDsmlFilter {
+    enabled: bool,
+    tail: String,
+    malformed_call: bool,
+}
+
+const MALFORMED_VENICE_TAGS: [&str; 2] = [
+    r#"<｜DSML｜ invoke name="_i" string="true">"#,
+    r#"<|DSML| invoke name="_i" string="true">"#,
+];
+
+impl VeniceMalformedDsmlFilter {
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled, tail: String::new(), malformed_call: false }
+    }
+
+    pub fn detected_malformed(&self) -> bool {
+        self.malformed_call
+    }
+
+    pub fn feed(&mut self, delta: &str) -> String {
+        if !self.enabled || delta.is_empty() {
+            return delta.to_string();
+        }
+        if self.malformed_call {
+            return String::new();
+        }
+        let text = std::mem::take(&mut self.tail) + delta;
+        let mut remaining: &str = &text;
+        let mut clean = String::new();
+        while let Some((index, tag)) = find_first_tag(remaining, &MALFORMED_VENICE_TAGS) {
+            let candidate = &remaining[index + tag.len()..];
+            let (closer, next_param) = if tag.starts_with("<｜") {
+                ("</｜DSML｜ parameter>", r#"<｜DSML｜ parameter name="command""#)
+            } else {
+                ("</|DSML| parameter>", r#"<|DSML| parameter name="command""#)
+            };
+            let close_index = candidate.find(closer);
+            let value = close_index.map_or("", |ci| &candidate[..ci]);
+            let suffix = close_index.map_or("", |ci| candidate[ci + closer.len()..].trim_start());
+            let has_value = close_index.is_some_and(|ci| ci <= 4096)
+                && !value.trim().is_empty()
+                && !value.contains('<')
+                && !value.contains('`');
+            if has_value && suffix.starts_with(next_param) {
+                self.malformed_call = true;
+                self.tail.clear();
+                clean.push_str(&remaining[..index]);
+                return clean;
+            }
+            let partial_closer_len = trailing_partial_tag_len(candidate, &[closer]);
+            let prefix_before_partial = &candidate[..candidate.len() - partial_closer_len];
+            let hold_for_closer = close_index.is_none()
+                && candidate.len() <= 4096 + closer.len()
+                && !prefix_before_partial.contains('<')
+                && !prefix_before_partial.contains('`');
+            let hold_for_next = has_value && candidate.len() <= 8192 && next_param.starts_with(suffix);
+            if hold_for_closer || hold_for_next {
+                self.tail = remaining[index..].to_string();
+                clean.push_str(&remaining[..index]);
+                return clean;
+            }
+            let next = index + tag.len();
+            clean.push_str(&remaining[..next]);
+            remaining = &remaining[next..];
+        }
+        let partial_len = trailing_partial_tag_len(remaining, &MALFORMED_VENICE_TAGS);
+        self.tail = remaining[remaining.len() - partial_len..].to_string();
+        clean.push_str(&remaining[..remaining.len() - partial_len]);
+        clean
+    }
+
+    pub fn flush_tail(&mut self) -> String {
+        std::mem::take(&mut self.tail)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +958,54 @@ mod tests {
         assert_eq!(trailing_partial_deepseek_token_len("text <｜tool"), "<｜tool".len());
         assert_eq!(trailing_partial_deepseek_token_len("text <"), 1);
         assert_eq!(trailing_partial_deepseek_token_len("<|a|> done"), 0);
+    }
+
+    #[test]
+    fn dsml_healer_recovers_tool_calls_and_marks_malformed() {
+        let mut h = DsmlToolCallHealer::new("dsml_t", false);
+        let payload = concat!(
+            "Thinking done. ",
+            "<｜DSML｜calls>",
+            r#"<｜DSML｜invoke name="read">"#,
+            r#"<｜DSML｜parameter name="path" string="true">a.rs</｜DSML｜parameter>"#,
+            r#"<｜DSML｜parameter name="limit" string="false">50</｜DSML｜parameter>"#,
+            "</｜DSML｜invoke>",
+            "</｜DSML｜calls> tail"
+        );
+        let mut clean = String::new();
+        for ch in payload.chars() {
+            clean.push_str(&h.feed(&ch.to_string()));
+        }
+        clean.push_str(&h.flush_pending());
+        assert_eq!(clean, "Thinking done.  tail");
+        let calls = h.drain_completed();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "dsml_t_1");
+        assert_eq!(calls[0].name, "read");
+        assert!(!calls[0].incomplete);
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args, serde_json::json!({"path": "a.rs", "limit": 50}));
+
+        // Outside wrapper stays prose
+        let mut h2 = DsmlToolCallHealer::new("dsml_p", false);
+        assert_eq!(h2.feed(r#"example: <|DSML|invoke name="x"></|DSML|invoke>"#), r#"example: <|DSML|invoke name="x"></|DSML|invoke>"#);
+        assert!(h2.drain_completed().is_empty());
+
+        // Malformed non-string JSON param marks incomplete
+        let mut h3 = DsmlToolCallHealer::new("dsml_bad", false);
+        h3.feed(r#"<|DSML|calls><|DSML|invoke name="read"><|DSML|parameter name="n" string="false">not_json</|DSML|parameter></|DSML|invoke></|DSML|calls>"#);
+        let bad_calls = h3.drain_completed();
+        assert_eq!(bad_calls.len(), 1);
+        assert!(bad_calls[0].incomplete);
+    }
+
+    #[test]
+    fn venice_malformed_dsml_filter_catches_broken_wrapperless_payload() {
+        let mut f = VeniceMalformedDsmlFilter::new(true);
+        let chunk1 = r#"Intro <|DSML| invoke name="_i" string="true">ls -la</|DSML| para"#;
+        let chunk2 = r#"meter> <|DSML| parameter name="command" string="true">ls</|DSML| parameter>"#;
+        let out = f.feed(chunk1) + &f.feed(chunk2);
+        assert_eq!(out, "Intro ");
+        assert!(f.detected_malformed());
     }
 }
