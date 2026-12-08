@@ -136,8 +136,24 @@ fn aliased(input: &Map<String, Value>, canonical: &str, aliases: &[&str]) -> Res
     Ok(Some(values.remove(0)))
 }
 
-/// 원본 `normalizeBrokerInput`의 이 조각 몫: `id`→`sessionId`·`sourceId`→`sourceSessionId` 별칭, `directoryMigration` 거절, `session.list` 입력 검사.
+/// 원본 `normalizeBrokerInput`의 이 조각 몫: `id`→`sessionId`·`sourceId`→`sourceSessionId` 별칭, `directoryMigration`·`body`·`sourceEntryId` 거절, `session.list` 입력 검사.
 pub(crate) fn normalize_input(operation: &str, input: &Map<String, Value>) -> Result<Map<String, Value>, Map<String, Value>> {
+    if operation == "session.revise" {
+        let Some(normalized) = gjc_sdk::revision::normalize_sdk_revision_input(input) else {
+            return Err(invalid("session.revise requires bounded edit content or an exact revision selection."));
+        };
+        return Ok(normalized.to_value().as_object().cloned().unwrap_or_default());
+    }
+    if input.contains_key("body") {
+        return Err(invalid("body is supported only by session.revise, not lifecycle history operations."));
+    }
+    if let Some(source_entry_id) = input.get("sourceEntryId") {
+        let valid = operation == "session.fork"
+            && (source_entry_id.is_null() || gjc_sdk::revision::valid_revision_entry_id(source_entry_id).is_some());
+        if !valid {
+            return Err(invalid("sourceEntryId is supported only by session.fork and must be a valid entry ID or null."));
+        }
+    }
     let mut normalized = input.clone();
     for (canonical, alias, label) in [("sessionId", "id", "sessionId"), ("sourceSessionId", "sourceId", "sourceSessionId")] {
         match aliased(input, canonical, &[alias]) {
@@ -255,12 +271,13 @@ fn scope_matches(scope: &Value, locator: &Value) -> bool {
     }
 }
 
-/// 공개 행: 수명 주기 id와 abort 권한을 떼고 `endpointIncarnation`을 덧붙인다(원본 5379-5391).
+/// 공개 행: 수명 주기 id와 내부 권한(`abortCapability`, `closeCapability`)을 떼고 `endpointIncarnation`을 덧붙인다(원본 5379-5391).
 fn public_row(session: &IndexedSession, spawn_owner: Option<&str>) -> Value {
     let mut row = session.to_value();
     if let Some(map) = row.as_object_mut() {
         map.shift_remove("lifecycleRequestId");
         map.shift_remove("abortCapability");
+        map.shift_remove("closeCapability");
         if let Some(incarnation) = endpoint_incarnation(session) {
             map.insert("endpointIncarnation".into(), json!(incarnation));
         }
@@ -270,6 +287,16 @@ fn public_row(session: &IndexedSession, spawn_owner: Option<&str>) -> Value {
         }
     }
     row
+}
+
+/// 원본 `spawnOwnerForRow`(#7958/#7967): 등록 시점의 정규 `endpointStateRootIdentity`가 일치하는 행에만 `spawnedBy`를 단다.
+fn spawn_owner_for_row<'a>(
+    row: &IndexedSession,
+    owners: &'a std::collections::HashMap<String, crate::spawn_authority::SpawnOwnerRecord>,
+) -> Option<&'a str> {
+    let record = owners.get(&row.session_id)?;
+    let state_root = row.locator.get("stateRoot").and_then(Value::as_str)?;
+    record.matches_state_root(state_root).then_some(record.owner_session_id.as_str())
 }
 
 impl Broker {
@@ -486,7 +513,13 @@ fn list_blocking(broker: &Broker, input: &Map<String, Value>) -> Map<String, Val
         }
     };
     let spawn_owners = broker.spawn_store().map(|store| store.spawn_owners_by_child());
-    let page: Vec<Value> = snapshot.sessions.iter().skip(snapshot.offset).take(snapshot.limit).map(|s| public_row(s, spawn_owners.as_ref().and_then(|owners| owners.get(&s.session_id)).map(String::as_str))).collect();
+    let page: Vec<Value> = snapshot
+        .sessions
+        .iter()
+        .skip(snapshot.offset)
+        .take(snapshot.limit)
+        .map(|s| public_row(s, spawn_owners.as_ref().and_then(|owners| spawn_owner_for_row(s, owners))))
+        .collect();
     let offset = snapshot.offset + page.len();
     if offset >= snapshot.sessions.len()
         && let Some(token) = &cursor_token
@@ -529,6 +562,7 @@ pub(crate) fn tests_row(session_id: &str) -> IndexedSession {
         index_seq: 3.0,
         lifecycle_request_id: None,
         abort_capability: None,
+        close_capability: None,
         host_unregistered_reason: None,
         terminal_uncertain: false,
         forced_stale_release: false,
@@ -611,10 +645,18 @@ mod tests {
         let mut row = tests_row("s1");
         row.lifecycle_request_id = Some(json!("life"));
         row.abort_capability = Some(json!("cap"));
+        row.close_capability = Some(json!("close-cap"));
         let value = public_row(&row, None);
         let map = value.as_object().unwrap();
-        assert!(!map.contains_key("lifecycleRequestId") && !map.contains_key("abortCapability"));
+        assert!(!map.contains_key("lifecycleRequestId") && !map.contains_key("abortCapability") && !map.contains_key("closeCapability"));
         assert_eq!(map.keys().next_back().unwrap(), "endpointIncarnation");
         assert_eq!(map["endpointIncarnation"].as_str().unwrap().len(), 64);
+
+        // `body` rejected on non-revise ops; `sourceEntryId` only on `session.fork`.
+        assert!(normalize_input("session.create", &obj(json!({"cwd": "/w", "body": "x"}))).is_err());
+        assert!(normalize_input("session.create", &obj(json!({"cwd": "/w", "sourceEntryId": "e1"}))).is_err());
+        assert!(normalize_input("session.fork", &obj(json!({"cwd": "/w", "sourceSessionId": "s1", "sourceEntryId": "e1"}))).is_ok());
+        assert!(normalize_input("session.fork", &obj(json!({"cwd": "/w", "sourceSessionId": "s1", "sourceEntryId": null}))).is_ok());
+        assert!(normalize_input("session.fork", &obj(json!({"cwd": "/w", "sourceSessionId": "s1", "sourceEntryId": "bad\n"}))).is_err());
     }
 }

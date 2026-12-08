@@ -27,9 +27,9 @@ const Q26_STATUSES: [&str; 5] = ["accepted", "in_flight", "terminal_ok", "failed
 const CLOSE_STATES: [&str; 4] = ["active", "close_requested", "closed", "uncertain"];
 const CLAIM_KEYS: [&str; 14] = ["version", "claimId", "lifecycleIdentity", "requestBindingMac", "bindingMac", "state", "failure", "preSendLease", "childId", "substrateProof", "seed", "authorityRef", "createdAt", "updatedAt"];
 const SEED_KEYS: [&str; 8] = ["version", "phase", "clientRef", "commandId", "turnId", "acceptedAt", "lastQ26Status", "observedAt"];
-const AUTHORITY_KEYS: [&str; 25] = [
+const AUTHORITY_KEYS: [&str; 26] = [
     "version", "authorityId", "claimId", "childId", "ownerSessionId", "lifecycleIdentity", "substrateKind", "providerIdentity", "nativeSessionId", "pid", "processIncarnation", "ownerGeneration", "stateFileProof", "endpointGeneration", "endpointPid", "endpointIncarnation",
-    "endpointCwd", "endpointStateRoot", "closeState", "orphanedAt", "orphanRecoveredAt", "closeRequestedAt", "closedAt", "createdAt", "updatedAt",
+    "endpointCwd", "endpointStateRoot", "endpointStateRootIdentity", "closeState", "orphanedAt", "orphanRecoveredAt", "closeRequestedAt", "closedAt", "createdAt", "updatedAt",
 ];
 const PROOF_KEYS: [&str; 7] = ["substrateKind", "providerIdentity", "nativeSessionId", "pid", "processIncarnation", "ownerGeneration", "stateFileProof"];
 const SUBSTRATE_KINDS: [&str; 3] = ["tmux", "psmux", "headless"];
@@ -141,6 +141,7 @@ pub fn is_authority(value: &Value) -> bool {
         && opt_opaque("endpointIncarnation")
         && opt_opaque("endpointCwd")
         && opt_opaque("endpointStateRoot")
+        && opt_opaque("endpointStateRootIdentity")
         && opt_opaque("nativeSessionId")
         && opt_pos("pid")
         && opt_opaque("processIncarnation")
@@ -343,6 +344,31 @@ fn timestamp_after(current: u64) -> Result<u64, String> {
     Ok(crate::now_ms().max(current + 1))
 }
 
+/// 자식 세션 1개의 생성 마스터와 등록 시점의 정규 `stateRoot` 집합(원본 `SpawnOwnerRecord`, #7958/#7967).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnOwnerRecord {
+    pub owner_session_id: String,
+    pub state_roots: HashSet<String>,
+}
+
+impl SpawnOwnerRecord {
+    /// 행의 `stateRoot`를 실경로로 해석(실패 시 어휘 정규화)해 등록 시점의 `endpointStateRootIdentity` 집합과 대조한다.
+    pub fn matches_state_root(&self, row_state_root: &str) -> bool {
+        if self.state_roots.is_empty() {
+            return false;
+        }
+        let resolved = std::fs::canonicalize(row_state_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| crate::ops_lifecycle::js_resolve(row_state_root));
+        self.state_roots.contains(&resolved)
+    }
+}
+
+/// 경로의 정규 실경로만 반환한다(어휘 fallback 없음 — 심볼릭 링크 재지정 위조 방지, #7958/#7967).
+pub fn canonical_state_root_identity(path: &str) -> Option<String> {
+    std::fs::canonicalize(path).ok().map(|p| p.to_string_lossy().into_owned())
+}
+
 impl SpawnStore {
     pub fn new(agent_dir: &Path, broker_identity_key: &str) -> Result<SpawnStore, String> {
         if broker_identity_key.len() != 64 || !broker_identity_key.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -369,19 +395,36 @@ impl SpawnStore {
         self.lock().authorities.get(identity).cloned()
     }
 
-    /// 자식 세션 id별로 낳은 마스터. 서로 다른 소유자를 가리키는 기록이 둘 이상이면 뺀다(원본 `spawnOwnersByChild`).
-    pub fn spawn_owners_by_child(&self) -> HashMap<String, String> {
+    /// 자식 세션 id별로 낳은 마스터와 등록 시점 정규 stateRoot 집합(원본 `spawnOwnersByChild`, #7958/#7967).
+    /// 서로 다른 소유자를 가리키는 기록이 둘 이상이면 뺀다. `endpointStateRootIdentity`가 없는 기록은 어떤 행에도 귀속하지 않는다.
+    pub fn spawn_owners_by_child(&self) -> HashMap<String, SpawnOwnerRecord> {
         let inner = self.lock();
-        let mut owners: HashMap<String, String> = HashMap::new();
+        let mut owners: HashMap<String, SpawnOwnerRecord> = HashMap::new();
         let mut conflicted: HashSet<String> = HashSet::new();
         for authority in inner.authorities.values().filter_map(Value::as_object) {
             let (Some(child), Some(owner)) = (str_of(authority, "childId"), str_of(authority, "ownerSessionId")) else { continue };
-            match owners.get(child) {
-                Some(prior) if prior != owner => {
+            let root_id = str_of(authority, "endpointStateRootIdentity");
+            match owners.get_mut(child) {
+                Some(prior) if prior.owner_session_id != owner => {
                     conflicted.insert(child.to_string());
                 }
-                _ => {
-                    owners.insert(child.to_string(), owner.to_string());
+                Some(prior) => {
+                    if let Some(root_id) = root_id {
+                        prior.state_roots.insert(root_id.to_string());
+                    }
+                }
+                None => {
+                    let mut state_roots = HashSet::new();
+                    if let Some(root_id) = root_id {
+                        state_roots.insert(root_id.to_string());
+                    }
+                    owners.insert(
+                        child.to_string(),
+                        SpawnOwnerRecord {
+                            owner_session_id: owner.to_string(),
+                            state_roots,
+                        },
+                    );
                 }
             }
         }
@@ -932,7 +975,7 @@ mod tests {
         let reopened = SpawnStore::new(dir.path(), KEY).unwrap();
         reopened.open().unwrap();
         assert_eq!(reopened.claim("id1").unwrap(), accepted);
-        assert_eq!(reopened.spawn_owners_by_child().get("child").map(String::as_str), Some("owner"));
+        assert_eq!(reopened.spawn_owners_by_child().get("child").map(|r| r.owner_session_id.as_str()), Some("owner"));
         // 같은 요청의 재생은 `claim_or_join`이 터미널로 돌려준다(응답은 저장된 사실에서 만든다).
         assert!(matches!(reopened.claim_or_join("id1", None, MAC).unwrap(), Decision::Terminal(_)));
     }

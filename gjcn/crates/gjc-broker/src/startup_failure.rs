@@ -19,6 +19,8 @@ use crate::ledger::canonical_json;
 /// 원본 `MAX_LIFECYCLE_METADATA_BYTES`와 읽기 한도.
 const MAX_BYTES: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 512;
+/// 다른 프로세스가 세션을 점유해 시작이 거절됐을 때 호스트가 남기는 실패 코드(원본 `SDK_STARTUP_SESSION_HELD_CODE`).
+pub const SDK_STARTUP_SESSION_HELD_CODE: &str = "session_held";
 
 pub fn failure_path(state_root: &Path, id: &str, effect_marker: &str) -> PathBuf {
     state_root.join("sdk").join(format!("{id}.lifecycle.failure.{effect_marker}.json"))
@@ -59,14 +61,24 @@ fn is_transcript(value: &Value) -> bool {
 
 const REASONS: [&str; 7] = ["disabled", "ineligible", "factory_absent", "runner_absent", "admission_timeout", "pending", "failed"];
 
-/// 원본 `isSdkStartupFailure`(`code`·`details`가 있으면 프로필 오류 모양이어야 한다).
+/// 원본 `isSdkStartupFailure`(`code`·`details`가 있으면 프로필 오류 또는 `session_held` 모양이어야 한다).
 fn is_failure(o: &Map<String, Value>) -> bool {
     let phase_ok = matches!(o.get("phase").and_then(Value::as_str), Some("registration" | "startup"));
     let reason_ok = o.get("reason").and_then(Value::as_str).is_some_and(|r| REASONS.contains(&r));
     let message_ok = o.get("message").and_then(Value::as_str).is_some_and(|m| !m.is_empty() && m.len() <= MAX_MESSAGE_BYTES);
     let code_ok = match (o.get("code"), o.get("details")) {
         (None, None) => true,
-        (Some(Value::String(code)), Some(Value::Object(_))) => matches!(code.as_str(), "unknown_model_profile" | "model_profile_registry_error"),
+        (Some(Value::String(code)), Some(Value::Object(details))) => match code.as_str() {
+            "unknown_model_profile" | "model_profile_registry_error" => true,
+            SDK_STARTUP_SESSION_HELD_CODE => {
+                details.is_empty()
+                    || (details.len() == 1
+                        && details
+                            .get("holder")
+                            .is_some_and(|h| gjc_sdk::client_controls::SessionHolder::from_value(h).is_some()))
+            }
+            _ => false,
+        },
         _ => false,
     };
     phase_ok && reason_ok && message_ok && code_ok
@@ -121,6 +133,24 @@ pub fn transcript_evidence(path: &Path) -> Option<Value> {
 /// 이미 같은 바이트가 있으면 성공으로 본다. 다른 내용이 있으면 덮지 않는다.
 #[allow(clippy::too_many_arguments)]
 pub fn write(state_root: &Path, id: &str, effect_marker: &str, pid: u32, incarnation: &str, reason: &str, message: &str, endpoint_generation: Option<u64>, transcript: Option<Value>) -> Result<(), String> {
+    write_with_code(state_root, id, effect_marker, pid, incarnation, reason, message, None, None, endpoint_generation, transcript)
+}
+
+/// 구조화 코드(`unknown_model_profile`, `model_profile_registry_error`, `session_held`)와 `details`를 함께 기록한다.
+#[allow(clippy::too_many_arguments)]
+pub fn write_with_code(
+    state_root: &Path,
+    id: &str,
+    effect_marker: &str,
+    pid: u32,
+    incarnation: &str,
+    reason: &str,
+    message: &str,
+    code: Option<&str>,
+    details: Option<Value>,
+    endpoint_generation: Option<u64>,
+    transcript: Option<Value>,
+) -> Result<(), String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut artifact = json!({
         "pid": pid,
@@ -131,6 +161,10 @@ pub fn write(state_root: &Path, id: &str, effect_marker: &str, pid: u32, incarna
         "message": normalize_message(message),
         "rollback": complete_rollback(endpoint_generation),
     });
+    if let (Some(code), Some(details), Some(o)) = (code, details, artifact.as_object_mut()) {
+        o.insert("code".into(), Value::String(code.to_string()));
+        o.insert("details".into(), details);
+    }
     if let (Some(transcript), Some(o)) = (transcript, artifact.as_object_mut()) {
         o.insert("transcript".into(), transcript);
     }
@@ -241,7 +275,10 @@ pub fn failure_response(evidence: &Evidence, cleanup: Value) -> Map<String, Valu
     body.insert("startup".into(), startup.clone());
     let digest = sha256_hex(canonical_json(&Value::Object(body.clone())).as_bytes());
     body.insert("digest".into(), Value::String(digest));
-    let error = match a.get("code") {
+    let error = match a.get("code").and_then(Value::as_str) {
+        Some(SDK_STARTUP_SESSION_HELD_CODE) => {
+            json!({"code": "live_session", "message": message, "details": a.get("details").cloned().unwrap_or_else(|| json!({})), "endpoint": "unavailable"})
+        }
         Some(code) => json!({"code": code, "message": message, "details": a.get("details").cloned().unwrap_or(Value::Null), "endpoint": "unavailable"}),
         None => json!({"code": "spawn_failed", "message": message, "endpoint": "unavailable"}),
     };
@@ -317,5 +354,46 @@ mod tests {
         quarantine(&evidence.path);
         let names: Vec<String> = std::fs::read_dir(root.join("sdk")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert!(names.len() == 1 && names[0].starts_with(".gjc-delete-") && names[0].ends_with("s1.lifecycle.failure.m1.json"));
+    }
+
+    #[test]
+    fn session_held_startup_failure_maps_to_live_session_preserving_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".gjc/state");
+        write_with_code(
+            &root,
+            "s-held",
+            "m-held",
+            99,
+            "linux:99",
+            "failed",
+            "Session is held by tui (pid 77).",
+            Some(SDK_STARTUP_SESSION_HELD_CODE),
+            Some(json!({"holder": {"surface": "tui", "pid": 77}})),
+            None,
+            None,
+        )
+        .unwrap();
+        let evidence = read(&root, "s-held", "m-held", 99, "linux:99").unwrap();
+        let proof = cleanup_proof(&evidence, true, true, false).unwrap();
+        let reply = failure_response(&evidence, proof);
+        assert_eq!(reply["error"]["code"], json!("live_session"));
+        assert_eq!(reply["error"]["details"]["holder"], json!({"surface": "tui", "pid": 77}));
+        assert_eq!(reply["error"]["endpoint"], json!("unavailable"));
+        // Invalid details for session_held rejected
+        assert!(write_with_code(
+            &root,
+            "s-bad",
+            "m-bad",
+            99,
+            "linux:99",
+            "failed",
+            "bad",
+            Some(SDK_STARTUP_SESSION_HELD_CODE),
+            Some(json!({"unexpected": 1})),
+            None,
+            None,
+        )
+        .is_err());
     }
 }

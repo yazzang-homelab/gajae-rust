@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use gjc_sdk_state::process::{pid_alive, process_incarnation};
 use serde_json::{Map, Value, json};
 
+use crate::lock_refusal::{BrokerLockRefusalCode, current_spawn_attempt_nonce};
 use crate::owner::{LOCK_RECORD, root_digest};
 use crate::{PROTOCOL_VERSION, now_ms, rand_hex};
 
@@ -63,6 +64,8 @@ pub struct BrokerDiscovery {
     pub incarnation: String,
     pub diagnostic_generation: Option<String>,
     pub diagnostic_protocol: Option<u64>,
+    /// 다중 세션 소유자의 제자리 세션 닫기(`closeCapability`) 지원 표시(`1`, #8161).
+    pub owner_session_close: Option<u8>,
     pub port: u16,
     pub token: String,
     pub started_at: u64,
@@ -93,6 +96,9 @@ impl BrokerDiscovery {
         }
         if let Some(p) = self.diagnostic_protocol {
             m.insert("diagnosticProtocol".into(), json!(p));
+        }
+        if self.owner_session_close == Some(1) {
+            m.insert("ownerSessionClose".into(), json!(1));
         }
         m.insert("host".into(), json!("127.0.0.1"));
         m.insert("port".into(), json!(self.port));
@@ -182,6 +188,7 @@ pub fn read_discovery(agent_dir: &Path, ttl_ms: u64) -> Result<Option<BrokerDisc
         incarnation,
         diagnostic_generation: text_of("diagnosticGeneration"),
         diagnostic_protocol: number("diagnosticProtocol"),
+        owner_session_close: number("ownerSessionClose").filter(|n| *n == 1).map(|_| 1u8),
         port: port as u16,
         token,
         started_at: number("startedAt").unwrap_or(0),
@@ -355,10 +362,41 @@ impl Publication {
     }
 }
 
-/// 원본 `publishBrokerDiscovery`: 이름으로 한 번 게시한 뒤 그 파일을 쥔다. 쥐지 못하면 게시한 기록을 되돌린다.
+/// 원본 `isExactPublishedRecord`: 디스크 기록이 내가 방금 쓴 그 discovery인지 확인한다(#8120).
+fn is_exact_published_record(on_disk: &Map<String, Value>, expected: &BrokerDiscovery) -> bool {
+    on_disk.get("ownerId").and_then(Value::as_str) == Some(expected.owner_id.as_str())
+        && on_disk.get("pid").and_then(Value::as_u64) == Some(u64::from(expected.pid))
+        && on_disk.get("incarnation").and_then(Value::as_str) == Some(expected.incarnation.as_str())
+        && on_disk.get("token").and_then(Value::as_str) == Some(expected.token.as_str())
+        && on_disk.get("startedAt").and_then(Value::as_u64) == Some(expected.started_at)
+        && on_disk.get("heartbeatAt").and_then(Value::as_u64) == Some(expected.heartbeat_at)
+}
+
+/// 원본 `requirePublishedDiscovery`(#8120): retain 전에 후임자가 discovery를 바꿔치기했으면 거절한다.
+pub fn require_published_discovery(agent_dir: &Path, expected: &BrokerDiscovery) -> Result<(), String> {
+    let file = discovery_path(agent_dir);
+    let raw = match fs::read_to_string(&file) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("Broker discovery record changed before retained publication.".into());
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let Ok(Value::Object(on_disk)) = serde_json::from_str::<Value>(&raw) else {
+        return Err("Broker discovery record changed before retained publication.".into());
+    };
+    if !is_exact_published_record(&on_disk, expected) {
+        return Err("Broker discovery record changed before retained publication.".into());
+    }
+    Ok(())
+}
+
+/// 원본 `publishBrokerDiscovery`: 이름으로 한 번 게시한 뒤 정확히 내 기록인지 확인(#8120)하고 그 파일을 쥔다. 쥐지 못하면 게시한 기록을 되돌린다.
 pub fn publish(agent_dir: &Path, discovery: &BrokerDiscovery) -> Result<Publication, String> {
     write_discovery(agent_dir, discovery)?;
-    match Publication::retain(agent_dir, &discovery.owner_id) {
+    let retained = require_published_discovery(agent_dir, discovery)
+        .and_then(|()| Publication::retain(agent_dir, &discovery.owner_id));
+    match retained {
         Ok(p) => Ok(p),
         Err(e) => {
             rollback_discovery(agent_dir, discovery).map_err(|r| format!("Broker publication authority acquisition and exact rollback both failed. Acquisition: {e}; rollback: {r}"))?;
@@ -423,11 +461,30 @@ pub fn write_exit_record(agent_dir: &Path, record: &ExitRecord) -> Result<(), St
 
 /// 원본 `writeBrokerStartupExitRecordBounded`가 쓰는 시작 중 종료 기록(`broker.startup-exit.json`).
 pub fn write_startup_exit_record(agent_dir: &Path, reason: &str, exit_code: i32, signal: Option<&str>, uptime_ms: u64) -> Result<(), String> {
+    write_startup_exit_record_detailed(agent_dir, reason, exit_code, signal, uptime_ms, None, current_spawn_attempt_nonce().as_deref())
+}
+
+/// 잠금 거절 코드(`refusalCode`)와 시도 nonce(`spawnAttemptNonce`)까지 함께 기록하는 시작 종료 기록.
+pub fn write_startup_exit_record_detailed(
+    agent_dir: &Path,
+    reason: &str,
+    exit_code: i32,
+    signal: Option<&str>,
+    uptime_ms: u64,
+    refusal_code: Option<BrokerLockRefusalCode>,
+    spawn_attempt_nonce: Option<&str>,
+) -> Result<(), String> {
     let file = startup_exit_record_path(agent_dir);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(file.parent().ok_or("no parent")?).map_err(|e| e.to_string())?;
     let mut m = Map::new();
     m.insert("version".into(), json!(1));
     m.insert("reason".into(), json!(reason));
+    if let Some(code) = refusal_code {
+        m.insert("refusalCode".into(), json!(code.as_str()));
+    }
+    if let Some(nonce) = spawn_attempt_nonce {
+        m.insert("spawnAttemptNonce".into(), json!(nonce));
+    }
     m.insert("mode".into(), json!("startup"));
     m.insert("fenceReason".into(), Value::Null);
     m.insert("fencedForMs".into(), json!(0));
@@ -442,6 +499,17 @@ pub fn write_startup_exit_record(agent_dir: &Path, reason: &str, exit_code: i32,
 
 /// 원본 `writeBrokerStartupFailureMarker`(v2): 떼어 띄운 브로커가 stdio 없이 죽을 때 호출자가 볼 수 있는 유일한 흔적.
 pub fn write_startup_failure_marker(agent_dir: &Path, reason: &str, exit_code: i32) -> Result<(), String> {
+    write_startup_failure_marker_detailed(agent_dir, reason, exit_code, None, current_spawn_attempt_nonce().as_deref())
+}
+
+/// 잠금 거절 코드(`lockRefusalCode`)와 시도 nonce(`spawnAttemptNonce`)를 포함하는 시작 실패 표지(v2).
+pub fn write_startup_failure_marker_detailed(
+    agent_dir: &Path,
+    reason: &str,
+    exit_code: i32,
+    lock_refusal_code: Option<BrokerLockRefusalCode>,
+    spawn_attempt_nonce: Option<&str>,
+) -> Result<(), String> {
     let incarnation = process_incarnation(f64::from(std::process::id())).ok_or("process incarnation unavailable")?;
     let file = startup_failure_path(agent_dir);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(file.parent().ok_or("no parent")?).map_err(|e| e.to_string())?;
@@ -449,6 +517,12 @@ pub fn write_startup_failure_marker(agent_dir: &Path, reason: &str, exit_code: i
     let mut m = Map::new();
     m.insert("version".into(), json!(2));
     m.insert("reason".into(), json!(bounded));
+    if let Some(code) = lock_refusal_code {
+        m.insert("lockRefusalCode".into(), json!(code.as_str()));
+    }
+    if let Some(nonce) = spawn_attempt_nonce {
+        m.insert("spawnAttemptNonce".into(), json!(nonce));
+    }
     m.insert("exitCode".into(), json!(exit_code));
     m.insert("signal".into(), Value::Null);
     m.insert("writtenAt".into(), json!(now_ms()));
@@ -551,6 +625,7 @@ mod tests {
             incarnation: process_incarnation(f64::from(std::process::id())).unwrap(),
             diagnostic_generation: Some("g".repeat(32)),
             diagnostic_protocol: Some(1),
+            owner_session_close: None,
             port: 4242,
             token: "t".repeat(64),
             started_at: now_ms(),
@@ -648,5 +723,33 @@ mod tests {
         write_exit_record(tmp.path(), &record).unwrap();
         let second: Value = serde_json::from_str(&fs::read_to_string(exit_record_path(tmp.path())).unwrap()).unwrap();
         assert!(second["writtenAt"].as_u64() > first["writtenAt"].as_u64());
+    }
+
+    #[test]
+    fn owner_session_close_and_successor_discovery_check_and_refusal_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut d = sample(tmp.path());
+        d.owner_session_close = Some(1);
+        write_discovery(tmp.path(), &d).unwrap();
+        let read_back = read_discovery(tmp.path(), HEARTBEAT_TTL_MS).unwrap().unwrap();
+        assert_eq!(read_back.owner_session_close, Some(1));
+        assert!(require_published_discovery(tmp.path(), &d).is_ok());
+
+        // Successor replaces discovery before retain (#8120) -> rejected
+        let mut successor = d.clone();
+        successor.owner_id = "successor-owner".into();
+        write_discovery(tmp.path(), &successor).unwrap();
+        assert!(require_published_discovery(tmp.path(), &d).is_err());
+
+        write_startup_exit_record_detailed(tmp.path(), "startup-lock-refused", 1, None, 12, Some(BrokerLockRefusalCode::ForeignHost), Some("nonce-1")).unwrap();
+        let exit_rec: Value = serde_json::from_str(&fs::read_to_string(startup_exit_record_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(exit_rec["reason"], "startup-lock-refused");
+        assert_eq!(exit_rec["refusalCode"], "foreign_host");
+        assert_eq!(exit_rec["spawnAttemptNonce"], "nonce-1");
+
+        write_startup_failure_marker_detailed(tmp.path(), "refused", 1, Some(BrokerLockRefusalCode::HostUnqualified), Some("nonce-2")).unwrap();
+        let fail_rec: Value = serde_json::from_str(&fs::read_to_string(startup_failure_path(tmp.path())).unwrap()).unwrap();
+        assert_eq!(fail_rec["lockRefusalCode"], "host_unqualified");
+        assert_eq!(fail_rec["spawnAttemptNonce"], "nonce-2");
     }
 }

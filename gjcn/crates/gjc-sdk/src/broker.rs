@@ -30,6 +30,7 @@ use std::ffi::OsString;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tungstenite::{Message, WebSocket};
 
@@ -69,6 +70,13 @@ pub struct BrokerDiscovery {
     pub started_at: u64,
     pub heartbeat_at: u64,
     pub restart_request_id: Option<String>,
+    /// 다중 세션 소유자의 세션 단위 종료(`closeCapability`)를 브로커가 지원하는지(`1`).
+    pub owner_session_close: Option<u8>,
+}
+
+/// 브로커가 `ownerSessionClose: 1`을 광고하는지 확인한다(원본 `brokerSupportsOwnerSessionClose` #8161).
+pub fn broker_supports_owner_session_close(discovery: &BrokerDiscovery) -> bool {
+    discovery.owner_session_close == Some(1)
 }
 
 /// 프로세스의 시작 시각으로 만든 식별자(`linux:<starttime>`). pid가 재사용돼도 다른 값이 된다(원본 `processIncarnation`).
@@ -141,6 +149,11 @@ fn parse_discovery(raw: &Map<String, Value>, ttl: Duration) -> Option<BrokerDisc
         Some(Value::String(id)) if (1..=256).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => Some(id.clone()),
         Some(_) => return None,
     };
+    let owner_session_close = match raw.get("ownerSessionClose") {
+        None => None,
+        Some(Value::Number(n)) if n.as_u64() == Some(1) => Some(1),
+        Some(_) => None,
+    };
     if process_incarnation(pid)? != incarnation || now_ms().saturating_sub(heartbeat_at) > ttl.as_millis() as u64 {
         return None;
     }
@@ -156,6 +169,7 @@ fn parse_discovery(raw: &Map<String, Value>, ttl: Duration) -> Option<BrokerDisc
         started_at: number("startedAt").unwrap_or_default(),
         heartbeat_at,
         restart_request_id,
+        owner_session_close,
     })
 }
 
@@ -215,7 +229,7 @@ impl BrokerClient {
 
     fn read_frame(&mut self, timeout: Duration) -> Result<Value, SdkError> {
         let text = read_ws_text(&mut self.ws, timeout)?;
-        serde_json::from_str(&text).map_err(|e| SdkError::Protocol(format!("JSON이 아닌 프레임: {e}")))
+        crate::parse_json_frame(&text)
     }
 
     /// 브로커 요청 하나를 보내고 `result`를 돌려준다. 거절은 [`SdkError::Rejected`], 보낸 뒤 연결이 끊기면 [`SdkError::Uncertain`],
@@ -357,6 +371,16 @@ impl BrokerClient {
         self.request("session.close", input, Some(idempotency_key), timeout)
     }
 
+    /// 유휴 상태일 때만 세션을 닫는다(`session.close` with `ifIdle: true`, #7540).
+    pub fn session_close_if_idle(&mut self, session_id: &str, idempotency_key: &str, timeout: Duration) -> Result<Value, SdkError> {
+        self.request("session.close", json!({"sessionId": session_id, "ifIdle": true}), Some(idempotency_key), timeout)
+    }
+
+    /// 브로커 소유 세션의 사용자 프롬프트를 수정하거나 분기를 선택한다(`session.revise`, G11).
+    pub fn session_revise(&mut self, input: Value, idempotency_key: Option<&str>, timeout: Duration) -> Result<Value, SdkError> {
+        self.request("session.revise", input, idempotency_key, timeout)
+    }
+
     /// 저장된 세션을 지운다(`session.delete`).
     pub fn session_delete(&mut self, input: Value, idempotency_key: &str, timeout: Duration) -> Result<Value, SdkError> {
         self.request("session.delete", input, Some(idempotency_key), timeout)
@@ -476,10 +500,29 @@ const SESSION_ENV_NAMES: [&str; 14] = [
 const SESSION_ENV_KEPT: [&str; 3] = ["GJC_SESSION_CONTEXT_BUDGET_BYTES", "GJC_SESSION_MEMORY_GC_STRATEGY", "GJC_SESSION_MEMORY_SECONDARY_ARTIFACT_MODE"];
 const SESSION_ENV_PREFIXES: [&str; 5] = ["GJC_SESSION_", "GJC_COORDINATOR_SESSION_", "GJC_COORDINATOR_SIDECAR_", "GJC_TMUX_OWNER_", "GJC_MANAGED_OWNER_"];
 
-/// 브로커에 넘기지 않을 환경 변수 이름인가.
-fn scrubbed_env_name(name: &str) -> bool {
+type LaunchEnvEntries = Vec<(String, String)>;
+
+/// 브로커를 띄울 때 기본 환경 변수를 지정한다(원본 `setBrokerLaunchEnvironment` #8161).
+/// `None`을 넘기면 호출 프로세스의 환경을 그대로 시작점으로 쓴다. 세션·런타임 정화 규칙은 그대로 적용된다.
+fn launch_environment_slot() -> &'static Mutex<Option<LaunchEnvEntries>> {
+    static SLOT: OnceLock<Mutex<Option<LaunchEnvEntries>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_broker_launch_environment(environment: Option<Vec<(String, String)>>) {
+    if let Ok(mut guard) = launch_environment_slot().lock() {
+        *guard = environment;
+    }
+}
+
+pub fn broker_launch_environment() -> Option<Vec<(String, String)>> {
+    launch_environment_slot().lock().ok().and_then(|g| g.clone())
+}
+
+/// 브로커에 넘기지 않을 환경 변수 이름인가(대소문자 무관, `BUN_OPTIONS`·`PI_COMPILED`·`GJC_COMPILED` 포함).
+pub fn scrubbed_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    if upper == "BUN_OPTIONS" {
+    if matches!(upper.as_str(), "BUN_OPTIONS" | "PI_COMPILED" | "GJC_COMPILED") {
         return true;
     }
     if SESSION_ENV_KEPT.contains(&upper.as_str()) {
@@ -488,14 +531,26 @@ fn scrubbed_env_name(name: &str) -> bool {
     SESSION_ENV_NAMES.contains(&upper.as_str()) || SESSION_ENV_PREFIXES.iter().any(|p| upper.starts_with(p))
 }
 
+/// 환경 목록에서 브로커에 넘기지 않을 키를 대소문자 무관하게 제거한다.
+pub fn scrub_broker_environment(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    env.into_iter().filter(|(k, _)| !scrubbed_env_name(k)).collect()
+}
+
 /// 브로커를 떼어 띄운다. `extra_env`는 재시작 승계자의 일회용 자격처럼 자식에게만 얹는 환경 변수.
 pub fn spawn_broker(launcher: &BrokerLauncher, agent_dir: &Path, extra_env: &[(&str, &str)]) -> Result<std::process::Child, SdkError> {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(&launcher.file);
     command.args(&launcher.args).arg("--agent-dir").arg(agent_dir);
-    for (name, _) in std::env::vars_os().filter_map(|(k, v)| k.to_str().map(|k| (k.to_string(), v))) {
-        if scrubbed_env_name(&name) {
-            command.env_remove(&name);
+    if let Some(custom) = broker_launch_environment() {
+        command.env_clear();
+        for (name, value) in scrub_broker_environment(custom) {
+            command.env(name, value);
+        }
+    } else {
+        for (name, _) in std::env::vars_os().filter_map(|(k, v)| k.to_str().map(|k| (k.to_string(), v))) {
+            if scrubbed_env_name(&name) {
+                command.env_remove(&name);
+            }
         }
     }
     for (name, value) in extra_env {
@@ -895,5 +950,38 @@ mod tests {
         write_record(&d, &patched(json!({"runtime":null})));
         assert!(ensure_broker(&EnsureOptions::new(&d)).is_ok(), "runtime 기록이 없으면 쓴다");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn owner_session_close_flag_env_scrubbing_and_session_revise_work() {
+        let d = tmp("owner-close");
+        write_record(&d, &patched(json!({"ownerSessionClose": 1})));
+        let found = read_broker_discovery(&d, HEARTBEAT_TTL).unwrap().unwrap();
+        assert!(broker_supports_owner_session_close(&found));
+        write_record(&d, &patched(json!({"ownerSessionClose": 2})));
+        let found2 = read_broker_discovery(&d, HEARTBEAT_TTL).unwrap().unwrap();
+        assert!(!broker_supports_owner_session_close(&found2));
+        let _ = std::fs::remove_dir_all(&d);
+
+        for name in ["bun_options", "BUN_OPTIONS", "pi_compiled", "PI_COMPILED", "gjc_compiled", "GJC_COMPILED"] {
+            assert!(scrubbed_env_name(name), "{name} must be scrubbed case-insensitively");
+        }
+        let scrubbed = scrub_broker_environment(vec![
+            ("bun_options".into(), "--smol".into()),
+            ("PATH".into(), "/usr/bin".into()),
+            ("GJC_SESSION_ID".into(), "s1".into()),
+        ]);
+        assert_eq!(scrubbed, vec![("PATH".into(), "/usr/bin".into())]);
+
+        let (url, token, broker) = scripted_broker("bt", Box::new(|f| Some(vec![reply_ok(f, json!({"ok": true}))])));
+        let mut c = BrokerClient::connect_url(&url, token, Duration::from_secs(5)).unwrap();
+        c.session_revise(json!({"sessionId": "s1", "entryId": "e1", "body": "hi"}), Some("rev-1"), Duration::from_secs(5)).unwrap();
+        c.session_close_if_idle("s1", "close-1", Duration::from_secs(5)).unwrap();
+        c.close();
+        let got = broker.join().unwrap();
+        assert_eq!(got[0]["operation"], "session.revise");
+        assert_eq!(got[0]["idempotencyKey"], "rev-1");
+        assert_eq!(got[1]["operation"], "session.close");
+        assert_eq!(got[1]["input"], json!({"sessionId": "s1", "ifIdle": true}));
     }
 }
