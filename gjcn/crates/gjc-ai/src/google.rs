@@ -440,7 +440,7 @@ fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
         "STOP" => Ok(StopReason::Stop),
         "MAX_TOKENS" => Ok(StopReason::Length),
         "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "SAFETY" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" | "IMAGE_OTHER" | "RECITATION"
-        | "FINISH_REASON_UNSPECIFIED" | "OTHER" | "LANGUAGE" | "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "NO_IMAGE" => Ok(StopReason::Error),
+        | "FINISH_REASON_UNSPECIFIED" | "OTHER" | "LANGUAGE" | "MALFORMED_FUNCTION_CALL" | "MALFORMED_RESPONSE" | "UNEXPECTED_TOOL_CALL" | "NO_IMAGE" => Ok(StopReason::Error),
         other => Err(format!("Unhandled stop reason: {other}")),
     }
 }
@@ -468,11 +468,24 @@ pub struct Decoder {
     cur: Option<Open>,
     provider_safety_stop: bool,
     transport: Option<Value>,
+    /// 원본 #7926: Gemini 추론 요약 머리말 폭주 감지기(Gemini 모델 전용).
+    gemini_header_run: Option<crate::thinking_loop::GeminiHeaderRunDetector>,
+    deferred_runaway: Option<Failure>,
 }
 
 impl Decoder {
     pub fn new(model: &Model) -> Self {
-        Self { asm: Assembler::new(model), model: model.clone(), retain_text_signature: model.api == Api::GoogleVertex, cur: None, provider_safety_stop: false, transport: None }
+        Self {
+            asm: Assembler::new(model),
+            model: model.clone(),
+            retain_text_signature: model.api == Api::GoogleVertex,
+            cur: None,
+            provider_safety_stop: false,
+            transport: None,
+            gemini_header_run: crate::thinking_loop::is_gemini_model(&model.id)
+                .then(crate::thinking_loop::GeminiHeaderRunDetector::new),
+            deferred_runaway: None,
+        }
     }
 
     pub fn partial(&self) -> &AssistantMessage {
@@ -565,8 +578,13 @@ impl Decoder {
         let candidate = v.pointer("/candidates/0");
         if let Some(parts) = candidate.and_then(|c| c.pointer("/content/parts")).and_then(Value::as_array) {
             for part in parts {
-                self.part(part, out);
+                self.part(part, out)?;
             }
+        }
+        // 같은 청크에 tool call이 뒤따르지 않았더라도 폭주 오류를 여기서 발생시킨다.
+        if let Some(err) = self.deferred_runaway.take() {
+            self.flush_current(out);
+            return Err(err);
         }
         if let Some(reason) = candidate.and_then(|c| c.get("finishReason")).and_then(Value::as_str).filter(|r| !r.is_empty()) {
             if is_candidate_safety_stop(reason) {
@@ -612,7 +630,7 @@ impl Decoder {
         calculate_cost(&self.model, &mut self.asm.msg.usage);
     }
 
-    fn part(&mut self, part: &Value, out: &mut Vec<E>) {
+    fn part(&mut self, part: &Value, out: &mut Vec<E>) -> Result<(), Failure> {
         if let Some(text) = part.get("text").and_then(Value::as_str) {
             self.asm.mark_first_token();
             let thinking = part.get("thought").and_then(Value::as_bool) == Some(true);
@@ -642,8 +660,20 @@ impl Decoder {
                         t.thinking_signature = retain_signature(t.thinking_signature.take(), signature);
                     }
                     out.push(E::ThinkingDelta { content_index: idx, delta: text.to_string(), partial: self.asm.msg.snapshot() });
+                    if let Some(detector) = &mut self.gemini_header_run
+                        && detector.push(text)
+                    {
+                        self.deferred_runaway = Some(Failure {
+                            message: crate::thinking_loop::runaway_error_message(detector.count()),
+                            code: Some(crate::thinking_loop::GEMINI_HEADER_RUNAWAY_ERROR_CODE.into()),
+                            ..Default::default()
+                        });
+                    }
                 }
                 Some(Open::Text(idx)) => {
+                    if let Some(detector) = &mut self.gemini_header_run {
+                        detector.reset();
+                    }
                     let retain = self.retain_text_signature;
                     if let Some(AssistantContent::Text(t)) = self.asm.msg.content.get_mut(idx) {
                         t.text.push_str(text);
@@ -658,6 +688,9 @@ impl Decoder {
         }
 
         if let Some(call) = part.get("functionCall").filter(|c| c.is_object()) {
+            if let Some(detector) = &mut self.gemini_header_run {
+                detector.reset();
+            }
             self.flush_current(out);
             let name = call.get("name").and_then(Value::as_str).unwrap_or("");
             let provided = call.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -678,7 +711,11 @@ impl Decoder {
             out.push(E::ToolCallStart { content_index: idx, partial: self.asm.msg.snapshot() });
             out.push(E::ToolCallDelta { content_index: idx, delta: serde_json::to_string(&arguments).unwrap_or_default(), partial: self.asm.msg.snapshot() });
             out.push(E::ToolCallEnd { content_index: idx, tool_call, partial: self.asm.msg.snapshot() });
+            if let Some(err) = self.deferred_runaway.take() {
+                return Err(err);
+            }
         }
+        Ok(())
     }
 }
 
@@ -1209,5 +1246,20 @@ mod tests {
         assert_eq!(gemini_major_version("claude-x"), None);
         assert!(supports_multimodal_function_response("claude-sonnet-4-5") && !supports_multimodal_function_response("gemini-2.5-pro"));
         let _ = UserMessage { provider_payload: None, content: UserContent::Text(String::new()), synthetic: None, attribution: None, timestamp: 0, custom: None };
+    }
+
+    #[test]
+    fn malformed_response_and_gemini_header_runaway() {
+        assert_eq!(map_stop_reason("MALFORMED_RESPONSE"), Ok(StopReason::Error));
+        let m = gemini("gemini-3-pro");
+        let mut dec = Decoder::new(&m);
+        let mut evs = Vec::new();
+        for i in 0..64 {
+            let chunk = json!({"candidates": [{"content": {"parts": [{"text": format!("**Header {i}**\n"), "thought": true}]}}]});
+            evs.extend(dec.on_event(&SseEvent { event: None, data: chunk.to_string(), id: None, raw: Vec::new(), carried: Vec::new() }));
+        }
+        let msg = check_invariants(&evs);
+        assert_eq!(msg.stop_reason, StopReason::Error);
+        assert_eq!(msg.error_code.as_deref(), Some(crate::thinking_loop::GEMINI_HEADER_RUNAWAY_ERROR_CODE));
     }
 }

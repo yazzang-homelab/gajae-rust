@@ -132,7 +132,7 @@ fn has_self_verifying_measurement(msg: &AssistantMessage) -> bool {
 
 /// 오버플로 판정. `context_window`가 None이거나 0이면 조용한 오버플로(사용량 초과) 검사를 건너뛴다.
 pub fn classify_context_overflow(msg: &AssistantMessage, transport: Option<&TransportFacts>, context_window: Option<u64>) -> bool {
-    if transport.and_then(|t| t.status) == Some(429) {
+    if matches!(transport.and_then(|t| t.status), Some(429) | Some(402)) {
         return false;
     }
     let codes = transport.map(TransportFacts::codes).unwrap_or_default();
@@ -195,6 +195,8 @@ mod tests {
         let m = err("context length exceeded");
         let rate = TransportFacts { status: Some(429), ..Default::default() };
         assert!(!classify_context_overflow(&m, Some(&rate), None));
+        let payment = TransportFacts { status: Some(402), ..Default::default() };
+        assert!(!classify_context_overflow(&m, Some(&payment), None));
         let quota = TransportFacts { provider_code: Some("insufficient_quota".into()), ..Default::default() };
         assert!(!classify_context_overflow(&m, Some(&quota), None));
         let typed = TransportFacts { openai_error_code: Some("context_length_exceeded".into()), ..Default::default() };

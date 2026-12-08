@@ -10,8 +10,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 120_000;
-const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS: u64 = 100_000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 900_000;
+const DEFAULT_STREAM_FIRST_EVENT_TIMEOUT_MS: u64 = 900_000;
 const ANTHROPIC_STREAM_IDLE_TIMEOUT_MS: u64 = 600_000;
 const LONG_REASONING_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
 /// 원본 `ANTHROPIC_SILENT_THINKING_IDLE_WINDOWS`: 요약 없는 thinking 블록이 열린 동안 `ping`을 진행으로 보는 유휴 창 수.
@@ -178,7 +178,17 @@ impl Watchdog {
         self.started.elapsed().as_millis() as u64
     }
 
+    /// 다음 마감 시각(`Instant`). `None`이면 제한 없음. 단일 재사용 타이머(#8239)가 쓴다.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        if self.awaiting_first {
+            self.first_deadline
+        } else {
+            self.idle.map(|idle| self.last_progress + idle)
+        }
+    }
+
     /// 다음 청크를 기다릴 시간. `None`이면 제한 없음.
+    #[allow(dead_code)]
     pub(crate) fn remaining(&self) -> Option<Duration> {
         let now = Instant::now();
         if self.awaiting_first {
@@ -435,26 +445,26 @@ mod tests {
         let anth = model(Api::AnthropicMessages, "anthropic", "claude-sonnet-4-5");
         let opts = StreamOptions::default();
         let none = env_of(&[]);
-        // anthropic 공급자는 유휴 600초, 첫 이벤트는 유휴보다 짧지 않다.
-        assert_eq!(resolve_with(&anth, &opts, &none), Timeouts { first_event_ms: Some(600_000), idle_ms: Some(600_000) });
-        // 같은 API라도 다른 공급자는 120초·100초→120초.
+        // anthropic 공급자는 유휴 600초, 첫 이벤트는 기본 900초(유휴보다 짧지 않음).
+        assert_eq!(resolve_with(&anth, &opts, &none), Timeouts { first_event_ms: Some(900_000), idle_ms: Some(600_000) });
+        // 같은 API라도 다른 공급자는 기본 900초·900초.
         let zc = model(Api::AnthropicMessages, "glm-zcode", "glm-4.6");
-        assert_eq!(resolve_with(&zc, &opts, &none), Timeouts { first_event_ms: Some(120_000), idle_ms: Some(120_000) });
-        // kimi-code 첫 이벤트 300초.
+        assert_eq!(resolve_with(&zc, &opts, &none), Timeouts { first_event_ms: Some(900_000), idle_ms: Some(900_000) });
+        // kimi-code 유휴 900초가 첫 이벤트 기본 300초보다 크므로 max(300초, 900초) = 900초.
         let kimi = model(Api::AnthropicMessages, "kimi-code", "k2");
-        assert_eq!(resolve_with(&kimi, &opts, &none).first_event_ms, Some(300_000));
+        assert_eq!(resolve_with(&kimi, &opts, &none).first_event_ms, Some(900_000));
         // grok 모델 id는 공급자와 상관없이 300초.
         let grok = model(Api::OpenAiCompletions, "openrouter", "x-ai/grok-4");
         assert_eq!(resolve_with(&grok, &opts, &none).idle_ms, Some(300_000));
-        assert_eq!(resolve_with(&model(Api::OpenAiCompletions, "openrouter", "grokking"), &opts, &none).idle_ms, Some(120_000));
-        // 유휴를 끄면 첫 이벤트는 기본 100초로 남는다.
+        assert_eq!(resolve_with(&model(Api::OpenAiCompletions, "openrouter", "grokking"), &opts, &none).idle_ms, Some(900_000));
+        // 유휴를 끄면 첫 이벤트는 기본 900초로 남는다.
         let off = env_of(&[("PI_STREAM_IDLE_TIMEOUT_MS", "0")]);
-        assert_eq!(resolve_with(&zc, &opts, &off), Timeouts { first_event_ms: Some(100_000), idle_ms: None });
+        assert_eq!(resolve_with(&zc, &opts, &off), Timeouts { first_event_ms: Some(900_000), idle_ms: None });
         // 첫 이벤트 env는 유휴 바닥을 무시한다.
         let fe = env_of(&[("PI_STREAM_FIRST_EVENT_TIMEOUT_MS", "1500")]);
         assert_eq!(resolve_with(&anth, &opts, &fe).first_event_ms, Some(1500));
         // 숫자가 아닌 env는 fallback, 소수는 자른다.
-        assert_eq!(resolve_with(&zc, &opts, &env_of(&[("PI_STREAM_IDLE_TIMEOUT_MS", "abc")])).idle_ms, Some(120_000));
+        assert_eq!(resolve_with(&zc, &opts, &env_of(&[("PI_STREAM_IDLE_TIMEOUT_MS", "abc")])).idle_ms, Some(900_000));
         assert_eq!(resolve_with(&zc, &opts, &env_of(&[("PI_STREAM_IDLE_TIMEOUT_MS", "2500.9")])).idle_ms, Some(2500));
         // 호출자 옵션이 env보다 앞선다.
         let o = StreamOptions { stream_idle_timeout_ms: Some(7000), stream_first_event_timeout_ms: Some(0), ..Default::default() };
@@ -468,7 +478,7 @@ mod tests {
         let none = env_of(&[]);
         let mut comp = model(Api::OpenAiCompletions, "p", "m");
         comp.stream_idle_timeout_ms = Some(1500);
-        assert_eq!(resolve_with(&comp, &opts, &none), Timeouts { first_event_ms: Some(100_000), idle_ms: Some(1500) });
+        assert_eq!(resolve_with(&comp, &opts, &none), Timeouts { first_event_ms: Some(900_000), idle_ms: Some(1500) });
         // env가 모델 값보다 앞선다.
         assert_eq!(resolve_with(&comp, &opts, &env_of(&[("PI_STREAM_IDLE_TIMEOUT_MS", "900")])).idle_ms, Some(900));
         // 0은 내장 기본값을 끄고 env만 남긴다.

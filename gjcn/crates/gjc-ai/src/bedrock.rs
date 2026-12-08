@@ -452,7 +452,10 @@ pub fn build_request_body(model: &Model, context: &Context, options: &StreamOpti
 
     let mut inference = Map::new();
     inference.insert("maxTokens".into(), json!(max_tokens));
-    if let Some(t) = options.temperature {
+    // 원본 #7778: Fable 5+, Opus 4.7+, Haiku 5+는 샘플링 파라미터를 거절하므로 생략한다.
+    if let Some(t) = options.temperature
+        && !crate::model_family::has_sampling_restrictions(&model.id)
+    {
         inference.insert("temperature".into(), json!(t));
     }
     let mut body = Map::new();
@@ -857,6 +860,34 @@ fn request_headers(auth: &Auth, host: &str, path: &str, region: &str, body: &[u8
     }
 }
 
+/// Go duration 문자열(예: `"30m"`, `"1h30m"`, `"2h5m54s"`, `"835.150299ms"`)을 정수 밀리초(내림)로 해석한다.
+/// 원본 `packages/utils/src/fetch-retry.ts`의 `parseGoDuration`.
+pub(crate) fn parse_go_duration_ms(duration_str: &str) -> Option<f64> {
+    if duration_str.is_empty() {
+        return None;
+    }
+    static FULL: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)^(?:\d+(?:\.\d+)?(?:ms|[hms]))+$").ok());
+    static PART: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)(ms|[hms])").ok());
+    if !FULL.as_ref().is_some_and(|re| re.is_match(duration_str)) {
+        return None;
+    }
+    let mut total_ms = 0.0_f64;
+    for cap in PART.as_ref()?.captures_iter(duration_str) {
+        let value = cap.get(1)?.as_str().parse::<f64>().ok()?;
+        if !value.is_finite() {
+            continue;
+        }
+        match cap.get(2)?.as_str().to_ascii_lowercase().as_str() {
+            "h" => total_ms += value * 3_600_000.0,
+            "m" => total_ms += value * 60_000.0,
+            "s" => total_ms += value * 1_000.0,
+            "ms" => total_ms += value,
+            _ => return None,
+        }
+    }
+    (total_ms > 0.0).then(|| total_ms.floor())
+}
+
 /// `extractRetryHint`(원본 `utils/fetch-retry.ts`). 반환: ms.
 pub fn extract_retry_hint(headers: Option<&reqwest::header::HeaderMap>, body: Option<&str>) -> Option<f64> {
     if let Some(headers) = headers {
@@ -889,19 +920,27 @@ pub fn extract_retry_hint(headers: Option<&reqwest::header::HeaderMap>, body: Op
         }
     }
     let body = body?;
-    static QUOTA: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)reset after (?:(\d+)h)?(?:(\d+)m)?(\d+(?:\.\d+)?)s").ok());
+    // 원본 #7924: Google RPC `"quotaResetDelay": "<GoDuration>"`을 문구보다 우선한다.
+    static GOOGLE_RPC: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"(?i)"quotaResetDelay"\s*:\s*"([^"]+)""#).ok());
+    // 원본 #8242: `"reset after 1h2m3s"`, `"Resets in 2h5m54s"`, `"reset in 500ms"` (뒤에 영숫자가 이어지는 단위 제외).
+    static QUOTA: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)\bresets?\s+(?:after|in)\s+([0-9a-z]+(?:\.[0-9a-z]+)*)").ok());
     static OTHERS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         [r"(?i)Please retry in ([0-9.]+)(ms|s)", r#"(?i)"retryDelay":\s*"([0-9.]+)(ms|s)""#, r"(?i)try again in\s+(\d+(?:\.\d+)?)\s*(ms|s)(?:ec)?"]
             .iter()
             .filter_map(|p| Regex::new(p).ok())
             .collect()
     });
-    if let Some(c) = QUOTA.as_ref().and_then(|re| re.captures(body)) {
-        let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0);
-        let total = ((n(1) * 60.0 + n(2)) * 60.0 + n(3)) * 1000.0;
-        if total > 0.0 {
-            return Some(total);
-        }
+    if let Some(c) = GOOGLE_RPC.as_ref().and_then(|re| re.captures(body))
+        && let Some(raw) = c.get(1)
+        && let Some(ms) = parse_go_duration_ms(raw.as_str())
+    {
+        return Some(ms);
+    }
+    if let Some(c) = QUOTA.as_ref().and_then(|re| re.captures(body))
+        && let Some(raw) = c.get(1)
+        && let Some(ms) = parse_go_duration_ms(raw.as_str())
+    {
+        return Some(ms);
     }
     for re in OTHERS.iter() {
         if let Some(c) = re.captures(body)
@@ -1557,5 +1596,20 @@ mod tests {
         assert!(blank(" \t\n\u{feff}\u{a0}"));
         assert!(!blank("\u{85}"));
         assert!(!blank("a"));
+    }
+
+    #[test]
+    fn retry_hint_parses_go_durations_and_fable_omits_temperature() {
+        assert_eq!(extract_retry_hint(None, Some(r#"{"quotaResetDelay":"30m"}"#)), Some(1_800_000.0));
+        assert_eq!(extract_retry_hint(None, Some(r#"{"quotaResetDelay":"835.150299ms"}"#)), Some(835.0));
+        assert_eq!(extract_retry_hint(None, Some("Third-party quota reached. Resets in 2h5m54s.")), Some(7_554_000.0));
+        assert_eq!(extract_retry_hint(None, Some("Please wait, reset in 500ms")), Some(500.0));
+        assert_eq!(extract_retry_hint(None, Some("Resets in 30minutes")), None);
+
+        let fable = m("us.anthropic.claude-fable-5-2");
+        let ctx = Context { system_prompt: vec![], messages: vec![Message::user_text("hi")], tools: None };
+        let opts = StreamOptions { temperature: Some(0.4), ..Default::default() };
+        let built = build_request_body(&fable, &ctx, &opts).unwrap();
+        assert!(built.body["inferenceConfig"].get("temperature").is_none());
     }
 }
