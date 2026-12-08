@@ -50,11 +50,12 @@ impl Component for HookInput {
     }
 
     fn handle_input(&mut self, data: &str) -> bool {
-        if matches_key(data, "enter") || matches_key(data, "return") || data == "\n" {
+        // A bare LF is the newline chord (Ctrl+J, Shift+Enter→LF terminal mappings), not submit (#7812).
+        if !gjc_tui::is_bare_line_feed(data) && (matches_key(data, "enter") || matches_key(data, "return")) {
             (self.on_submit)(self.input.value().to_string());
         } else if matches_app_interrupt(data) {
             (self.on_cancel)();
-        } else {
+        } else if !gjc_tui::is_bare_line_feed(data) {
             self.input.handle_input(data);
         }
         true

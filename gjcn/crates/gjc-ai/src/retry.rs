@@ -37,10 +37,10 @@ pub fn resolve_retry_budget(value: Option<u32>, fallback: u32) -> u32 {
 }
 
 static USAGE_LIMIT: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)monthly usage limit|usage limit reached|usage_limit_reached|out_of_credits|insufficient_quota|quota[ _]?exceeded").ok()
+    Regex::new(r"(?i)monthly usage limit|usage limit reached|usage_limit_reached|out_of_credits|credits_required|usage credits are required|insufficient_quota|quota[ _]?exceeded|quota.?reached").ok()
 });
 static ANTHROPIC_ACCOUNT_LIMIT: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)request would exceed your account.?s rate limit|out_of_credits").ok());
+    LazyLock::new(|| Regex::new(r"(?i)request would exceed your account.?s rate limit|out_of_credits|credits_required|usage credits are required").ok());
 static RETRYABLE_MESSAGE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(r"(?i)overloaded|rate.?limit|too many requests|service.?unavailable|server error|internal error|connection.?error|unable to connect|fetch failed|network error|stream stall|other side closed|socket connection (was )?closed unexpectedly").ok()
 });
@@ -146,10 +146,20 @@ pub fn retry_after_ms(headers: &HeaderMap, now_ms: u64) -> Option<u64> {
     best.map(|v| v.ceil() as u64)
 }
 
+/// 원본 `getShouldRetryFromHeaders`(`utils/retry-after.ts`): 서버의 명시적 `x-should-retry` 판정.
+pub fn should_retry_from_headers(headers: &HeaderMap) -> Option<bool> {
+    let value = headers.get("x-should-retry")?.to_str().ok()?.trim();
+    match value {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 static ANTHROPIC_EXHAUST_MESSAGE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?i)request would exceed your account.?s rate limit|out_of_credits").ok());
+    LazyLock::new(|| Regex::new(r"(?i)request would exceed your account.?s rate limit|out_of_credits|credits_required|usage credits are required").ok());
 static OPENAI_EXHAUST_BODY: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    Regex::new(r"(?i)monthly usage limit|usage limit reached|usage_limit_reached|out_of_credits|insufficient_quota|quota[ _]?exceeded").ok()
+    Regex::new(r"(?i)monthly usage limit|usage limit reached|usage_limit_reached|out_of_credits|credits_required|usage credits are required|insufficient_quota|quota[ _]?exceeded|quota.?reached").ok()
 });
 static RATE_LIMIT_TYPE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)rate_limit_error").ok());
 
@@ -174,7 +184,8 @@ pub fn is_anthropic_usage_exhaustion(headers: &HeaderMap, body: &str, retry_afte
             let error = v.get("error").filter(|e| e.is_object());
             let ty = error.and_then(|e| get(e, "type")).or_else(|| get(&v, "type"));
             let msg = error.and_then(|e| get(e, "message")).or_else(|| get(&v, "message")).unwrap_or(body);
-            ty.is_some_and(|t| is_match(&RATE_LIMIT_TYPE, t)) && is_match(&ANTHROPIC_EXHAUST_MESSAGE, msg)
+            ty.is_some_and(|t| is_match(&RATE_LIMIT_TYPE, t))
+                && (is_match(&ANTHROPIC_EXHAUST_MESSAGE, msg) || is_match(&ANTHROPIC_EXHAUST_MESSAGE, body))
         }
         Err(_) => is_match(&ANTHROPIC_EXHAUST_MESSAGE, body),
     }
@@ -250,7 +261,7 @@ pub fn decide_http_retry(status: u16, headers: &HeaderMap, body: &str, attempt: 
     if attempt > max_retries || !is_retryable_status(status) {
         return RetryDecision::GiveUp;
     }
-    if headers.get("x-should-retry").and_then(|v| v.to_str().ok()) == Some("false") {
+    if should_retry_from_headers(headers) == Some(false) {
         return RetryDecision::GiveUp;
     }
     if status == 429 && (is_usage_limit_error(body) || (anthropic && is_anthropic_account_limit(headers, body))) {
@@ -380,5 +391,18 @@ mod tests {
         assert_eq!(append_anthropic_rate_limit_evidence(flat, &h), r#"{"type":"error","message":"slow Anthropic rate-limit evidence: retry-after=1"}"#);
         // 파싱 불가 본문은 뒤에 붙인다.
         assert_eq!(append_anthropic_rate_limit_evidence("nope", &h), "nope Anthropic rate-limit evidence: retry-after=1");
+    }
+
+    #[test]
+    fn credits_required_and_should_retry_header() {
+        let h_false = hm(&[("x-should-retry", "false")]);
+        let h_true = hm(&[("x-should-retry", "true")]);
+        assert_eq!(should_retry_from_headers(&h_false), Some(false));
+        assert_eq!(should_retry_from_headers(&h_true), Some(true));
+        assert_eq!(should_retry_from_headers(&HeaderMap::new()), None);
+
+        let body = r#"{"type":"error","error":{"type":"rate_limit_error","code":"credits_required","message":"Usage credits are required for this model."}}"#;
+        assert!(is_anthropic_usage_exhaustion(&HeaderMap::new(), body, None, 60_000));
+        assert!(is_usage_limit_error("Third-party quota reached. Resets in 2h5m54s."));
     }
 }

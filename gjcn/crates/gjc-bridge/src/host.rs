@@ -33,6 +33,11 @@ impl HostError {
             HostError::Unreachable(_) => None,
         }
     }
+
+    /// 호스트가 다른 라이브 세션이 점유 중(`live_session` / `session_held`)이라고 거절했는지.
+    pub fn is_live_session(&self) -> bool {
+        matches!(self.code(), Some("live_session" | "session_held"))
+    }
 }
 
 impl fmt::Display for HostError {
@@ -152,7 +157,13 @@ const SNAPSHOT_PAUSE: Duration = Duration::from_millis(50);
 /// `ENOENT: … open '…/sdk/snapshots/<세션>/objects/<해시>'`로 답한다. 오래 쉬었다가 조회를 동시에 보낼 때 난다(브리지가 다시 붙을 때).
 /// 옛 결과는 그때 이미 치워졌으므로 다시 보내면 된다. 조회는 세션을 바꾸지 않는다.
 fn snapshot_lost(e: &HostError) -> bool {
-    matches!(e, HostError::Rejected { code, message } if code == "ENOENT" && message.contains("/objects/") && (message.contains("/sdk/snapshots/") || message.contains("gjc-sdk-snapshots-")))
+    matches!(
+        e,
+        HostError::Rejected { code, message }
+            if code == "ENOENT"
+                && message.contains("/objects/")
+                && (message.contains("/sdk/snapshots/") || message.contains("/sdk_snapshots/") || message.contains("gjc-sdk-snapshots-"))
+    )
 }
 
 /// 조회를 보내고, 스냅샷 파일을 잃은 오류([`snapshot_lost`])면 잠깐 쉬었다가 다시 보낸다. 다른 오류와 마지막 시도의 오류는 그대로 돌려준다.
@@ -525,6 +536,14 @@ mod tests {
         }
         // 저장 폴더 없이 도는 호스트는 임시 폴더에 쓴다(원본 `revision-store.ts:1129`).
         assert!(snapshot_lost(&HostError::Rejected { code: "ENOENT".into(), message: "ENOENT: no such file or directory, open '/tmp/gjc-sdk-snapshots-ab12/objects/67bb'".into() }));
+        assert!(snapshot_lost(&HostError::Rejected {
+            code: "ENOENT".into(),
+            message: "ENOENT: no such file or directory, open '/root/.gjc/state/sdk_snapshots/s1/objects/67bb'".into(),
+        }));
+        assert!(HostError::Rejected { code: "live_session".into(), message: "Session is open in another window.".into() }.is_live_session());
+        assert!(HostError::Rejected { code: "session_held".into(), message: "Session is open in another window.".into() }.is_live_session());
+        assert!(!HostError::Rejected { code: "turn_not_active".into(), message: "No active turn.".into() }.is_live_session());
+        assert!(!HostError::Unreachable("live_session".into()).is_live_session());
     }
 
     #[test]

@@ -38,12 +38,24 @@ struct Seed<'a> {
     worktree_root: Option<&'a str>,
     port: u16,
     capability: Option<&'a str>,
+    lifecycle_request_id: Option<&'a str>,
+    close_capability: Option<&'a str>,
     generation: u64,
 }
 
 impl<'a> Seed<'a> {
     fn new(dir: &'a Path, id: &'a str, cwd: &'a str) -> Seed<'a> {
-        Seed { dir, id, cwd, worktree_root: None, port: 1, capability: Some("cap-1"), generation: 5 }
+        Seed {
+            dir,
+            id,
+            cwd,
+            worktree_root: None,
+            port: 1,
+            capability: Some("cap-1"),
+            lifecycle_request_id: None,
+            close_capability: None,
+            generation: 5,
+        }
     }
 
     fn register(&self) {
@@ -65,6 +77,12 @@ impl<'a> Seed<'a> {
         event.insert("endpointFileId".into(), json!(format!("{}:{}", meta.dev(), meta.ino())));
         if let Some(capability) = self.capability {
             event.insert("abortCapability".into(), json!(capability));
+        }
+        if let Some(lrid) = self.lifecycle_request_id {
+            event.insert("lifecycleRequestId".into(), json!(lrid));
+        }
+        if let Some(close_cap) = self.close_capability {
+            event.insert("closeCapability".into(), json!(close_cap));
         }
         SessionIndex::new(self.dir).unwrap().append(event).unwrap();
     }
@@ -372,4 +390,182 @@ async fn 조정자_입력은_원본_규칙으로_걸러진다() {
     }
     // 모양이 맞는 워크트리 대상은 준비를 옮기지 않았으므로 미지원이다.
     assert_eq!(code(&create(json!({"worktree": {"enabled": true, "name": "w"}}), "session.create").await), "unavailable");
+}
+
+#[tokio::test]
+async fn revise_requires_broker_owned_lifecycle_session_and_forwards_revise_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, seen) = fake_host();
+
+    let mut plain = Seed::new(dir.path(), "plain-s", "/work");
+    plain.port = port;
+    plain.register();
+
+    let mut owned = Seed::new(dir.path(), "owned-s", "/work");
+    owned.port = port;
+    owned.lifecycle_request_id = Some("lrid-42");
+    owned.register();
+
+    let broker = broker(dir.path());
+
+    // body is rejected on non-revise operations
+    let bad_body = ask(&broker, "session.list", json!({"body": "oops"}), None).await;
+    assert_eq!(code(&bad_body), "invalid_input");
+    assert!(bad_body["error"]["message"].as_str().unwrap().contains("session.revise"));
+
+    // sourceEntryId is rejected on non-fork operations
+    let bad_source = ask(&broker, "session.list", json!({"sourceEntryId": "e1"}), None).await;
+    assert_eq!(code(&bad_source), "invalid_input");
+
+    // non-broker-owned session cannot revise
+    let prohibited = ask(
+        &broker,
+        "session.revise",
+        json!({"sessionId": "plain-s", "entryId": "e1", "action": "edit", "body": "updated"}),
+        Some("rev-1"),
+    )
+    .await;
+    assert_eq!(code(&prohibited), "operation_prohibited");
+
+    // broker-owned session forwards __gjcBrokerReviseCapability and strips secrets
+    let ok = ask(
+        &broker,
+        "session.revise",
+        json!({"sessionId": "owned-s", "entryId": "e1", "action": "edit", "body": "updated"}),
+        Some("rev-2"),
+    )
+    .await;
+    assert_eq!(ok["ok"], json!(true), "{ok}");
+    assert!(ok["result"].get("token").is_none());
+    let frames = seen.lock().unwrap().clone();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["operation"], json!("session.revise"));
+    assert_eq!(frames[0]["input"]["__gjcBrokerReviseCapability"], json!("lrid-42"));
+    assert_eq!(frames[0]["input"]["entryId"], json!("e1"));
+    assert_eq!(frames[0]["input"]["action"], json!("edit"));
+    assert_eq!(frames[0]["input"]["body"], json!("updated"));
+}
+
+#[tokio::test]
+async fn close_if_idle_busy_is_retryable_and_owner_close_uses_capability() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let busy_flag = Arc::new(AtomicBool::new(true));
+    let busy_clone = Arc::clone(&busy_flag);
+    let agent_dir = dir.path().to_path_buf();
+    let endpoint_file = agent_dir.join("state/sdk/owner-s.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = Arc::clone(&received);
+    let agent_for_server = agent_dir.clone();
+    let ep_for_server = endpoint_file.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let Ok(mut ws) = tungstenite::accept(stream) else { continue };
+            let _ = ws.send(Message::text(json!({"type": "hello", "protocolVersion": 3, "connectionId": "c1", "capabilities": []}).to_string()));
+            while let Ok(Message::Text(text)) = ws.read() {
+                let Ok(frame) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                if frame["type"] != "control_request" {
+                    continue;
+                }
+                rec_clone.lock().unwrap().push(frame.clone());
+                if busy_clone.load(Ordering::SeqCst) {
+                    let _ = ws.send(Message::text(
+                        json!({"type": "control_response", "id": frame["id"], "ok": false, "error": {"code": "busy", "message": "Session is currently busy."}}).to_string(),
+                    ));
+                } else {
+                    let _ = ws.send(Message::text(
+                        json!({"type": "control_response", "id": frame["id"], "ok": true, "result": {"closed": true}}).to_string(),
+                    ));
+                    // Simulate owner closing the session in place: remove endpoint & unregister in index
+                    let _ = std::fs::remove_file(&ep_for_server);
+                    let mut ev = Event::new();
+                    ev.insert("type".into(), json!("host_unregistered"));
+                    ev.insert("sessionId".into(), json!("owner-s"));
+                    ev.insert("locator".into(), json!({"cwd": "/work", "worktreeRoot": null, "stateRoot": agent_for_server.join("state")}));
+                    ev.insert("endpointGeneration".into(), json!(5));
+                    ev.insert("pid".into(), json!(std::process::id()));
+                    let _ = SessionIndex::new(&agent_for_server).unwrap().append(ev);
+                }
+            }
+        }
+    });
+
+    let mut seed = Seed::new(dir.path(), "owner-s", "/work");
+    seed.port = port;
+    seed.close_capability = Some("close-cap-99");
+    seed.register();
+
+    let broker = broker(dir.path());
+
+    // Non-boolean ifIdle rejected
+    let bad = ask(&broker, "session.close", json!({"sessionId": "owner-s", "ifIdle": "yes"}), Some("close-k1")).await;
+    assert_eq!(code(&bad), "invalid_input");
+
+    // First attempt while busy: returns busy, does NOT signal PID, key stays retryable
+    let busy_reply = ask(&broker, "session.close", json!({"sessionId": "owner-s", "ifIdle": true}), Some("close-k2")).await;
+    assert_eq!(code(&busy_reply), "busy", "{busy_reply}");
+
+    // Flip host to idle and retry with the EXACT SAME idempotencyKey!
+    busy_flag.store(false, Ordering::SeqCst);
+    let ok_reply = ask(&broker, "session.close", json!({"sessionId": "owner-s", "ifIdle": true}), Some("close-k2")).await;
+    assert_eq!(ok_reply["ok"], json!(true), "retryable busy refusal must allow same-key retry: {ok_reply}");
+
+    let frames = received.lock().unwrap().clone();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["operation"], json!("session.close"));
+    assert_eq!(frames[0]["input"]["ifIdle"], json!(true));
+    assert_eq!(frames[0]["input"]["__gjcBrokerCloseCapability"], json!("close-cap-99"));
+}
+
+#[tokio::test]
+async fn delete_respects_ownership_probe_and_retries_with_same_key_once_released() {
+    use crate::ownership_probe::{OwnerProbeResult, OwnershipProbe};
+    use gjc_sdk::client_controls::SessionHolder;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct ToggleProbe(Arc<AtomicBool>);
+    impl OwnershipProbe for ToggleProbe {
+        fn probe_session_owner(&self, _session_file: &Path) -> OwnerProbeResult {
+            if self.0.load(Ordering::SeqCst) {
+                OwnerProbeResult::Held(SessionHolder { surface: "tui".into(), pid: 42424 })
+            } else {
+                OwnerProbeResult::Free
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let held = Arc::new(AtomicBool::new(true));
+    let mut settings = BrokerSettings::new(dir.path());
+    settings.ownership_probe = Arc::new(ToggleProbe(Arc::clone(&held)));
+    let broker = Broker::new(settings);
+
+    let session_id = "0198c3b1-5d2e-7000-8000-000000000077";
+    let session_dir = gjc_session::Paths::with_agent_dir(dir.path()).session_dir(work.path());
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let transcript = session_dir.join(format!("{session_id}.jsonl"));
+    std::fs::write(&transcript, format!("{{\"type\":\"session\",\"id\":\"{session_id}\"}}\n")).unwrap();
+
+    let input = json!({
+        "sessionId": session_id,
+        "cwd": work.path().to_string_lossy(),
+        "sessionPath": transcript.to_string_lossy(),
+    });
+
+    // While held: live_session with details.holder, transcript untouched
+    let refused = ask(&broker, "session.delete", input.clone(), Some("del-held-1")).await;
+    assert_eq!(code(&refused), "live_session", "{refused}");
+    assert_eq!(refused["error"]["details"]["holder"], json!({"surface": "tui", "pid": 42424}));
+    assert!(transcript.exists(), "held transcript must not be deleted");
+
+    // Once released: SAME idempotency key succeeds and deletes transcript
+    held.store(false, Ordering::SeqCst);
+    let deleted = ask(&broker, "session.delete", input, Some("del-held-1")).await;
+    assert_eq!(deleted["ok"], json!(true), "retry with same key must succeed after release: {deleted}");
+    assert!(!transcript.exists());
 }

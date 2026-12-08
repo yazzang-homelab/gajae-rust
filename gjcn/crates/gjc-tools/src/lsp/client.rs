@@ -24,12 +24,16 @@ use super::utils::{Diagnostic, file_to_uri};
 const TRANSPORT_CLOSED: &str = "LSP transport closed";
 /// 워밍업 initialize 제한(원본 `WARMUP_TIMEOUT_MS`).
 pub const WARMUP_TIMEOUT_MS: u64 = 5000;
+/// 원본 `OPEN_FILE_IDLE_MS`: 이 시간 동안 gjc 작업이 쓰지 않은 열린 문서는 다음 didOpen 전에 닫는다(5분).
+pub const OPEN_FILE_IDLE_MS: u64 = 5 * 60 * 1000;
 const PROJECT_LOAD_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 pub struct OpenFile {
     pub version: i64,
     pub language_id: String,
+    /// 원본 `lastUsedAt`: 이 문서를 마지막으로 쓴 시각.
+    pub last_used_at: Instant,
 }
 
 pub struct Published {
@@ -58,6 +62,7 @@ pub struct LspClient {
     last_activity: Mutex<Instant>,
     closed: Mutex<Option<String>>,
     exited: AtomicBool,
+    exited_tx: watch::Sender<bool>,
     exit_code: Mutex<Option<i32>>,
     stderr_tail: Mutex<String>,
     shutting_down: AtomicBool,
@@ -371,6 +376,13 @@ pub fn file_lock(client: &LspClient, uri: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock_for(&FILE_LOCKS, &format!("{}:{uri}", client.name))
 }
 
+/// 이 URI에 진행 중인 열기·동기화·새로고침 잠금이 잡혀 있는지 검사한다(원본 `fileOperationLocks.has`).
+pub fn is_file_operation_in_flight(client: &LspClient, uri: &str) -> bool {
+    let key = format!("{}:{uri}", client.name);
+    let lock = FILE_LOCKS.lock().expect("락").get(&key).cloned();
+    lock.is_some_and(|m| m.try_lock().is_err())
+}
+
 // =============================================================================
 // 생성·종료
 // =============================================================================
@@ -415,6 +427,7 @@ pub async fn get_or_create_client(config: &ServerConfig, cwd: &Path, init_timeou
     let stdout = child.stdout.take().expect("stdout 파이프");
     let stderr = child.stderr.take().expect("stderr 파이프");
     let (loaded_tx, _) = watch::channel(false);
+    let (exited_tx, _) = watch::channel(false);
     let client = Arc::new(LspClient {
         name: key.clone(),
         cwd: cwd.to_path_buf(),
@@ -432,6 +445,7 @@ pub async fn get_or_create_client(config: &ServerConfig, cwd: &Path, init_timeou
         last_activity: Mutex::new(Instant::now()),
         closed: Mutex::new(None),
         exited: AtomicBool::new(false),
+        exited_tx,
         exit_code: Mutex::new(None),
         stderr_tail: Mutex::default(),
         shutting_down: AtomicBool::new(false),
@@ -465,6 +479,7 @@ pub async fn get_or_create_client(config: &ServerConfig, cwd: &Path, init_timeou
         let status = child.wait().await;
         *c.exit_code.lock().expect("락") = status.ok().and_then(|s| s.code());
         c.exited.store(true, Ordering::SeqCst);
+        c.exited_tx.send_replace(true);
         delete_cached(&wait_key, &c);
         c.resolve_project_loaded();
         // 서버가 죽었으니 끝나지 않은 요청은 영영 오지 않는다.
@@ -527,15 +542,23 @@ fn signal(pid: u32, sig: i32) {
 async fn shutdown_instance(client: &Arc<LspClient>) {
     client.shutting_down.store(true, Ordering::SeqCst);
     client.reject_pending("LSP client shutdown");
-    let _ = tokio::time::timeout(Duration::from_secs(5), send_request(client, "shutdown", Value::Null, None, Some(5_000))).await;
-    signal(client.pid, libc::SIGTERM);
-    for _ in 0..10 {
-        if client.exited.load(Ordering::SeqCst) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    // 원본 LSP 종료 순서: `shutdown` 요청 뒤에 `exit` 알림을 보내 서버가 스스로 종료하게 하고,
+    // 마감 안에 끝나지 않았을 때만 SIGTERM/SIGKILL로 정리한다.
+    let mut exited_rx = client.exited_tx.subscribe();
+    let graceful = async {
+        let _ = send_request(client, "shutdown", Value::Null, None, Some(5_000)).await;
+        let _ = send_notification(client, "exit", Value::Null).await;
+        let _ = exited_rx.wait_for(|v| *v).await;
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), graceful).await;
+    if client.exited.load(Ordering::SeqCst) {
+        return;
     }
-    signal(client.pid, libc::SIGKILL);
+    signal(client.pid, libc::SIGTERM);
+    let _ = tokio::time::timeout(Duration::from_secs(1), exited_rx.wait_for(|v| *v)).await;
+    if !client.exited.load(Ordering::SeqCst) {
+        signal(client.pid, libc::SIGKILL);
+    }
 }
 
 /// 원본 `shutdownClient`.

@@ -11,8 +11,6 @@ use serde_json::{Map, Value};
 use std::sync::LazyLock;
 
 static SCHEMA: LazyLock<Map<String, Value>> = LazyLock::new(|| serde_json::from_str(include_str!("../data/settings-schema.json")).expect("설정 스키마 표"));
-/// 원본 `adapter-validation.ts`의 `SECRET_FIELD`.
-static SECRET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(?:secret|token|password|credential|authorization|api[_-]?key)").expect("정규식"));
 /// 원본 `AUTOROUTING_SELECTOR_PATTERN`(`\x00-\x1F\x7F-\x9F\u2028\u2029`는 공백류와 함께 막는다).
 static SELECTOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[^/\s*?\[\x00-\x1F\x7F-\x{9F}\x{2028}\x{2029}]+/[^\s*?\[\x00-\x1F\x7F-\x{9F}\x{2028}\x{2029}]+(?::(?:minimal|low|medium|high|xhigh))?$").expect("정규식")
@@ -27,11 +25,7 @@ const NOTIFICATION_BINDING: [&str; 7] = [
 
 /// 원본 `containsSecretConfigKey`: 키 이름이 비밀처럼 생긴 것이 (중첩 포함) 하나라도 있는가.
 pub(super) fn contains_secret_key(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(contains_secret_key),
-        Value::Object(map) => map.iter().any(|(key, nested)| SECRET.is_match(key) || contains_secret_key(nested)),
-        _ => false,
-    }
+    gjc_sdk::protocol::contains_secret_config_key(value)
 }
 
 fn is_record(value: &Value) -> bool {
@@ -158,6 +152,18 @@ pub(crate) fn patch_issues(patch: &Map<String, Value>) -> Vec<(String, String)> 
             push("Notification binding fields cannot be changed through config.patch.");
             continue;
         }
+        if path == "session.ownership" || path.starts_with("session.ownership.") {
+            push("Session ownership settings require direct operator consent and cannot be changed through config.patch.");
+            continue;
+        }
+        if path == "edit.hashlineAutoDropPureInsertDuplicates" || path == "readHashLines" {
+            push("Setting is not recognized by this version.");
+            continue;
+        }
+        if path == "edit.mode" && value.as_str() == Some("hashline") {
+            push("Expected enum.");
+            continue;
+        }
         let Some(def) = SCHEMA.get(path).and_then(Value::as_object) else {
             // 레코드 설정의 하위 경로(`modelRoles.default`)는 그 레코드의 값 검사로 본다.
             let parent = SCHEMA.keys().find(|known| *known != path && path.starts_with(&format!("{known}.")));
@@ -248,6 +254,9 @@ mod tests {
         assert_eq!(issues(json!({"sdk.promptDeadlineMs": 59999}))[0].1, "Expected number.");
         assert!(issues(json!({"sdk.promptDeadlineMs": 60000})).is_empty());
         assert_eq!(issues(json!({"gjc.ralplan.maxIterations": 2.5}))[0].1, "Expected number.");
+        assert!(issues(json!({"session.ownership.mode": "off"}))[0].1.contains("operator consent"));
+        assert_eq!(issues(json!({"edit.mode": "hashline"}))[0].1, "Expected enum.");
+        assert_eq!(issues(json!({"readHashLines": true}))[0].1, "Setting is not recognized by this version.");
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub struct ServerConfig {
     pub timeout: Option<f64>,
     /// `auto`(기본)·`2026-07-28`·`legacy`.
     pub protocol: Option<String>,
+    /// Optional OAuth token endpoint from `auth.tokenUrl` when `auth.type == "oauth"`.
+    /// Checked at dispatch time against cleartext transport admission (#32419b70a9).
+    pub oauth_token_url: Option<String>,
     pub transport: Transport,
 }
 
@@ -211,7 +214,15 @@ fn parse_file(content: &str, level: Level, warnings: &mut Vec<String>) -> Vec<Se
             warnings.push(format!("Server \"{name}\": both \"command\" and \"url\" are set - server should be either stdio (command) OR http/sse (url), not both"));
             continue;
         }
-        out.push(ServerConfig { name, level, autoload, enabled, timeout, protocol, transport });
+        let oauth_token_url = cfg
+            .get("auth")
+            .and_then(Value::as_object)
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("oauth"))
+            .and_then(|a| a.get("tokenUrl"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(ServerConfig { name, level, autoload, enabled, timeout, protocol, oauth_token_url, transport });
     }
     out
 }
@@ -584,10 +595,193 @@ pub fn load_exact(path: &Path) -> Loaded {
                 cwd: str_of("cwd"),
             }
         };
+        let oauth_token_url = cfg
+            .get("auth")
+            .and_then(Value::as_object)
+            .filter(|a| a.get("type").and_then(Value::as_str) == Some("oauth"))
+            .and_then(|a| a.get("tokenUrl"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         // 신뢰하는 파일이라 `Level::User`로 둔다(프로젝트 파일 정책 — `!` 금지·민감 이름 리터럴 — 을 타지 않게).
-        loaded.servers.push(ServerConfig { name, level: Level::User, autoload, enabled, timeout: cfg.get("timeout").and_then(Value::as_f64), protocol: str_of("protocol"), transport });
+        loaded.servers.push(ServerConfig { name, level: Level::User, autoload, enabled, timeout: cfg.get("timeout").and_then(Value::as_f64), protocol: str_of("protocol"), oauth_token_url, transport });
     }
     loaded
+}
+
+/// Sanitize untrusted text that must occupy a single rendered display line.
+/// Matches upstream `packages/utils/src/sanitize-text.ts::sanitizeDisplayLine`:
+/// collapses CR/LF runs to a single space, strips ANSI/control characters, and
+/// removes directional format controls (`U+061C`, `U+200E`, `U+200F`,
+/// `U+202A..=U+202E`, `U+2066..=U+2069`).
+pub fn sanitize_display_line(text: &str) -> String {
+    let mut flattened = String::with_capacity(text.len());
+    let mut in_break = false;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !in_break {
+                flattened.push(' ');
+                in_break = true;
+            }
+        } else {
+            in_break = false;
+            flattened.push(ch);
+        }
+    }
+    let sanitized = gjc_core::sanitize_text(&flattened);
+    sanitized
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect()
+}
+
+/// First symbolic-link component of an exact-file MCP config path (#8140/#8141).
+/// Only calls `symlink_metadata` (`lstat`) on each component and stops at the
+/// first symlink — never follows symlinks (`canonicalize`, `metadata`, `read_link`).
+/// Returns `None` for relative paths, paths without symlinks, or missing components.
+pub fn find_exact_mcp_config_path_symlink(file_path: &Path) -> Option<PathBuf> {
+    if !file_path.is_absolute() {
+        return None;
+    }
+    let raw = file_path.to_str()?;
+    let rest = raw.strip_prefix('/')?;
+    let mut component_path = PathBuf::from("/");
+    for component in rest.split('/').filter(|c| !c.is_empty()) {
+        component_path.push(component);
+        let meta = std::fs::symlink_metadata(&component_path).ok()?;
+        if meta.file_type().is_symlink() {
+            return Some(component_path);
+        }
+    }
+    None
+}
+
+/// One-line CLI warning for [`find_exact_mcp_config_path_symlink`] (#8140/#8141).
+/// Terminal controls are stripped via [`sanitize_display_line`] and the link
+/// target is deliberately not resolved or displayed.
+pub fn format_exact_mcp_config_symlink_warning(link: &Path) -> String {
+    format!(
+        "--mcp-config path goes through a symbolic link ({}), which exact-file MCP config rejects; pass the path with links resolved (for example from `realpath`)",
+        sanitize_display_line(&link.to_string_lossy()),
+    )
+}
+
+/// Persisted MCP OAuth binding (`packages/ai/src/auth-storage.ts::MCPOAuthBinding`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpOAuthBinding {
+    pub resource_origin: String,
+    pub token_endpoint: String,
+}
+
+fn resolve_canonical_http_url_parsed(value: &str) -> Option<reqwest::Url> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Canonical `http(s)` URL with no credentials or fragment.
+pub fn resolve_canonical_http_url(value: &str) -> Option<String> {
+    resolve_canonical_http_url_parsed(value).map(|u| u.to_string())
+}
+
+/// Canonical origin (`scheme://host[:port]`) for an MCP OAuth resource URL.
+pub fn resolve_mcp_oauth_resource_origin(value: &str) -> Option<String> {
+    let parsed = resolve_canonical_http_url_parsed(value)?;
+    let origin = parsed.origin();
+    if origin.is_tuple() { Some(origin.ascii_serialization()) } else { None }
+}
+
+fn is_loopback_hostname(host: &str) -> bool {
+    let normalized = host.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase();
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
+}
+
+/// Cleartext token traffic has no remote observer only on loopback (`packages/ai/src/auth-storage.ts`).
+/// Handles `localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, and canonical IPv4-mapped IPv6
+/// literals (`[::ffff:7f00:1]` / `::ffff:127.x.x.x`).
+pub fn cleartext_token_endpoint_allowed(hostname: &str) -> bool {
+    let normalized = hostname.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase();
+    if is_loopback_hostname(&normalized) {
+        return true;
+    }
+    if let Some(rest) = normalized.strip_prefix("::ffff:") {
+        if let Some((hi_s, lo_s)) = rest.split_once(':')
+            && !lo_s.contains(':')
+            && let (Ok(hi), Ok(lo)) = (u16::from_str_radix(hi_s, 16), u16::from_str_radix(lo_s, 16))
+        {
+            let ip = std::net::Ipv4Addr::new((hi >> 8) as u8, (hi & 0xff) as u8, (lo >> 8) as u8, (lo & 0xff) as u8);
+            return ip.is_loopback();
+        }
+        if let Ok(ip) = rest.parse::<std::net::Ipv4Addr>() {
+            return ip.is_loopback();
+        }
+    }
+    false
+}
+
+/// Canonical token endpoint with the cleartext policy applied: HTTPS always allowed,
+/// HTTP allowed only on loopback hosts.
+pub fn resolve_mcp_oauth_token_endpoint(value: &str) -> Option<String> {
+    let parsed = resolve_canonical_http_url_parsed(value)?;
+    if parsed.scheme() == "http" {
+        let host = parsed.host_str()?;
+        if !cleartext_token_endpoint_allowed(host) {
+            return None;
+        }
+    }
+    Some(parsed.to_string())
+}
+
+/// Whether the persisted wire shape uses canonical `http(s)` URLs.
+pub fn is_canonical_mcp_oauth_binding(binding: &McpOAuthBinding) -> bool {
+    resolve_mcp_oauth_resource_origin(&binding.resource_origin).as_deref() == Some(binding.resource_origin.as_str())
+        && resolve_canonical_http_url(&binding.token_endpoint).as_deref() == Some(binding.token_endpoint.as_str())
+}
+
+/// Transport admission check: canonical binding AND cleartext HTTP restricted to loopback.
+pub fn is_mcp_oauth_binding_transport_admitted(binding: &McpOAuthBinding) -> bool {
+    is_canonical_mcp_oauth_binding(binding)
+        && resolve_mcp_oauth_token_endpoint(&binding.token_endpoint).as_deref() == Some(binding.token_endpoint.as_str())
+}
+
+/// Assert transport admission for a stored MCP OAuth binding (exact upstream error messages).
+pub fn assert_mcp_oauth_binding_transport_admitted(binding: Option<&McpOAuthBinding>) -> Result<(), &'static str> {
+    let Some(binding) = binding.filter(|b| is_canonical_mcp_oauth_binding(b)) else {
+        return Err("Invalid MCP OAuth credential binding");
+    };
+    if !is_mcp_oauth_binding_transport_admitted(binding) {
+        return Err("MCP OAuth token endpoint refused: cleartext HTTP is loopback-only");
+    }
+    Ok(())
+}
+
+/// Strict HTTPS requirement on public OAuth token exchange (`packages/coding-agent/src/runtime-mcp/oauth-flow.ts`).
+pub fn validate_mcp_oauth_token_exchange_url(token_url: &str) -> Result<(), &'static str> {
+    let parsed = reqwest::Url::parse(token_url).map_err(|_| "OAuth token endpoint must use HTTPS")?;
+    if parsed.scheme() != "https" {
+        return Err("OAuth token endpoint must use HTTPS");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -614,5 +808,93 @@ mod tests {
         assert!(matches!(servers.iter().find(|s| s.name == "s").unwrap().transport, Transport::Stdio { .. }));
         assert!(matches!(servers.iter().find(|s| s.name == "h").unwrap().transport, Transport::Http { .. }));
         assert!(warnings.iter().any(|w| w.contains("both \"command\" and \"url\"")));
+    }
+
+    #[test]
+    fn exact_mcp_config_symlink_detection_and_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let real_file = real_dir.join("exact.json");
+        std::fs::write(&real_file, r#"{"mcpServers":{}}"#).unwrap();
+
+        // Clean absolute path (resolved tempdir root in case /tmp itself is a symlink on macOS)
+        let canon_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let canon_file = canon_dir.join("real").join("exact.json");
+        assert_eq!(find_exact_mcp_config_path_symlink(&canon_file), None);
+
+        // Relative path returns None
+        assert_eq!(find_exact_mcp_config_path_symlink(Path::new("relative/exact.json")), None);
+
+        // Missing component returns None
+        assert_eq!(find_exact_mcp_config_path_symlink(&canon_dir.join("missing").join("exact.json")), None);
+
+        // Symlinked directory returns the directory symlink itself without descending
+        let linked_dir = canon_dir.join("linked-dir");
+        std::os::unix::fs::symlink(&real_dir, &linked_dir).unwrap();
+        assert_eq!(find_exact_mcp_config_path_symlink(&linked_dir.join("exact.json")), Some(linked_dir.clone()));
+
+        // Symlinked leaf file returns the leaf symlink
+        let linked_file = canon_dir.join("real").join("link.json");
+        std::os::unix::fs::symlink(&real_file, &linked_file).unwrap();
+        assert_eq!(find_exact_mcp_config_path_symlink(&linked_file), Some(linked_file));
+
+        // Warning format matches upstream exact copy and strips terminal/bidi controls
+        assert_eq!(
+            format_exact_mcp_config_symlink_warning(Path::new("/tmp")),
+            "--mcp-config path goes through a symbolic link (/tmp), which exact-file MCP config rejects; pass the path with links resolved (for example from `realpath`)"
+        );
+        let evil = Path::new("/tmp/evil\u{001b}]0;owned\u{0007}link\u{001b}[2J\nnext/\u{202e}name");
+        let warning = format_exact_mcp_config_symlink_warning(evil);
+        assert!(!warning.chars().any(|c| matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')));
+        assert!(warning.contains("/tmp/evil"));
+        assert!(warning.contains("name)"));
+    }
+
+    #[test]
+    fn mcp_oauth_transport_admission_enforces_https_except_loopback() {
+        // HTTPS always admitted
+        assert!(resolve_mcp_oauth_token_endpoint("https://auth.example/token").is_some());
+        assert!(resolve_mcp_oauth_token_endpoint("https://1.1.1.1/token").is_some());
+
+        // Loopback HTTP admitted
+        assert!(resolve_mcp_oauth_token_endpoint("http://localhost:8080/token").is_some());
+        assert!(resolve_mcp_oauth_token_endpoint("http://127.0.0.1:8080/token").is_some());
+        assert!(resolve_mcp_oauth_token_endpoint("http://[::1]:8080/token").is_some());
+        assert!(resolve_mcp_oauth_token_endpoint("http://[::ffff:7f00:1]/token").is_some());
+
+        // Non-loopback HTTP refused
+        assert!(resolve_mcp_oauth_token_endpoint("http://auth.example/token").is_none());
+        assert!(resolve_mcp_oauth_token_endpoint("http://1.1.1.1/token").is_none());
+        assert!(resolve_mcp_oauth_token_endpoint("http://[::ffff:0101:0101]/token").is_none());
+        assert!(resolve_mcp_oauth_token_endpoint("http://10.0.0.1/token").is_none());
+
+        // Credentials / fragments / non-http(s) rejected
+        assert!(resolve_canonical_http_url("https://user:pass@auth.example/token").is_none());
+        assert!(resolve_canonical_http_url("https://auth.example/token#frag").is_none());
+        assert!(resolve_canonical_http_url("ftp://auth.example/token").is_none());
+
+        // Binding check distinguishes canonical shape vs transport admission
+        let legacy_cleartext = McpOAuthBinding {
+            resource_origin: "https://mcp.example".into(),
+            token_endpoint: "http://auth.example/token".into(),
+        };
+        assert!(is_canonical_mcp_oauth_binding(&legacy_cleartext));
+        assert!(!is_mcp_oauth_binding_transport_admitted(&legacy_cleartext));
+        assert_eq!(
+            assert_mcp_oauth_binding_transport_admitted(Some(&legacy_cleartext)),
+            Err("MCP OAuth token endpoint refused: cleartext HTTP is loopback-only")
+        );
+
+        let valid_https = McpOAuthBinding {
+            resource_origin: "https://mcp.example".into(),
+            token_endpoint: "https://auth.example/token".into(),
+        };
+        assert!(is_mcp_oauth_binding_transport_admitted(&valid_https));
+        assert_eq!(assert_mcp_oauth_binding_transport_admitted(Some(&valid_https)), Ok(()));
+
+        // Strict HTTPS token exchange validation
+        assert_eq!(validate_mcp_oauth_token_exchange_url("http://1.1.1.1/token"), Err("OAuth token endpoint must use HTTPS"));
+        assert_eq!(validate_mcp_oauth_token_exchange_url("https://1.1.1.1/token"), Ok(()));
     }
 }

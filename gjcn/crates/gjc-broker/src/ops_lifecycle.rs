@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gjc_sdk_state::index::IndexedSession;
 use serde_json::{Map, Value, json};
@@ -20,7 +21,11 @@ use serde_json::{Map, Value, json};
 use crate::ledger::{Begin, Entry, Ledger, Metadata, ReadBack, canonical_json, sha256_hex};
 use crate::lifecycle::{self, Launch};
 use crate::ops_endpoint::{EndpointAuthority, endpoint_incarnation, expected_authority, is_canonical_session_id, read_endpoint_blocking};
+use crate::ownership_probe::OwnerProbeResult;
 use crate::{Broker, error_reply, ok_reply};
+
+const RESUME_HELD_WAIT_MS: u64 = 500;
+const RESUME_HELD_POLL_MS: u64 = 25;
 
 pub(crate) const LIFECYCLE_OPERATIONS: &[&str] = &["session.create", "session.fork", "session.resume", "session.close", "session.delete", "session.reconcile_uncertain"];
 
@@ -190,6 +195,7 @@ fn lifecycle_target(operation: &str, input: &Map<String, Value>) -> Value {
             put("root", root);
             put("sourceSessionId", string(&[input.get("sourceSessionId"), input.get("sourceId")]));
             put("sourceSessionPath", string(&[input.get("sourceSessionPath"), input.get("sourcePath"), input.get("sessionPath")]));
+            put("sourceEntryId", string(&[input.get("sourceEntryId")]));
         }
         "session.resume" | "session.delete" | "session.reconcile_uncertain" => put("sessionId", id),
         "session.close" => {
@@ -292,7 +298,7 @@ fn credential_free(value: &Value) -> Value {
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, nested) in map {
-                if key == "__gjcBrokerCloseCapability" || key == "__gjcBrokerAbortCapability" || key == "token" || key == "url" || (key == "endpoint" && nested.is_object()) {
+                if key == "__gjcBrokerCloseCapability" || key == "__gjcBrokerAbortCapability" || key == "__gjcBrokerReviseCapability" || key == "token" || key == "url" || (key == "endpoint" && nested.is_object()) {
                     continue;
                 }
                 out.insert(key.clone(), credential_free(nested));
@@ -379,14 +385,6 @@ async fn mutate(broker: &Arc<Broker>, operation: &str, input: Map<String, Value>
         close_authority_bound: operation == "session.close" && input.get("endpointGeneration").is_some_and(Value::is_number) && input.get("endpointIncarnation").is_some_and(Value::is_string),
         spawn_anchor: false,
     };
-    if ledger.get(&identity).is_none()
-        && let Some(matching) = ledger.find_any_by_operation_key(&operation_key)
-    {
-        let same_close = close_session_id.as_deref().is_some_and(|id| matching.get("intendedSessionId").and_then(Value::as_str) == Some(id) || matching.get("resultSessionId").and_then(Value::as_str) == Some(id));
-        if !same_close && (matching.get("fingerprint").and_then(Value::as_str) != Some(fp.as_str()) || matching.get("requestHash").and_then(Value::as_str) != Some(hash.as_str())) {
-            return error_reply("idempotency_conflict", "idempotency key was used with a different request");
-        }
-    }
     // 원본 `broker.ts` 5785-5822: 위치(cwd·sessionPath) 없이 sessionId만 준 `session.delete`는 원장에 적기 전에 가른다.
     // 같은 신원의 저장된 응답이 있으면 그대로, 색인에 있으면 `terminal_uncertain`, 색인에 없으면(닫힌 세션 포함) 지울 것이 없어 ok.
     if operation == "session.delete"
@@ -410,7 +408,9 @@ async fn mutate(broker: &Arc<Broker>, operation: &str, input: Map<String, Value>
     let _turn = gate.lock().await;
     let broker2 = Arc::clone(broker);
     let (operation, ledger2) = (operation.to_string(), Arc::clone(&ledger));
-    let result = tokio::task::spawn_blocking(move || run_locked(&broker2, &operation, &input, &identity, &hash, &metadata, &ledger2)).await.unwrap_or_else(|_| error_reply("terminal_uncertain", "lifecycle operation was interrupted"));
+    let result = tokio::task::spawn_blocking(move || run_locked(&broker2, &operation, &input, &identity, &hash, &fp, close_session_id.as_deref(), &metadata, &ledger2))
+        .await
+        .unwrap_or_else(|_| error_reply("terminal_uncertain", "lifecycle operation was interrupted"));
     let mut chains = broker.lifecycle.chains.lock().unwrap_or_else(|e| e.into_inner());
     if chains.get(&target).is_some_and(|g| Arc::strong_count(g) <= 2) {
         chains.remove(&target);
@@ -418,9 +418,43 @@ async fn mutate(broker: &Arc<Broker>, operation: &str, input: Map<String, Value>
     result
 }
 
+struct ExecOutcome {
+    reply: Map<String, Value>,
+    retryable_refusal: bool,
+}
+
+impl ExecOutcome {
+    fn settled(reply: Map<String, Value>) -> Self {
+        Self { reply, retryable_refusal: false }
+    }
+
+    fn retryable(reply: Map<String, Value>) -> Self {
+        Self { reply, retryable_refusal: true }
+    }
+}
+
 /// 줄에 선 뒤의 본체(원본 5868-5985). 블로킹.
-fn run_locked(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, identity: &str, hash: &str, metadata: &Metadata, ledger: &Ledger) -> Map<String, Value> {
-    let begun = match ledger.begin(identity, hash, metadata) {
+#[allow(clippy::too_many_arguments)]
+fn run_locked(
+    broker: &Arc<Broker>,
+    operation: &str,
+    input: &Map<String, Value>,
+    identity: &str,
+    hash: &str,
+    fp: &str,
+    close_session_id: Option<&str>,
+    metadata: &Metadata,
+    ledger: &Ledger,
+) -> Map<String, Value> {
+    let begun = match ledger.begin_checked(identity, hash, metadata, |matching| {
+        let same_close = close_session_id.is_some_and(|id| {
+            matching.get("intendedSessionId").and_then(Value::as_str) == Some(id)
+                || matching.get("resultSessionId").and_then(Value::as_str) == Some(id)
+        });
+        !same_close
+            && (matching.get("fingerprint").and_then(Value::as_str) != Some(fp)
+                || matching.get("requestHash").and_then(Value::as_str) != Some(hash))
+    }) {
         Ok(b) => b,
         Err(e) => return error_reply("unavailable", &format!("lifecycle ledger could not record the request: {e}")),
     };
@@ -436,7 +470,12 @@ fn run_locked(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>,
         Begin::TerminalUncertain(entry) => entry.get("response").and_then(Value::as_object).cloned().unwrap_or_else(|| error_reply("terminal_uncertain", "prior lifecycle operation outcome is uncertain")),
         Begin::InProgress(_) => error_reply("broker_restarting", "lifecycle operation is in progress"),
         Begin::New(_) => {
-            let response = execute(broker, operation, input, identity, ledger);
+            let outcome = execute(broker, operation, input, identity, ledger);
+            if outcome.retryable_refusal {
+                let _ = ledger.retry_refusal(identity);
+                return outcome.reply;
+            }
+            let response = outcome.reply;
             let stored = credential_free(&serialize_reply_value(&response));
             let state = response_state(&response);
             let mut fields = Entry::new();
@@ -497,20 +536,34 @@ fn unavailable(what: &str) -> Map<String, Value> {
 }
 
 /// 원본 `executeLifecycleResponse`의 연산 분배.
-fn execute(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, identity: &str, ledger: &Ledger) -> Map<String, Value> {
+fn execute(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, identity: &str, ledger: &Ledger) -> ExecOutcome {
     let requested_id = text(input.get("sessionId")).or_else(|| text(input.get("id")));
     if let Some(id) = requested_id
         && !is_canonical_session_id(id)
     {
-        return invalid("sessionId must be a canonical safe identifier.");
+        return ExecOutcome::settled(invalid("sessionId must be a canonical safe identifier."));
     }
     match operation {
-        "session.create" | "session.fork" | "session.resume" => launch(broker, operation, input, identity, ledger),
+        "session.create" | "session.fork" | "session.resume" => ExecOutcome::settled(launch(broker, operation, input, identity, ledger)),
         "session.close" => close(broker, input, identity, ledger),
         "session.delete" => delete(broker, input),
-        "session.reconcile_uncertain" => reconcile_uncertain(broker, input),
-        _ => fail("unknown_operation", "unknown broker operation"),
+        "session.reconcile_uncertain" => ExecOutcome::settled(reconcile_uncertain(broker, input)),
+        _ => ExecOutcome::settled(fail("unknown_operation", "unknown broker operation")),
     }
+}
+
+fn live_session_held_reply(holder: &gjc_sdk::client_controls::SessionHolder, message: &str) -> Map<String, Value> {
+    let mut reply = Map::new();
+    reply.insert("ok".into(), Value::Bool(false));
+    reply.insert(
+        "error".into(),
+        json!({
+            "code": "live_session",
+            "message": message,
+            "details": {"holder": holder.to_value()},
+        }),
+    );
+    reply
 }
 
 // ---- 기록 파일 검증 ----
@@ -587,6 +640,9 @@ fn validate_saved_transcript(broker: &Broker, cwd: &str, supplied_path: Option<&
 // ---- 생성·이어받기·가르기 ----
 
 fn launch(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, identity: &str, ledger: &Ledger) -> Map<String, Value> {
+    if input.contains_key("body") {
+        return invalid("body is supported only by session.revise, not lifecycle history operations.");
+    }
     let operation: &'static str = match operation {
         "session.create" => "session.create",
         "session.resume" => "session.resume",
@@ -689,6 +745,7 @@ fn launch(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, ide
         session_identity: None,
         source_session_path: None,
         source_session_id: None,
+        source_entry_id: None,
         source_session_identity: None,
         model_id: model_id.map(str::to_string),
         model_preset,
@@ -721,13 +778,48 @@ fn launch(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, ide
             if candidates.iter().any(|s| s.ambiguous) || candidates.iter().filter(|s| s.live).count() > 1 {
                 return fail("endpoint_stale", "Session authority is ambiguous and cannot be resumed safely.");
             }
-            if let Some(live) = candidates.iter().find(|s| s.live) {
+            let is_handover_fence = |row: &IndexedSession| {
+                gjc_session::ownership::live_session_ownership_mode() == gjc_session::ownership::SessionOwnershipMode::Enforce
+                    && row.endpoint_generation == 0.0
+                    && row.pid as u32 != std::process::id()
+            };
+            if let Some(live) = candidates.iter().find(|s| s.live && !is_handover_fence(s)) {
                 return resume_live(broker, input, id, path, &requested_cwd, live);
             }
             let saved = match validate_saved_transcript(broker, &requested_cwd, Some(path), Some(id), "Saved", input.get("sessionIdentity")) {
                 Ok(t) => t,
                 Err(reply) => return reply,
             };
+            // 단일 소유자 점유·인계 울타리 대기(single-owner H3 / L1, 5ab2506f03):
+            // 다른 프로세스가 세션을 점유 중이거나 세대-0 인계 울타리를 세운 상태면 중복 호스트를 띄우지 않고
+            // 짧은 유예 동안 점유자의 실제 endpoint(세대 > 0) 등록 또는 해제를 기다린다.
+            let wait_deadline = Instant::now() + Duration::from_millis(RESUME_HELD_WAIT_MS);
+            loop {
+                let probe_res = broker.settings.ownership_probe.probe_session_owner(Path::new(&saved.path));
+                let fresh_list = broker.index_list_blocking(true).ok();
+                if let Some(list) = fresh_list.as_ref()
+                    && let Some(live) = list.sessions.iter().find(|s| s.session_id == id && s.live && !s.ambiguous && !is_handover_fence(s))
+                {
+                    return resume_live(broker, input, id, path, &requested_cwd, live);
+                }
+                let fence_active = fresh_list
+                    .as_ref()
+                    .and_then(|list| list.sessions.iter().find(|s| s.session_id == id && s.live && is_handover_fence(s)))
+                    .map(|row| gjc_sdk::client_controls::SessionHolder { surface: "tui".into(), pid: row.pid as u32 });
+                match (probe_res, fence_active) {
+                    (OwnerProbeResult::Free, None) => break,
+                    (OwnerProbeResult::Uncertain(msg), _) => return fail("unavailable", &msg),
+                    (OwnerProbeResult::Held(holder), _) | (OwnerProbeResult::Free, Some(holder)) => {
+                        if Instant::now() >= wait_deadline {
+                            return live_session_held_reply(
+                                &holder,
+                                &format!("Session {id} is currently held by {} (pid {}).", holder.surface, holder.pid),
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(RESUME_HELD_POLL_MS));
+                    }
+                }
+            }
             launch.id = saved.id;
             launch.session_path = Some(saved.path);
             launch.session_identity = Some(saved.identity);
@@ -738,6 +830,13 @@ fn launch(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, ide
             if source_id.is_none() && source_path.is_none() {
                 return invalid("sourceSessionId or sourceSessionPath is required to fork a session.");
             }
+            let source_entry_id = match input.get("sourceEntryId") {
+                None | Some(Value::Null) => None,
+                Some(v) => match gjc_sdk::revision::valid_revision_entry_id(v) {
+                    Some(entry_id) => Some(entry_id.to_string()),
+                    None => return invalid("sourceEntryId must be a valid entry ID or null."),
+                },
+            };
             let source = match validate_saved_transcript(broker, &requested_cwd, source_path, source_id, "Source", input.get("sourceSessionIdentity")) {
                 Ok(t) => t,
                 Err(reply) => return reply,
@@ -745,6 +844,7 @@ fn launch(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, ide
             launch.id = uuid_v4();
             launch.source_session_id = Some(source.id);
             launch.source_session_path = Some(source.path);
+            launch.source_entry_id = source_entry_id;
             launch.source_session_identity = Some(source.identity);
         }
     }
@@ -800,74 +900,145 @@ pub(crate) fn uuid_v4() -> String {
 
 // ---- 닫기·삭제·조정 ----
 
-fn close(broker: &Arc<Broker>, input: &Map<String, Value>, identity: &str, ledger: &Ledger) -> Map<String, Value> {
-    let Some(id) = text(input.get("sessionId")).or_else(|| text(input.get("id"))) else { return invalid("sessionId is required.") };
-    if input.get("forceRetireStale") == Some(&Value::Bool(true)) {
-        return unavailable("forceRetireStale");
+fn close(broker: &Arc<Broker>, input: &Map<String, Value>, identity: &str, ledger: &Ledger) -> ExecOutcome {
+    let Some(id) = text(input.get("sessionId")).or_else(|| text(input.get("id"))) else {
+        return ExecOutcome::settled(invalid("sessionId is required."));
+    };
+    let if_idle = match input.get("ifIdle") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return ExecOutcome::settled(invalid("ifIdle must be a boolean.")),
+    };
+    let force_retire = input.get("forceRetireStale") == Some(&Value::Bool(true));
+    let force_worktree = input.get("forceReleaseStaleWorktree") == Some(&Value::Bool(true));
+    if if_idle && (force_retire || force_worktree) {
+        return ExecOutcome::settled(invalid("ifIdle cannot be combined with forceRetireStale or forceReleaseStaleWorktree."));
+    }
+    if force_retire {
+        return ExecOutcome::settled(unavailable("forceRetireStale"));
     }
     let authority = match expected_authority(input) {
         Ok(a) => a,
-        Err(reply) => return reply,
+        Err(reply) => return ExecOutcome::settled(reply),
     };
     let mut fields = Entry::new();
     fields.insert("intendedSessionId".into(), json!(id));
     fields.insert("effectMarker".into(), json!(format!("close-{}", crate::rand_hex(8))));
     // 닫기는 효과가 시작됐다고 적은 뒤에만 신호를 보낸다.
     if let Err(e) = ledger.transition(identity, "effect_started", fields) {
-        return error_reply("terminal_uncertain", &format!("lifecycle ledger could not record effect_started: {e}"));
+        return ExecOutcome::settled(error_reply("terminal_uncertain", &format!("lifecycle ledger could not record effect_started: {e}")));
     }
-    lifecycle::close_session(broker, id, &authority)
+    let result = lifecycle::close_session(broker, id, &authority, if_idle);
+    if result.retryable {
+        return ExecOutcome::retryable(result.reply);
+    }
+    if if_idle
+        && result.reply.get("ok") == Some(&Value::Bool(true))
+        && let Some(exited) = result.idle_host_exited.as_ref()
+        && let Some(spawn_reply) = crate::ops_spawn::maybe_close_child(broker, input, Some(exited))
+        && spawn_reply.get("ok") != Some(&Value::Bool(true))
+    {
+        return ExecOutcome::settled(spawn_reply);
+    }
+    ExecOutcome::settled(result.reply)
 }
 
-/// `session.delete`(원본 7870-8830의 정상 경로): 살아 있지 않은 세션의 기록 파일과 산출물 폴더를 지운다.
-fn delete(broker: &Arc<Broker>, input: &Map<String, Value>) -> Map<String, Value> {
-    let Some(id) = text(input.get("sessionId")).or_else(|| text(input.get("id"))) else { return invalid("sessionId is required.") };
+/// POSIX 스크럽 `.removing` 네임스페이스 정리(#7750): 산출물 폴더를 먼저 `.removing-<uuid>-<stem>`으로
+/// 원자적 이름 변경한 뒤 제거하고, 같은 stem의 이전 `.removing-*` 잔해도 함께 정리한다.
+fn remove_artifacts_scrubbed(artifacts: &Path) -> Result<(), String> {
+    let Some(parent) = artifacts.parent() else { return Ok(()) };
+    let Some(stem) = artifacts.file_name().and_then(|n| n.to_str()) else { return Ok(()) };
+    if let Ok(meta) = std::fs::symlink_metadata(artifacts) {
+        if !meta.is_dir() {
+            return Err("Artifact cleanup target is not an exact directory.".into());
+        }
+        let scrubbed = parent.join(format!(".removing-{}-{stem}", uuid_v4()));
+        std::fs::rename(artifacts, &scrubbed)
+            .map_err(|e| format!("Session artifacts could not be moved to .removing namespace: {}.", e.kind()))?;
+        std::fs::remove_dir_all(&scrubbed)
+            .map_err(|e| format!("Session artifacts could not be removed: {}. Cleanup receipts are not retained by this broker.", e.kind()))?;
+    }
+    // 이전 중단에서 남은 같은 stem의 `.removing-*` 잔해도 마저 치운다.
+    let suffix = format!("-{stem}");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with(".removing-") && name.ends_with(&suffix) {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `session.delete`(원본 7870-8830의 정상 경로 + 단일 소유자 점유 거절 + #7750 `.removing` 정리):
+/// 살아 있지 않은 세션의 기록 파일과 산출물 폴더를 지운다.
+fn delete(broker: &Arc<Broker>, input: &Map<String, Value>) -> ExecOutcome {
+    let Some(id) = text(input.get("sessionId")).or_else(|| text(input.get("id"))) else {
+        return ExecOutcome::settled(invalid("sessionId is required."));
+    };
     let list = match broker.index_list_blocking(true) {
         Ok(l) => l,
-        Err(_) => return error_reply("unavailable", "session index is unavailable"),
+        Err(_) => return ExecOutcome::retryable(error_reply("unavailable", "session index is unavailable")),
     };
     let record = list.sessions.iter().find(|s| s.session_id == id);
     if let Some(record) = record {
         if record.terminal_uncertain {
-            return fail("terminal_uncertain", "Session ownership is uncertain and cannot be deleted safely.");
+            return ExecOutcome::settled(fail("terminal_uncertain", "Session ownership is uncertain and cannot be deleted safely."));
         }
         if record.ambiguous || record.terminal {
-            return fail("endpoint_stale", "Session authority is ambiguous and cannot be deleted safely.");
+            return ExecOutcome::settled(fail("endpoint_stale", "Session authority is ambiguous and cannot be deleted safely."));
         }
         if record.live {
-            return fail("live_session", "Refusing to delete a live session; close it first.");
+            return ExecOutcome::retryable(fail("live_session", "Refusing to delete a live session; close it first."));
         }
     }
-    let (Some(path), Some(cwd)) = (text(input.get("sessionPath")), text(input.get("cwd"))) else { return invalid("session.delete requires sessionPath and its configured cwd.") };
+    let (Some(path), Some(cwd)) = (text(input.get("sessionPath")), text(input.get("cwd"))) else {
+        return ExecOutcome::settled(invalid("session.delete requires sessionPath and its configured cwd."));
+    };
     let root = Path::new(cwd).join(".gjc").join("state");
     if text(input.get("stateRoot")).is_some_and(|r| Path::new(r) != root) {
-        return invalid("stateRoot must be the default .gjc/state for cwd.");
+        return ExecOutcome::settled(invalid("stateRoot must be the default .gjc/state for cwd."));
     }
     if let Some(record) = record
         && (record.locator.get("cwd").and_then(Value::as_str).map(canonical_existing).as_deref() != Some(canonical_existing(cwd).as_str())
             || record.locator.get("stateRoot").and_then(Value::as_str).map(canonical_existing).as_deref() != Some(canonical_existing(&root.to_string_lossy()).as_str()))
     {
-        return invalid("session.delete locator does not match the indexed session.");
+        return ExecOutcome::settled(invalid("session.delete locator does not match the indexed session."));
     }
     let transcript = match validate_saved_transcript(broker, &canonical_existing(cwd), Some(path), Some(id), "Saved", None) {
         Ok(t) => t,
-        Err(reply) => return reply,
+        Err(reply) => return ExecOutcome::settled(reply),
     };
+    // 단일 소유자 점유 확인: 파일 삭제 전 외부 점유가 있으면 키를 소진하지 않고 재시도 가능하게 거절한다.
+    match broker.settings.ownership_probe.probe_session_owner(Path::new(&transcript.path)) {
+        OwnerProbeResult::Free => {}
+        OwnerProbeResult::Held(holder) => {
+            return ExecOutcome::retryable(live_session_held_reply(
+                &holder,
+                &format!("Refusing to delete session {id} held by {} (pid {}); close it first.", holder.surface, holder.pid),
+            ));
+        }
+        OwnerProbeResult::Uncertain(msg) => {
+            return ExecOutcome::retryable(fail("unavailable", &msg));
+        }
+    }
     let artifacts = transcript.path.strip_suffix(".jsonl").map(PathBuf::from);
     if let Some(artifacts) = &artifacts
-        && let Ok(meta) = std::fs::symlink_metadata(artifacts)
+        && let Err(msg) = remove_artifacts_scrubbed(artifacts)
     {
-        if !meta.is_dir() {
-            return fail("terminal_uncertain", "Artifact cleanup target is not an exact directory.");
-        }
-        if let Err(e) = std::fs::remove_dir_all(artifacts) {
-            return fail("terminal_uncertain", &format!("Session artifacts could not be removed: {}. Cleanup receipts are not retained by this broker.", e.kind()));
-        }
+        return ExecOutcome::settled(fail("terminal_uncertain", &msg));
     }
     if let Err(e) = std::fs::remove_file(&transcript.path) {
-        return fail("terminal_uncertain", &format!("Session transcript could not be removed: {}. Cleanup receipts are not retained by this broker.", e.kind()));
+        return ExecOutcome::settled(fail("terminal_uncertain", &format!("Session transcript could not be removed: {}. Cleanup receipts are not retained by this broker.", e.kind())));
     }
-    ok_reply(json!({"sessionId": id}))
+    ExecOutcome::settled(ok_reply(json!({"sessionId": id})))
 }
 
 /// `session.reconcile_uncertain`(원본 3755-3800의 증명 앞 단계). 이 구현은 은퇴 증명이 필요한 `terminal_uncertain` 생성 행을 쓴 적이 없다.
@@ -941,5 +1112,22 @@ mod tests {
     fn 새_세션_id는_정규_식별자다() {
         let id = uuid_v4();
         assert!(is_canonical_session_id(&id) && id.len() == 36, "UUID 모양이어야 합니다: {id}");
+    }
+
+    #[test]
+    fn fork_target_includes_source_entry_id_and_scrubbed_artifact_cleanup_removes_stale() {
+        let fork = obj(json!({"cwd": "/w", "stateRoot": "/w/.gjc/state", "sourceSessionId": "s1", "sourceEntryId": "entry-9"}));
+        let target_json = canonical_json(&lifecycle_target("session.fork", &fork));
+        assert!(target_json.contains("\"sourceEntryId\":\"entry-9\""));
+
+        let dir = tempfile::tempdir().unwrap();
+        let artifacts = dir.path().join("sess-1");
+        std::fs::create_dir_all(artifacts.join("nested")).unwrap();
+        std::fs::write(artifacts.join("nested/a.txt"), b"hi").unwrap();
+        let stale = dir.path().join(".removing-old-sess-1");
+        std::fs::create_dir_all(&stale).unwrap();
+        remove_artifacts_scrubbed(&artifacts).unwrap();
+        assert!(!artifacts.exists());
+        assert!(!stale.exists());
     }
 }

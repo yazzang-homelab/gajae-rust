@@ -38,20 +38,17 @@ const DESCRIPTION: &str = include_str!("../prompts/bash.md");
 const DEFAULT_TIMEOUT_SECS: f64 = 300.0;
 const MIN_TIMEOUT_SECS: f64 = 1.0;
 const MAX_TIMEOUT_SECS: f64 = 3600.0;
-/// 원본 `BASH_DEFAULT_OUTPUT_TAIL_BYTES`.
+/// 원본 `tools.bashOutputTailBytes` 기본값(1 KiB) · `tools.bashOutputHeadBytes` 기본값(0 KiB).
 pub const DEFAULT_TAIL_BYTES: usize = 1024;
-/// 원본 `resolveBashOutputSinkTailBytes`·`resolveBashOutputSinkHeadBytes`(`tools/output-meta.ts:962·975`).
-/// `tools.artifactTailBytes`·`tools.artifactHeadBytes`(KiB, 소수 허용)를 바이트로 바꾼다. 두 키 모두 명시(`has`
-/// 판정)된 값만 쓴다 — 스키마 기본값(20 KiB)은 bash에 적용되지 않는다.
-/// 반환은 (꼬리 창, 머리 창)이고, 명시가 없으면 꼬리 [`DEFAULT_TAIL_BYTES`]·머리 0(꼬리만 남김)이다.
-pub fn resolve_output_budget(get: impl Fn(&str) -> Option<f64>, has: impl Fn(&str) -> bool) -> (usize, usize) {
-    let explicit = |path: &str| -> Option<usize> {
-        if !has(path) {
-            return None;
-        }
-        get(path).map(|kb| (kb * 1024.0).max(0.0) as usize)
+pub const DEFAULT_HEAD_BYTES: usize = 0;
+/// 원본 `resolveBashOutputSinkTailBytes`·`resolveBashOutputSinkHeadBytes`(`tools/output-meta.ts`, #8037).
+/// bash 전용 키 `tools.bashOutputTailBytes`·`tools.bashOutputHeadBytes`(KiB, 소수 허용)를 바이트로 바꾼다.
+/// 공용 `tools.artifact*Bytes`는 읽지 않는다. `_has`는 호출부 호환을 위해 남긴다.
+pub fn resolve_output_budget(get: impl Fn(&str) -> Option<f64>, _has: impl Fn(&str) -> bool) -> (usize, usize) {
+    let kib = |path: &str, default: usize| -> usize {
+        get(path).filter(|v| v.is_finite()).map_or(default, |kb| (kb * 1024.0).max(0.0) as usize)
     };
-    (explicit("tools.artifactTailBytes").unwrap_or(DEFAULT_TAIL_BYTES), explicit("tools.artifactHeadBytes").unwrap_or(0))
+    (kib("tools.bashOutputTailBytes", DEFAULT_TAIL_BYTES), kib("tools.bashOutputHeadBytes", DEFAULT_HEAD_BYTES))
 }
 /// 원본 `tools.outputMaxColumns` 기본값: 한 줄에 남기는 바이트 상한.
 const MAX_COLUMNS: usize = 768;
@@ -772,7 +769,7 @@ async fn run_direct_master_spawn(args: &Value, ctx: &ToolContext) -> Result<Opti
     if prep.clamped {
         details.insert("requestedTimeoutSeconds".into(), number_json(prep.requested));
     }
-    Ok(Some(ResultBuilder::new(details).text(output_text).done()))
+    Ok(Some(ResultBuilder::new(details).text(output_text).retention("bash").done()))
 }
 
 async fn run_bash(tail_bytes: usize, head_bytes: usize, async_enabled: bool, args: Value, ctx: ToolContext) -> Result<ToolResult, ToolError> {
@@ -1093,7 +1090,7 @@ fn assemble_pty(result: &crate::pty::PtyRunResult, sink: OutputSink, params: &Pa
     if params.clamped {
         details.insert("requestedTimeoutSeconds".into(), number_json(params.requested));
     }
-    Ok(ResultBuilder::new(details).text(output_text).truncation_from_summary(&summary, short_artifact_in_body).done())
+    Ok(ResultBuilder::new(details).text(output_text).retention("bash").truncation_from_summary(&summary, short_artifact_in_body).done())
 }
 
 /// 실행 중인 명령 하나의 상태.
@@ -1263,7 +1260,7 @@ fn folded_result_text(preview: &str, params: &Params, id: &str, command: &str, r
     if let Some(reason) = reason {
         details.insert("foldReason".into(), json!(reason));
     }
-    ToolResult::text(lines.join("\n")).with_details(Value::Object(details))
+    ResultBuilder::new(details).text(lines.join("\n")).retention("bash").done()
 }
 
 /// 작업 이름표(원본 `#startManagedBashJob`의 `label`): 120자를 넘으면 117자에 `...`을 붙인다(JS 문자열 길이 기준).
@@ -1432,7 +1429,7 @@ async fn conclude(run: Run, end: End, params: Params, on_update: Option<&gjc_cor
     if clamped {
         details.insert("requestedTimeoutSeconds".into(), number_json(requested));
     }
-    Ok(ResultBuilder::new(details).text(output_text).truncation_from_summary(&summary, short_artifact_in_body).done())
+    Ok(ResultBuilder::new(details).text(output_text).retention("bash").truncation_from_summary(&summary, short_artifact_in_body).done())
 }
 
 /// `monitor` 도구가 명령에 거는 갈고리(원본 `startMonitorJob`의 `opts`).
@@ -1448,6 +1445,8 @@ pub(crate) struct MonitorSpec {
     pub accept: Arc<dyn Fn() -> bool + Send + Sync>,
     /// 한 줄(개행 제외)과 작업 ID(원본 `onRawLine`).
     pub on_line: LineHook,
+    /// 원본 `shouldAcknowledgeCompletion` (#7993): 정상 종료 시 완료 배달을 미리 확인해 중복 async-result를 막는다.
+    pub should_acknowledge_completion: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// 원본 `startMonitorJob`: 명령을 작업 장부의 monitor 작업으로 돌린다. 돌려주는 값은 작업 ID다.
@@ -1489,7 +1488,7 @@ pub(crate) async fn start_monitor(tail_bytes: usize, head_bytes: usize, args: Va
             }
         }));
     }
-    let (accept, on_line, run_id) = (spec.accept, spec.on_line, id.clone());
+    let (accept, on_line, should_ack, run_id) = (spec.accept, spec.on_line, spec.should_acknowledge_completion, id.clone());
     tokio::spawn(async move {
         let abort = job.aborted();
         let end = match pump(&mut run, &gjc_core::Cancel::new(), &abort, None, None).await {
@@ -1508,6 +1507,9 @@ pub(crate) async fn start_monitor(tail_bytes: usize, head_bytes: usize, args: Va
             Ok(done) => (true, done.joined_text()),
             Err(e) => (false, e.0),
         };
+        if ok && should_ack.as_ref().is_some_and(|f| f()) {
+            job.hub().acknowledge(std::slice::from_ref(&run_id));
+        }
         job.finish(ok, &text);
     });
     Ok(id)
@@ -1673,7 +1675,7 @@ mod tests {
         let r = run(d.path(), json!({"command": "echo ok", "timeout": 0.2})).await.unwrap();
         // 원본 `#buildCompletedResult`: 본문, 빈 줄, 안내를 `\n`으로 잇는다(대괄호 없음).
         assert_eq!(r.joined_text(), "ok\n\n\nTimeout clamped to 1s (requested 0.2s; allowed range 1-3600s).");
-        assert_eq!(r.details.unwrap(), json!({"timeoutSeconds": 1, "requestedTimeoutSeconds": 0.2}));
+        assert_eq!(r.details.unwrap(), json!({"timeoutSeconds": 1, "requestedTimeoutSeconds": 0.2, "meta": {"retention": "bash"}}));
     }
 
     #[tokio::test]
@@ -1689,7 +1691,7 @@ mod tests {
         assert!(text.ends_with("4999\n5000\nRead artifact://0 for full output\n\n[Showing lines 4796-5001 of 5001 (1.0KB limit). Read artifact://0 for full output]"), "{text}");
         assert_eq!(
             r.details.unwrap(),
-            json!({"timeoutSeconds": 300, "meta": {"truncation": {"direction": "tail", "truncatedBy": "bytes", "totalLines": 5001, "totalBytes": 23893, "outputLines": 206, "outputBytes": 1024, "shownRange": {"start": 4796, "end": 5001}, "artifactId": "0"}}})
+            json!({"timeoutSeconds": 300, "meta": {"retention": "bash", "truncation": {"direction": "tail", "truncatedBy": "bytes", "totalLines": 5001, "totalBytes": 23893, "outputLines": 206, "outputBytes": 1024, "shownRange": {"start": 4796, "end": 5001}, "artifactId": "0"}}})
         );
         let full = std::fs::read_to_string(art.path().join("0.bash.log")).unwrap();
         assert!(full.starts_with("1\n2\n3\n") && full.ends_with("4999\n5000\n"), "전체 출력이 산출물에 있어야 한다");
@@ -1861,7 +1863,7 @@ mod tests {
             started.joined_text(),
             "Background job bg_1 started: echo 시작; sleep 1; echo 끝\nResult will be delivered automatically when complete.\nYou can use `job` to poll until complete, but prefer to continue with another task in the meanwhile if it's not blocking."
         );
-        assert_eq!(started.details, Some(json!({"timeoutSeconds": 300, "async": {"state": "running", "jobId": "bg_1", "type": "bash"}})));
+        assert_eq!(started.details, Some(json!({"timeoutSeconds": 300, "async": {"state": "running", "jobId": "bg_1", "type": "bash"}, "meta": {"retention": "bash"}})));
         assert_eq!(scope.jobs().snapshot()["running"][0]["metadata"], json!({"backgrounded": true}), "처음부터 뒤에서 시작한 작업은 접힘 까닭이 없다");
         assert!(scope.jobs().take_events().is_empty(), "접힘 이벤트를 쌓지 않는다");
         tokio::time::sleep(Duration::from_millis(2000)).await;
@@ -2006,28 +2008,31 @@ mod tests {
     }
 
     #[test]
-    fn output_budget_해석은_명시분만_쓴다() {
-        // 명시 없음: 꼬리 1024·머리 0(꼬리만).
+    fn output_budget_해석은_전용_bash_키를_쓴다() {
+        // 설정 없음: 꼬리 1024·머리 0(꼬리만).
         assert_eq!(resolve_output_budget(|_| None, |_| false), (1024, 0));
-        // 값이 보여도(스키마 기본) 명시가 아니면(has=false) 적용되지 않는다.
-        assert_eq!(resolve_output_budget(|_| Some(20.0), |_| false), (1024, 0));
-        // 꼬리만 명시.
+        // 공용 `tools.artifact*Bytes`는 bash에 적용되지 않는다(#8037).
         assert_eq!(
-            resolve_output_budget(|k| (k == "tools.artifactTailBytes").then_some(2.0), |k| k == "tools.artifactTailBytes"),
+            resolve_output_budget(|k| matches!(k, "tools.artifactTailBytes" | "tools.artifactHeadBytes").then_some(20.0), |_| true),
+            (1024, 0)
+        );
+        // 꼬리만 지정 (`has`와 무관하게 스키마/설정 값을 읽는다).
+        assert_eq!(
+            resolve_output_budget(|k| (k == "tools.bashOutputTailBytes").then_some(2.0), |_| false),
             (2048, 0)
         );
-        // 머리만 명시: 꼬리는 기본 1024.
+        // 머리만 지정: 꼬리는 기본 1024.
         assert_eq!(
-            resolve_output_budget(|k| (k == "tools.artifactHeadBytes").then_some(1.0), |k| k == "tools.artifactHeadBytes"),
+            resolve_output_budget(|k| (k == "tools.bashOutputHeadBytes").then_some(1.0), |_| false),
             (1024, 1024)
         );
         // 소수 KiB도 받는다(2.5 KiB → 2560바이트).
         assert_eq!(
-            resolve_output_budget(|k| if k == "tools.artifactTailBytes" { Some(2.5) } else { Some(1.5) }, |_| true),
+            resolve_output_budget(|k| if k == "tools.bashOutputTailBytes" { Some(2.5) } else if k == "tools.bashOutputHeadBytes" { Some(1.5) } else { None }, |_| false),
             (2560, 1536)
         );
-        // 명시는 됐지만 숫자가 아니면 기본으로 물러선다(원본 `configured !== undefined` 갈래).
-        assert_eq!(resolve_output_budget(|_| None, |_| true), (1024, 0));
+        // NaN/무한대는 기본으로 물러선다.
+        assert_eq!(resolve_output_budget(|_| Some(f64::NAN), |_| true), (1024, 0));
     }
 
     #[tokio::test]
@@ -2080,7 +2085,50 @@ mod tests {
         let tool = BashTool::default().with_output_budget(2048, 1024);
         let r = run_tool_in(tool, ctx, json!({"command": "seq 1 10"})).await.unwrap();
         assert_eq!(r.joined_text(), "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
-        assert_eq!(r.details.unwrap(), json!({"timeoutSeconds": 300}));
+        assert_eq!(r.details.unwrap(), json!({"timeoutSeconds": 300, "meta": {"retention": "bash"}}));
         assert!(!art.path().join("0.bash.log").exists());
+    }
+
+    #[tokio::test]
+    async fn detached_session_survives_normal_exit_on_one_shot_shell() {
+        // 원본 #8102: 정상 완료된 일회용 셸 명령이 새 세션(`setsid -f`)으로 띄운 데몬은 셸 종료 뒤에도 살아 남는다.
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("daemon.pid");
+        let scope = std::sync::Arc::new(gjc_core::SessionScope::new("release-test"));
+        let mut ctx = ToolContext::new(d.path());
+        ctx.scope = Some(scope);
+        let cmd = format!("setsid -f sh -c 'echo $$ > {}; exec sleep 15' </dev/null >/dev/null 2>&1; while [ ! -s {} ]; do sleep 0.05; done", pid_file.display(), pid_file.display());
+        let _ = run_in(ctx, json!({"command": cmd})).await.unwrap();
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // 일회용 셸 닫기와 재수확(감독자·감시자 각 3 waves)이 끝난 뒤에도 데몬이 살아 있어야 한다.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let state = proc_state(pid as u32);
+        // 테스트 종료 전에 데몬 정리.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(!matches!(state, None | Some('Z')), "정상 완료 뒤 setsid 데몬이 죽으면 안 된다: {state:?}");
+    }
+
+    #[tokio::test]
+    async fn detached_session_is_reaped_on_timeout() {
+        // 원본 #8102: 시간 초과된 명령이 `setsid -f`로 띄운 데몬은 해제하지 않고 수확해야 한다.
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("timeout-daemon.pid");
+        let scope = std::sync::Arc::new(gjc_core::SessionScope::new("timeout-reap-test"));
+        let mut ctx = ToolContext::new(d.path());
+        ctx.scope = Some(scope);
+        let cmd = format!("setsid -f sh -c 'echo $$ > {}; exec sleep 15' </dev/null >/dev/null 2>&1; while [ ! -s {} ]; do sleep 0.05; done; sleep 15", pid_file.display(), pid_file.display());
+        let err = run_in(ctx, json!({"command": cmd, "timeout": 1})).await.unwrap_err();
+        assert!(err.0.contains("timed out"), "시간 초과 오류여야 한다: {}", err.0);
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let mut reaped = false;
+        for _ in 0..40 {
+            if matches!(proc_state(pid as u32), None | Some('Z')) {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(reaped, "시간 초과 뒤 setsid 데몬이 살아 남으면 안 된다: pid={pid}");
     }
 }

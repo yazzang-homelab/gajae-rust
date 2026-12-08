@@ -37,6 +37,14 @@ pub(crate) type MatchHook<'a> = dyn FnMut(&Path, Option<std::time::SystemTime>) 
 /// `on_match`는 찾을 때마다 불린다(원본 네이티브 glob의 `onMatch` 콜백).
 pub(crate) fn collect_files(base: &Path, glob: Option<&GlobMatcher>, opts: WalkOpts, deadline: Instant, cancel: &Cancel, mut on_match: Option<&mut MatchHook>) -> Walked {
     let mut out = Walked { files: Vec::new(), timed_out: false, cancelled: false };
+    if cancel.is_cancelled() {
+        out.cancelled = true;
+        return out;
+    }
+    if Instant::now() >= deadline {
+        out.timed_out = true;
+        return out;
+    }
     let Ok(meta) = std::fs::metadata(base) else { return out };
     if !meta.is_dir() {
         out.files.push((base.to_path_buf(), meta.modified().ok()));
@@ -62,7 +70,7 @@ pub(crate) fn collect_files(base: &Path, glob: Option<&GlobMatcher>, opts: WalkO
     let mut seen = 0usize;
     for entry in wb.build() {
         seen += 1;
-        if seen.is_multiple_of(256) {
+        if seen == 1 || seen.is_multiple_of(256) {
             if cancel.is_cancelled() {
                 out.cancelled = true;
                 break;

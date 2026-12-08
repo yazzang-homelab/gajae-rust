@@ -117,6 +117,88 @@ pub fn pending_cleanup_session_id(response: Option<&Value>) -> Option<String> {
     canonical_cleanup_session_id(Some(id)).then(|| id.to_string())
 }
 
+/// 원본 `hasUnsettledCleanup`(#8144): `lifecycleFiles`가 모두 `completed: true`이고 `uncertainRetirement`가 없으면
+/// 정리가 이미 끝난 영수증이므로 축출 대상이 된다. `lifecycleFiles`가 없는 삭제 단계 영수증은 미결로 유지한다.
+pub fn has_unsettled_cleanup(response: Option<&Value>) -> bool {
+    if pending_cleanup_session_id(response).is_none() {
+        return false;
+    }
+    let Some(cleanup) = response.and_then(|r| r.pointer("/error/cleanup")).and_then(Value::as_object) else {
+        return false;
+    };
+    if cleanup.get("uncertainRetirement").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    let Some(files) = cleanup.get("lifecycleFiles").and_then(Value::as_array) else {
+        return true;
+    };
+    if files.is_empty() {
+        return true;
+    }
+    !files.iter().all(|f| f.get("completed") == Some(&Value::Bool(true)))
+}
+
+/// 원본 `PRE_EFFECT_REFUSAL_CODES`(#7756): unkeyed 레거시 행에서 효과 시작 전 거절임이 증명되는 오류 코드 집합.
+const PRE_EFFECT_REFUSAL_CODES: [&str; 2] = ["model_profile_registry_error", "unknown_model_profile"];
+const PRE_EFFECT_REFUSAL_ROW_FIELDS: [&str; 7] = ["version", "identity", "requestHash", "state", "ts", "response", "responseDigest"];
+const PRE_EFFECT_REFUSAL_ERROR_FIELDS: [&str; 3] = ["code", "message", "details"];
+const EFFECT_WITNESS_STATES: [&str; 3] = ["effect_started", "awaiting_ready", "terminal_uncertain"];
+
+/// 원본 `isPreEffectRefusalResponse`(#7756).
+pub fn is_pre_effect_refusal_response(value: Option<&Value>) -> bool {
+    let Some(response) = value.and_then(Value::as_object) else { return false };
+    if response.get("ok") != Some(&Value::Bool(false)) {
+        return false;
+    }
+    if !response.keys().all(|k| matches!(k.as_str(), "ok" | "error")) {
+        return false;
+    }
+    let Some(error) = response.get("error").and_then(Value::as_object) else { return false };
+    if !error.keys().all(|k| PRE_EFFECT_REFUSAL_ERROR_FIELDS.contains(&k.as_str())) {
+        return false;
+    }
+    error.get("code").and_then(Value::as_str).is_some_and(|c| PRE_EFFECT_REFUSAL_CODES.contains(&c))
+}
+
+fn is_proven_pre_effect_refusal(entries: &[Entry], latest: &Entry) -> bool {
+    if state_of(latest) != "terminal_error" {
+        return false;
+    }
+    if !latest.keys().all(|k| PRE_EFFECT_REFUSAL_ROW_FIELDS.contains(&k.as_str())) {
+        return false;
+    }
+    if !is_pre_effect_refusal_response(latest.get("response")) {
+        return false;
+    }
+    let Some(id) = text(latest, "identity") else { return false };
+    !entries.iter().any(|e| text(e, "identity") == Some(id) && EFFECT_WITNESS_STATES.contains(&state_of(e)))
+}
+
+/// 원본 bounded regular-file descriptor reader(#7955, `spawn-anchor-attestation.json` 등):
+/// `O_NOFOLLOW | O_NONBLOCK`으로 일반 파일만 열고, stat 크기와 +1 바이트 읽기로 동시 확장까지 차단한다.
+pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut handle = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io)?;
+    let meta = handle.metadata().map_err(io)?;
+    if !meta.is_file() {
+        return Err("File target is not a regular file.".into());
+    }
+    if meta.len() as usize > max_bytes {
+        return Err("File exceeds the maximum byte length.".into());
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes) + 1);
+    Read::take(&mut handle, (max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() > max_bytes {
+        return Err("File exceeded the maximum byte length during read.".into());
+    }
+    Ok(bytes)
+}
+
 fn cleanup_pending(entry: &Entry) -> bool {
     entry.get("response").is_some_and(|r| r.get("ok") == Some(&Value::Bool(false)) && r.pointer("/error/code").and_then(Value::as_str) == Some("cleanup_pending") && r.pointer("/error/cleanup").is_some())
 }
@@ -480,6 +562,7 @@ impl Ledger {
             (state.entries.clone(), state.by_identity.clone())
         };
         let mut anchors: Vec<(String, Entry)> = Vec::new();
+        let mut witnesses: Vec<(String, Entry)> = Vec::new();
         for entry in &entries {
             let id = text(entry, "identity").unwrap_or_default();
             let latest = match replacement {
@@ -488,6 +571,14 @@ impl Ledger {
             };
             if state_of(entry) == "accepted" && !anchors.iter().any(|(a, _)| a == id) && entry.get("requestHash") == latest.and_then(|l| l.get("requestHash")) {
                 anchors.push((id.to_string(), entry.clone()));
+            }
+            // unkeyed 레거시 행의 효과 시작 증거는 압축 시에도 보존해 pre-effect 거절로 오인되지 않게 한다(#7756).
+            if entry.get("operationKey").is_none()
+                && EFFECT_WITNESS_STATES.contains(&state_of(entry))
+                && !witnesses.iter().any(|(w, _)| w == id)
+                && entry.get("requestHash") == latest.and_then(|l| l.get("requestHash"))
+            {
+                witnesses.push((id.to_string(), entry.clone()));
             }
         }
         if let Some(r) = replacement {
@@ -498,8 +589,15 @@ impl Ledger {
             for (identity, latest) in compacted {
                 let latest = latest.as_object().ok_or("Lifecycle ledger compaction requires an accepted identity anchor.")?;
                 let anchor = anchors.iter().find(|(a, _)| a == identity).map(|(_, e)| e).ok_or("Lifecycle ledger compaction requires an accepted identity anchor.")?;
-                next.push(if replacement.is_some_and(|r| text(r, "identity") == Some(identity.as_str())) && state_of(latest) == "accepted" { latest.clone() } else { anchor.clone() });
-                if state_of(latest) != "accepted" {
+                let is_replaced_accepted = replacement.is_some_and(|r| text(r, "identity") == Some(identity.as_str())) && state_of(latest) == "accepted";
+                next.push(if is_replaced_accepted { latest.clone() } else { anchor.clone() });
+                if !is_replaced_accepted && state_of(latest) != "accepted" {
+                    if latest.get("operationKey").is_none()
+                        && !EFFECT_WITNESS_STATES.contains(&state_of(latest))
+                        && let Some((_, witness)) = witnesses.iter().find(|(w, _)| w == identity)
+                    {
+                        next.push(witness.clone());
+                    }
                     next.push(latest.clone());
                 }
             }
@@ -532,8 +630,8 @@ impl Ledger {
                         && l.get("fingerprint").is_some()
                         && (!text(l, "operationKey").is_some_and(|k| k.starts_with("session.close\0")) || l.get("closeAuthorityBound") == Some(&Value::Bool(true)))
                         && !protected.iter().any(|p| Some(p.as_str()) == text(l, "identity"))
-                        && pending_cleanup_session_id(l.get("response")).is_none()
-                        && pending_cleanup_session_id(l.get("unresolvedCleanupResponse")).is_none()
+                        && !has_unsettled_cleanup(l.get("response"))
+                        && !has_unsettled_cleanup(l.get("unresolvedCleanupResponse"))
                 })
                 .cloned()
                 .collect();
@@ -600,7 +698,37 @@ impl Ledger {
 
     /// 원본 `begin`.
     pub fn begin(&self, identity: &str, request_hash: &str, meta: &Metadata) -> Result<Begin, String> {
-        let prior = self.get(identity);
+        self.begin_checked(identity, request_hash, meta, |_| false)
+    }
+
+    /// 키 보유자 충돌 검사(`conflicts_with_key_holder`)를 원자적으로 함께 수행하는 `begin`.
+    pub fn begin_checked(
+        &self,
+        identity: &str,
+        request_hash: &str,
+        meta: &Metadata,
+        conflicts_with_key_holder: impl FnOnce(&Entry) -> bool,
+    ) -> Result<Begin, String> {
+        let (prior, key_conflict) = {
+            let state = self.lock();
+            let prior = state.by_identity.get(identity).and_then(Value::as_object).cloned();
+            let key_conflict = if prior.is_none() {
+                meta.operation_key.as_deref().is_some_and(|op_key| {
+                    state
+                        .by_identity
+                        .values()
+                        .filter_map(Value::as_object)
+                        .rfind(|e| text(e, "operationKey") == Some(op_key))
+                        .is_some_and(conflicts_with_key_holder)
+                })
+            } else {
+                false
+            };
+            (prior, key_conflict)
+        };
+        if key_conflict {
+            return Ok(Begin::IdempotencyConflict);
+        }
         let Some(prior) = prior else {
             let mut row = Entry::new();
             row.insert("version".into(), STATE_VERSION.into());
@@ -640,6 +768,37 @@ impl Ledger {
             return Ok(Begin::New(prior));
         }
         Ok(Begin::InProgress(prior))
+    }
+
+    /// 원본 `retryRefusal`: 재시도 가능한 `session.close`(`busy`) 또는 효과 전 `session.delete`(`live_session`/`unavailable`)를
+    /// `accepted` 상태로 되돌려 같은 멱등성 열쇠로 다시 시도할 수 있게 한다.
+    pub fn retry_refusal(&self, identity: &str) -> Result<(), String> {
+        let previous = self.get(identity).ok_or("Cannot retry a settled lifecycle operation or one with effects")?;
+        let op_key = text(&previous, "operationKey").unwrap_or_default();
+        let state = state_of(&previous);
+        let retryable = if op_key.starts_with("session.close\0") {
+            matches!(state, "accepted" | "effect_started")
+        } else if op_key.starts_with("session.delete\0") {
+            state == "accepted"
+        } else {
+            false
+        };
+        if !retryable {
+            return Err("Cannot retry a settled lifecycle operation or one with effects".into());
+        }
+        let mut reset = Entry::new();
+        reset.insert("version".into(), previous.get("version").cloned().unwrap_or_else(|| STATE_VERSION.into()));
+        reset.insert("identity".into(), identity.into());
+        reset.insert("requestHash".into(), previous.get("requestHash").cloned().unwrap_or(Value::Null));
+        for key in ["operationKey", "fingerprint", "intendedSessionId", "closeAuthorityBound"] {
+            if let Some(val) = previous.get(key) {
+                reset.insert(key.into(), val.clone());
+            }
+        }
+        reset.insert("state".into(), "accepted".into());
+        reset.insert("ts".into(), now_ms().into());
+        self.compact(Some(&reset), None)?;
+        Ok(())
     }
 
     /// 원본 `transition`: 끝난 신원에는 후속 행을 덧붙이지 않는다(되돌려 준다). `fields`의 값이 `Null`이면 키를 지운다(JS의 `undefined`).
@@ -708,9 +867,15 @@ impl Ledger {
         self.find_by_operation_key(operation_key, None)
     }
 
-    /// 원본 `hasLegacyIdentity`의 기본형: 연산·열쇠 색인이 없는 행(v3 이전)이 하나라도 있는가. `ignore_final_rows`면 끝난 행은 무시한다.
+    /// 원본 `hasLegacyIdentity`(#7756): 연산·열쇠 색인이 없는 행(v3 이전) 중 효과 전 거절로 증명되지 않은 행이 하나라도 있는가.
     pub fn has_legacy_identity(&self, ignore_final_rows: bool) -> bool {
-        self.lock().by_identity.values().filter_map(Value::as_object).any(|e| e.get("operationKey").is_none() && e.get("spawnAnchor").is_none() && !(ignore_final_rows && is_final(state_of(e))))
+        let state = self.lock();
+        state.by_identity.values().filter_map(Value::as_object).any(|e| {
+            e.get("operationKey").is_none()
+                && e.get("spawnAnchor").is_none()
+                && !(ignore_final_rows && is_final(state_of(e)))
+                && !is_proven_pre_effect_refusal(&state.entries, e)
+        })
     }
 
     /// 해당 세션을 가리키는 `terminal_uncertain` 행이 있는가(원본 `hasUncertainCleanupForSession`).
@@ -896,5 +1061,103 @@ mod tests {
     #[test]
     fn canonical_json은_키를_정렬하고_정수를_정수로_찍는다() {
         assert_eq!(canonical_json(&json!({"b": 1, "a": [1.0, "x"], "c": null})), "{\"a\":[1,\"x\"],\"b\":1,\"c\":null}", "canonicalJson 모양이 원본과 다릅니다");
+    }
+
+    #[test]
+    fn completed_cleanup_is_settled_and_pre_effect_refusal_does_not_fence_legacy() {
+        // #8144: all lifecycleFiles completed without uncertainRetirement => settled (evictable)
+        let settled = json!({
+            "ok": false,
+            "error": {
+                "code": "cleanup_pending",
+                "cleanup": {
+                    "sessionId": "s1",
+                    "lifecycleFiles": [{"path": "/a", "completed": true}]
+                }
+            }
+        });
+        assert!(!has_unsettled_cleanup(Some(&settled)));
+        let unsettled = json!({
+            "ok": false,
+            "error": {
+                "code": "cleanup_pending",
+                "cleanup": {
+                    "sessionId": "s1",
+                    "lifecycleFiles": [{"path": "/a", "completed": false}]
+                }
+            }
+        });
+        assert!(has_unsettled_cleanup(Some(&unsettled)));
+        let with_retirement = json!({
+            "ok": false,
+            "error": {
+                "code": "cleanup_pending",
+                "cleanup": {
+                    "sessionId": "s1",
+                    "lifecycleFiles": [{"path": "/a", "completed": true}],
+                    "uncertainRetirement": {"identity": {"createIdentity": "c1"}}
+                }
+            }
+        });
+        assert!(has_unsettled_cleanup(Some(&with_retirement)));
+
+        // #7756: unkeyed pre-effect refusal (unknown_model_profile) without witness is ignored by has_legacy_identity
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path()).unwrap();
+        ledger.begin("legacy-pre", "h1", &Metadata::default()).unwrap();
+        ledger
+            .transition(
+                "legacy-pre",
+                "terminal_error",
+                terminal_fields(json!({"ok": false, "error": {"code": "unknown_model_profile", "message": "bad profile"}})),
+            )
+            .unwrap();
+        assert!(!ledger.has_legacy_identity(false));
+
+        // Same code AFTER effect_started witness MUST still fence
+        ledger.begin("legacy-post", "h2", &Metadata::default()).unwrap();
+        ledger.transition("legacy-post", "effect_started", Entry::new()).unwrap();
+        ledger
+            .transition(
+                "legacy-post",
+                "terminal_error",
+                terminal_fields(json!({"ok": false, "error": {"code": "unknown_model_profile", "message": "after effect"}})),
+            )
+            .unwrap();
+        assert!(ledger.has_legacy_identity(false));
+    }
+
+    #[test]
+    fn retry_refusal_resets_close_and_delete_to_accepted_and_bounded_reader_enforces_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let close_meta = Metadata {
+            operation_key: Some("session.close\0k-close".into()),
+            fingerprint: Some("fp-c".into()),
+            intended_session_id: Some("s1".into()),
+            ..Metadata::default()
+        };
+        ledger.begin("close-1", "hc", &close_meta).unwrap();
+        ledger.transition("close-1", "effect_started", Entry::new()).unwrap();
+        ledger.retry_refusal("close-1").unwrap();
+        assert_eq!(state_of(&ledger.get("close-1").unwrap()), "accepted");
+        assert!(matches!(ledger.begin("close-1", "hc", &close_meta).unwrap(), Begin::New(_)));
+
+        let del_meta = Metadata {
+            operation_key: Some("session.delete\0k-del".into()),
+            fingerprint: Some("fp-d".into()),
+            intended_session_id: Some("s1".into()),
+            ..Metadata::default()
+        };
+        ledger.begin("del-1", "hd", &del_meta).unwrap();
+        ledger.retry_refusal("del-1").unwrap();
+        ledger.transition("del-1", "effect_started", Entry::new()).unwrap();
+        assert!(ledger.retry_refusal("del-1").is_err(), "session.delete with effects started cannot retry_refusal");
+
+        // #7955 bounded regular-file reader
+        let small = dir.path().join("small.json");
+        fs::write(&small, b"12345").unwrap();
+        assert_eq!(read_bounded_regular_file(&small, 5).unwrap(), b"12345");
+        assert!(read_bounded_regular_file(&small, 4).is_err());
     }
 }

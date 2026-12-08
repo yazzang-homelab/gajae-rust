@@ -36,7 +36,7 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_AFTER_SHUTDOWN: Duration = Duration::from_millis(25);
 
 /// 원본 `BROKER_OPERATIONS`.
-pub const OPERATIONS: [&str; 20] = [
+pub const OPERATIONS: [&str; 21] = [
     "broker.diagnostics",
     "session.list",
     "session.get_endpoint",
@@ -53,6 +53,7 @@ pub const OPERATIONS: [&str; 20] = [
     "broker.commit_restart",
     "broker.cancel_restart",
     "session.control",
+    "session.revise",
     "broker.lookup_lifecycle",
     "model.resolve",
     "session.spawn",
@@ -344,9 +345,9 @@ mod tests {
     }
 
     #[test]
-    fn operation_set_has_the_twenty_original_names() {
+    fn operation_set_has_the_twenty_one_original_names() {
         let unique: std::collections::HashSet<_> = OPERATIONS.iter().collect();
-        assert_eq!(unique.len(), 20);
-        assert!(OPERATIONS.contains(&"broker.diagnostics") && OPERATIONS.contains(&"task.dag"));
+        assert_eq!(unique.len(), 21);
+        assert!(OPERATIONS.contains(&"broker.diagnostics") && OPERATIONS.contains(&"session.revise") && OPERATIONS.contains(&"task.dag"));
     }
 }

@@ -12,7 +12,7 @@
 //!   트리 읽기 불가는 `measure_tree`의 `unreadable`로 미리 보존(`withheld_evidence_incomplete: tree_unreadable`)한다.
 //! - 산출물 표면의 색인 잠금(`SessionIndex.withLocked`)은 잡지 않는다.
 
-use super::gc::{Ctx, Rec, io_message, is_enoent, num, os_tmpdir, rec};
+use super::gc::{Ctx, Rec, io_message, is_enoent, num, rec};
 use super::gc_empty;
 use super::gc_index;
 use super::gc_stores;
@@ -29,7 +29,7 @@ const MARK_REMARK_ROUNDS: usize = 2;
 const MARK_QUIESCENCE_MS: u64 = 50;
 const MAX_WALK_ENTRIES: usize = 200_000;
 const MAX_RENDERED: usize = 20;
-const RUNNING_VERSION: &str = "0.20.0";
+const RUNNING_VERSION: &str = "0.22.5";
 const SURFACES: [&str; 5] = ["sessions", "blobs", "artifacts", "natives", "backups"];
 
 struct Policy {
@@ -206,8 +206,8 @@ fn collect_references(agent_dir: &Path) -> References {
             Err(()) => incomplete(&mut r, "sdk_session_index_replay_failed"),
         }
     }
-    let base = std::env::var("TMPDIR").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(os_tmpdir);
-    match fs::read_dir(Path::new(&base).join("gjc-local")) {
+    let local_roots = gjc_session::owned_temp_root::resolve_temp_root(None, false).join("gjc-local");
+    match fs::read_dir(&local_roots) {
         Ok(rd) => r.ids.extend(rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned())),
         Err(e) if is_enoent(&e) => {}
         Err(_) => incomplete(&mut r, "local_root_parent_unreadable"),

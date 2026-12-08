@@ -16,6 +16,7 @@ use gjc_ui::components::user_message_selector::{UserMessageItem, UserMessageSele
 use serde_json::Value;
 
 use super::driver::App;
+use super::ownership_ui;
 use super::selector::SelectorEvent;
 use crate::runtime::Runtime;
 
@@ -81,8 +82,9 @@ impl App {
 }
 
 /// 고른 메시지로 가지를 쳐서 새 세션으로 갈아탄다(원본 `branch`와 선택기 `onSelect`의 뒷부분).
-pub fn fork(app: &mut App, rt: &mut Runtime, entry_id: &str) {
+pub async fn fork(app: &mut App, rt: &mut Runtime, entry_id: &str) {
     let fail = |app: &App, msg: String| app.shared.chat.borrow_mut().show_error(&format!("Fork failed: {msg}"));
+    super::cmd_btw::close(app);
     let Some(session) = rt.session.as_ref() else {
         fail(app, "No session".to_string());
         return;
@@ -97,28 +99,59 @@ pub fn fork(app: &mut App, rt: &mut Runtime, entry_id: &str) {
     let mut forked = match SessionManager::fork_branch(&app.paths, &app.cwd, session, parent.as_deref()) {
         Ok(f) => f,
         Err(e) => {
-            fail(app, e.to_string());
+            fail(app, ownership_ui::session_error_message(&e));
             return;
         }
     };
     // 부모가 없는 첫 프롬프트: 원본 `prepareNewSession`처럼 새 세션 첫 엔트리(생각 수준·모델·서비스 티어)를 적는다.
     if parent.is_none() {
         let model_ref = format!("{}/{}", rt.cfg.model.provider, rt.cfg.model.id);
-        let written = forked
-            .append_thinking_level_change(Some(&app.thinking_label))
-            .and_then(|_| forked.append_model_change(&model_ref, None))
-            .and_then(|_| forked.append_service_tier_change(None));
-        if let Err(e) = written {
-            fail(app, e.to_string());
+        let err_msg = if let Err(e) = forked.append_thinking_level_change(Some(&app.thinking_label)) {
+            Some(ownership_ui::session_error_message(&e))
+        } else if let Err(e) = forked.append_model_change(&model_ref, None) {
+            Some(ownership_ui::session_error_message(&e))
+        } else if let Err(e) = forked.append_service_tier_change(None) {
+            Some(ownership_ui::session_error_message(&e))
+        } else {
+            None
+        };
+        if let Some(msg) = err_msg {
+            let file = forked.file().to_path_buf();
+            drop(forked);
+            ownership_ui::discard_session_file_best_effort(&file);
+            fail(app, msg);
             return;
         }
     }
     let file = forked.file().to_path_buf();
+    let fork_id = forked.session_id().to_string();
     drop(forked);
+    let ownership = ownership_ui::terminal_ownership();
+    let claim = match ownership_ui::switch_target_admission(ownership, &fork_id).await {
+        Ok(c) => c,
+        Err(refusal) => {
+            ownership_ui::discard_session_file_best_effort(&file);
+            fail(app, ownership_ui::refusal_message(&refusal));
+            return;
+        }
+    };
     if let Err(e) = rt.resume_session(&app.paths, &file) {
+        if let Some(c) = claim {
+            c.release();
+        }
+        ownership_ui::discard_session_file_best_effort(&file);
         fail(app, e);
         return;
     }
+    if let Some(s) = rt.session.as_mut()
+        && let Err(refusal) = ownership_ui::attach_session_ownership(s, claim).await
+    {
+        app.shared.chat.borrow_mut().show_error(&ownership_ui::refusal_message(&refusal));
+    }
+    app.sync_session_tracking(rt);
+    app.shared.irc_ledger.borrow_mut().reset(true);
+    app.shared.compaction_queue.borrow_mut().clear();
+    app.shared.update_pending();
     app.shared.chat.borrow_mut().rebuild(&rt.display_items());
     super::pickers::sync_status(app, rt);
     app.editor.borrow_mut().inner.set_text(&text);

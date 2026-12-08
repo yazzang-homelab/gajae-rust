@@ -1676,26 +1676,27 @@ impl Maintainer {
         emit: &mut impl FnMut(&AgentEvent),
         manual: bool,
     ) -> Result<(String, Value), String> {
-        let mut failures: Vec<(String, String)> = Vec::new();
+        let mut failures: Vec<(String, String, Vec<String>)> = Vec::new();
         let mut last_error: Option<String> = None;
-        let mut previous: Option<(String, String)> = None;
+        let mut previous: Option<(String, String, Vec<String>)> = None;
         for (index, candidate) in candidates.iter().enumerate() {
             let Some(mut api_key) = self.resolve_candidate_key(candidate, cfg) else {
                 let auth = compaction_auth_error(Some(candidate));
                 last_error = Some(auth.clone());
-                previous = Some((model_key(candidate), auth.clone()));
-                failures.push((model_key(candidate), auth));
+                previous = Some((model_key(candidate), auth.clone(), Vec::new()));
+                failures.push((model_key(candidate), auth, Vec::new()));
                 continue;
             };
             // 이전 후보가 실패한 뒤 자격이 풀린 다른 후보로 넘어간다(원본 `#emitCompactionModelSubstitution`).
-            if let Some((prev_key, prev_failure)) = &previous {
+            if let Some((prev_key, prev_failure, prev_creds)) = &previous {
+                let cred_refs: Vec<&str> = prev_creds.iter().map(String::as_str).collect();
                 emit(&AgentEvent::Notice {
                     level: "warning".into(),
                     message: format!(
                         "Compaction recovery switched model from {prev_key} to {} ({}) after {}.",
                         model_key(candidate),
                         self.candidate_source(candidate, cfg),
-                        gjc_ai::session_retry::compaction_failure_reason(prev_failure)
+                        gjc_ai::session_retry::compaction_failure_reason_with_credentials(prev_failure, &cred_refs)
                     ),
                     source: Some("compaction-recovery".into()),
                 });
@@ -1704,6 +1705,7 @@ impl Maintainer {
             // 원본 `usageLimitedRowIds`·`usageLimitedApiKeys`: 여러 행이 같은 키를 낼 수 있어, 아직 실패하지 않은 키로 옮길 때만 회전으로 본다.
             let mut usage_limited_rows = std::collections::HashSet::new();
             let mut usage_limited_keys = std::collections::HashSet::new();
+            let mut tried_creds: Vec<String> = vec![api_key.clone()];
             loop {
                 if cancel.is_cancelled() {
                     return Err(String::new());
@@ -1717,8 +1719,8 @@ impl Maintainer {
                         if gjc_ai::session_retry::is_compaction_auth_failure(&message) {
                             let auth = compaction_auth_error(Some(candidate));
                             last_error = Some(auth.clone());
-                            previous = Some((model_key(candidate), auth.clone()));
-                            failures.push((model_key(candidate), auth));
+                            previous = Some((model_key(candidate), auth.clone(), tried_creds.clone()));
+                            failures.push((model_key(candidate), auth, tried_creds.clone()));
                             break;
                         }
                         // 수동 압축은 인증 실패만 다음 후보로 넘긴다(원본 `#compactWithFallbackModel`).
@@ -1734,6 +1736,7 @@ impl Maintainer {
                                 && !usage_limited_keys.contains(&rotated)
                             {
                                 api_key = rotated;
+                                tried_creds.push(api_key.clone());
                                 continue;
                             }
                         }
@@ -1743,16 +1746,16 @@ impl Maintainer {
                             && (hint.is_some() || gjc_ai::session_retry::is_transient_error_message(&message) || gjc_ai::session_retry::is_usage_limit_message(&message));
                         if !should_retry {
                             last_error = Some(message.clone());
-                            previous = Some((model_key(candidate), message.clone()));
-                            failures.push((model_key(candidate), message));
+                            previous = Some((model_key(candidate), message.clone(), tried_creds.clone()));
+                            failures.push((model_key(candidate), message, tried_creds.clone()));
                             break;
                         }
                         let delay_ms = gjc_ai::session_retry::compaction_retry_delay_ms(self.retry.base_delay_ms, self.retry.max_delay_ms, attempt, hint);
                         // 지연이 길면 기다리지 않고 다음 후보를 본다(남은 후보가 없으면 기다린다).
                         if delay_ms > MAX_ACCEPTABLE_DELAY_MS && index + 1 < candidates.len() {
                             last_error = Some(message.clone());
-                            previous = Some((model_key(candidate), message.clone()));
-                            failures.push((model_key(candidate), message));
+                            previous = Some((model_key(candidate), message.clone(), tried_creds.clone()));
+                            failures.push((model_key(candidate), message, tried_creds.clone()));
                             break;
                         }
                         attempt += 1;
@@ -1768,8 +1771,11 @@ impl Maintainer {
             return Err(last_error.unwrap_or_else(|| compaction_auth_error(None)));
         }
         Err(match last_error {
-            Some(_) if failures.len() > 1 => gjc_ai::session_retry::describe_compaction_candidate_failures(&failures),
-            Some(e) => e,
+            Some(_) if failures.len() > 1 => gjc_ai::session_retry::describe_compaction_candidate_failures_with_credentials(&failures),
+            Some(e) => {
+                let creds: Vec<&str> = failures.iter().flat_map(|(_, _, c)| c.iter().map(String::as_str)).collect();
+                gjc_ai::session_retry::sanitize_compaction_candidate_failure_message_with_credentials(&e, &creds)
+            }
             None => "Compaction failed: no available model".into(),
         })
     }
@@ -1792,11 +1798,12 @@ fn compaction_auth_error(candidate: Option<&Model>) -> String {
     }
 }
 
-/// 원본 `#isOversizedMaintenanceError`: 실패 문구를 세션 모델의 오버플로 판정에 넣는다.
+/// 원본 `#isOversizedMaintenanceError` (`#8222`): 실패 문구의 분류 접두를 세션 모델의 오버플로 판정에 넣는다.
 fn is_oversized_maintenance_error(cfg: &LoopConfig, message: &str) -> bool {
+    let classified = gjc_ai::session_retry::compaction_failure_classification_text(message);
     let mut probe = AssistantMessage::empty(cfg.model.api.as_str(), &cfg.model.provider, &cfg.model.id);
     probe.stop_reason = StopReason::Error;
-    probe.error_message = Some(message.to_string());
+    probe.error_message = Some(classified.to_string());
     gjc_ai::is_context_overflow(&probe, cfg.model.context_window)
 }
 

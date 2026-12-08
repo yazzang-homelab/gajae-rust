@@ -212,11 +212,39 @@ async fn refresh_row(db: &AuthDb, agent_dir: &Path, provider: &str, row: &AuthRo
     };
     match result {
         Ok(refreshed) => {
-            let merged = merge_authority(refreshed, &cred);
+            let mut merged = merge_authority(refreshed, &cred);
             let data = Value::Object(merged.clone()).to_string();
             let ik = identity_key(&row.provider, &merged);
             match db.complete_lease(&lease, &tried, &data, ik.as_deref()) {
-                Ok(true) => key_of(&merged).map_or(Outcome::Skip, Outcome::Key),
+                Ok(true) => {
+                    // #8011 (`077c4674f6`/`9f14f1b213`/`80a472b306`): 레거시 Codex 행이 갱신으로 `organizationId`를
+                    // 얻었지만 `organizationName`이 없을 때, 같은 신원 키의 이름 있는 중복 행에서 워크스페이스 이름을
+                    // 토큰을 덮어쓰지 않는 이름 전용 트랜잭션으로 이어받는다. 쓰기 실패가 나도 이미 커밋된 토큰 갱신은 성공한다.
+                    if let Some(org_id) = merged.get("organizationId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                        && let Ok(active_rows) = db.list_active(&row.provider)
+                        && let Some(carried_name) = gjc_session::auth_store::find_duplicate_organization_name(&row.provider, &active_rows, row.id, &merged)
+                    {
+                        match db.set_oauth_organization_name_if_unset(row.id, org_id, &carried_name) {
+                            Ok(true) => {
+                                merged.insert("organizationName".into(), Value::String(carried_name));
+                            }
+                            Ok(false) => {
+                                // 조건이 어긋난 경우 현재 행의 실제 이름으로 맞춘다.
+                                if let Ok(Some(current)) = db.get_active(row.id)
+                                    && let Some(curr_map) = parse_cred(&current.data)
+                                    && curr_map.get("organizationId").and_then(Value::as_str).map(str::trim) == Some(org_id)
+                                    && let Some(curr_name) = curr_map.get("organizationName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                                {
+                                    merged.insert("organizationName".into(), Value::String(curr_name.to_string()));
+                                }
+                            }
+                            Err(_) => {
+                                // 쓰기 실패: 커밋된 갱신 토큰은 유지하고 중복 행은 건드리지 않는다.
+                            }
+                        }
+                    }
+                    key_of(&merged).map_or(Outcome::Skip, Outcome::Key)
+                }
                 _ => {
                     let _ = db.release_lease(&lease);
                     Outcome::Reload
@@ -247,17 +275,28 @@ fn on_failure(db: &AuthDb, row: &AuthRow, claimed: &AuthRow, tried: &str, error_
         return Outcome::Skip;
     }
     let cause = format!("oauth refresh failed: {error_msg}");
+    let block_on_disable_failure = || {
+        // #8095 (`7b1cb74080`): 확정 실패 뒤 디스크 비활성화 쓰기가 실패하면 프로세스 안에서 5분간 막아
+        // 다른 세션이 폐기된 행을 피하게 하고, 디스크 행은 건드리지 않은 채 다음 시도로 넘긴다.
+        let until = (oauth::now_ms().max(0) as u64).saturating_add(gjc_session::auth_store::DEFINITIVE_DISABLE_FAILURE_BLOCK_MS);
+        gjc_session::auth_store::mark_blocked(&row.provider, "oauth", row.id, until, None);
+    };
     match db.disable_if_matches(row.id, &claimed.data, &cause) {
         Ok(true) => Outcome::Skip,
         // CAS가 어긋났지만 행이 여전히 시도한 토큰을 쥐고 있으면 회전이 없었던 것이므로 id로 비활성화한다.
         Ok(false) => match db.get_active(row.id) {
             Ok(Some(l)) if parse_cred(&l.data).and_then(|c| c.get("refresh").and_then(Value::as_str).map(str::to_string)).as_deref() == Some(tried) => {
-                let _ = db.disable_by_id(row.id, &cause);
+                if db.disable_by_id(row.id, &cause).is_err() {
+                    block_on_disable_failure();
+                }
                 Outcome::Skip
             }
             _ => Outcome::Reload,
         },
-        Err(_) => Outcome::Skip,
+        Err(_) => {
+            block_on_disable_failure();
+            Outcome::Skip
+        }
     }
 }
 
@@ -300,6 +339,7 @@ mod tests {
 
     fn sqlite_ok() -> bool {
         std::process::Command::new("sqlite3").arg("--version").output().is_ok()
+            || std::process::Command::new("python3").args(["-c", "import sqlite3"]).status().is_ok_and(|s| s.success())
     }
 
     fn seed(db: &AuthDb, provider: &str, cred: Value) -> i64 {

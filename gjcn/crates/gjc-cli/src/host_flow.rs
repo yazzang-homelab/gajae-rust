@@ -440,7 +440,7 @@ impl State {
     /// 줄에서 빠진 항목의 기록을 `cancelled` 실패로 끝낸다(`agent_failed`+`agent_end`).
     fn cancel_record(&mut self, record: Option<usize>) {
         let Some(record) = record else { return };
-        self.publish_end(HeldEnd { ownerless: false, quiet: false, ending: vec![(record, None)], failure: Some(("cancelled".into(), None)), cancelled: false, remote_cancel: false, has_activity: false, abort_waiters: Vec::new() });
+        self.publish_end(HeldEnd { ownerless: false, quiet: false, ending: vec![(record, None)], failure: Some(("cancelled".into(), None)), cancelled: false, preflight_cancelled: false, remote_cancel: false, has_activity: false, abort_waiters: Vec::new() });
     }
 
     /// 같은 줄 안에서 이웃과 자리를 바꾼다(`up`이면 앞으로). 끝이거나 못 찾으면 거짓.

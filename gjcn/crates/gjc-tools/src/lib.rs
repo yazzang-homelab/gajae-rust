@@ -5,7 +5,7 @@
 //! - 원본의 내장 brush 셸(시스템 `bash -c`/`sh -c`만 사용),
 //!   bash 출력 minimizer 필터와 `async` 백그라운드 실행.
 //! - read: 문서 변환(pdf/docx/pptx/xlsx/rtf/epub/ipynb), SQLite·아카이브·URL·내부 URI(`agent://` 등) 읽기,
-//!   `:conflicts` 선택자, `FileReadCache`, 충돌 마커 경고. (표시 모드는 `edit_mode`가 `readHashLines`·`readLineNumbers`·edit 모드로 정한다.)
+//!   `:conflicts` 선택자, 충돌 마커 경고. (표시 모드는 `edit_mode`가 `readLineNumbers`로 정한다.)
 //! - edit: vim 모드(해석만 되고 실행은 오류), 스트리밍 미리보기, TUI 렌더, LSP 진단·포맷터 연동,
 //!   노트북 편집, 자동 생성 파일, 읽기 스냅샷 캐시 기반 오래된 앵커 복구, 경로 단위 프로세스 간 잠금(patch·apply_patch).
 //! - 모든 도구의 `_i` 인자는 스키마에만 있고 실행 때 무시한다.
@@ -45,7 +45,10 @@ pub mod python;
 pub mod find;
 pub mod file_mention;
 pub mod fuzzy;
-pub mod hashline;
+/// Wave 1 cross-crate compatibility shim for `gjc-session/src/ttsr.rs`; drop in Wave 2 once callers use [`js_trim`] directly.
+pub mod hashline {
+    pub use crate::js_trim;
+}
 pub mod image_resize;
 pub mod job;
 pub mod local;
@@ -107,7 +110,7 @@ pub use todo::TodoWriteTool;
 pub use write::WriteTool;
 
 /// 기본 활성 도구 목록(원본 print 모드 essential 순서 `read, bash, edit, write, search, find`).
-/// edit는 모델·설정·환경에 따라 정해지는 모드를 따른다(`edit_mode`). 여기서는 설정 없이 기본 hashline이다.
+/// edit는 모델·설정·환경에 따라 정해지는 모드를 따른다(`edit_mode`). 여기서는 설정 없이 기본 replace다.
 /// `todo_write`는 목록에 없고 `tool_by_name("todo_write")`로만 얻는다.
 ///
 /// 모든 도구는 결과 마무리([`meta::WithMetaNotice`])로 감싼 것이다. 원본도 도구 목록을 만들 때
@@ -120,11 +123,16 @@ pub fn builtin_tools() -> Vec<Arc<dyn AgentTool>> {
 /// 무효 환경 변수(`GJC_EDIT_VARIANT`·`PI_EDIT_FUZZY*`)는 원본 `EditTool` 생성자처럼 여기서 오류가 된다.
 /// `bash`는 설정(`async.enabled`)을 반영해 만든 것을 받는다.
 pub fn builtin_tools_with(ctx: Arc<EditModeContext>, bash: BashTool) -> Result<Vec<Arc<dyn AgentTool>>, String> {
+    builtin_tools_with_config(ctx, bash, meta::SpillConfig::default())
+}
+
+/// [`builtin_tools_with`] with explicit [`meta::SpillConfig`] (`#8037`: `tools.bashOutput*Bytes` / `tools.artifact*Bytes`).
+pub fn builtin_tools_with_config(ctx: Arc<EditModeContext>, bash: BashTool, spill: meta::SpillConfig) -> Result<Vec<Arc<dyn AgentTool>>, String> {
     let read = ReadTool { ctx: Some(ctx.clone()), ..ReadTool::default() };
     let search = SearchTool { ctx: Some(ctx.clone()) };
     let tools: [Arc<dyn AgentTool>; 6] =
         [Arc::new(read), Arc::new(bash), Arc::new(EditTool::with_context(ctx)?), Arc::new(WriteTool), Arc::new(search), Arc::new(FindTool)];
-    Ok(tools.into_iter().map(meta::WithMetaNotice::wrap).collect())
+    Ok(tools.into_iter().map(|t| meta::WithMetaNotice::wrap_with_config(t, spill.clone())).collect())
 }
 
 /// 이름으로 새 도구 인스턴스를 만든다(대소문자 구분 없음, 앞뒤 공백 무시). 모르는 이름은 `None`.
@@ -149,6 +157,32 @@ pub fn shared_todo_write(persisted: bool) -> (Arc<TodoWriteTool>, Arc<dyn AgentT
     let handle = Arc::new(TodoWriteTool::with_storage(persisted));
     let tool: Arc<dyn AgentTool> = handle.clone();
     (handle, meta::WithMetaNotice::wrap(tool))
+}
+
+/// JS `\s`/`trim`이 공백으로 보는 문자(Rust `is_whitespace`와 U+0085, U+FEFF만 다르다).
+pub fn is_js_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+/// JS `trim()`.
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_whitespace)
+}
+
+/// JS `trimEnd()`.
+pub fn js_trim_end(s: &str) -> &str {
+    s.trim_end_matches(is_js_whitespace)
+}
+
+/// JS `trimStart()`.
+pub fn js_trim_start(s: &str) -> &str {
+    s.trim_start_matches(is_js_whitespace)
+}
+
+/// grep/ast-grep 한 줄(원본 `formatMatchLine`): 일치 줄은 `*`, 문맥 줄은 공백 접두, 앵커는 줄 번호(`*5|…`/` 9|…`).
+pub fn format_match_line(line_number: usize, line: &str, is_match: bool) -> String {
+    let marker = if is_match { '*' } else { ' ' };
+    format!("{marker}{line_number}|{line}")
 }
 
 /// 필수 문자열 인자를 꺼낸다.

@@ -26,6 +26,123 @@ pub fn set_runtime_override(path: &str, value: Value) {
     all.push((path.to_string(), value));
 }
 
+/// Session ownership settings (`session.ownership.*`) are global-only as a namespace.
+pub const SESSION_OWNERSHIP_SETTINGS_NAMESPACE: &str = "session.ownership";
+
+/// Default `fallback.concurrencyWaitMs` (5 minutes = 300,000 ms).
+pub const DEFAULT_FALLBACK_CONCURRENCY_WAIT_MS: u64 = 5 * 60 * 1000;
+/// Default `tools.bashOutputTailBytes` (1 KB).
+pub const DEFAULT_BASH_OUTPUT_TAIL_BYTES_KB: f64 = 1.0;
+/// Default `tools.bashOutputHeadBytes` (0 KB).
+pub const DEFAULT_BASH_OUTPUT_HEAD_BYTES_KB: f64 = 0.0;
+
+/// Exact operator-consent refusal when `config.patch` targets `session.ownership` or `session.ownership.*`.
+pub const SESSION_OWNERSHIP_PATCH_REFUSAL: &str =
+    "Session ownership settings need operator consent: use gjc config set or the config file, not config.patch.";
+
+/// Valid web search provider identifiers including `"keenable"`.
+pub const WEB_SEARCH_PROVIDERS: &[&str] = &[
+    "auto",
+    "anthropic",
+    "codex",
+    "exa",
+    "gemini",
+    "perplexity",
+    "tavily",
+    "brave",
+    "kagi",
+    "synthetic",
+    "parallel",
+    "searxng",
+    "keenable",
+];
+
+/// Updated Gemini web search provider description (OAuth + API key).
+pub const GEMINI_WEB_SEARCH_DESCRIPTION: &str =
+    "Google Search grounding via Gemini (uses Google API key or OAuth)";
+
+/// Whether `path` targets the global-only `session.ownership` namespace.
+pub fn is_session_ownership_settings_path(path: &str) -> bool {
+    path == SESSION_OWNERSHIP_SETTINGS_NAMESPACE
+        || path.starts_with("session.ownership.")
+}
+
+/// Validation issue returned by [`validate_setting_patch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingPatchIssue {
+    pub path: String,
+    pub detail: String,
+}
+
+/// Validate an external (`config.patch`) setting map before any durable write.
+pub fn validate_setting_patch(patch: &Map<String, Value>) -> Vec<SettingPatchIssue> {
+    let mut issues = Vec::new();
+    for (path, value) in patch {
+        if path == "modelProfile.default" {
+            issues.push(SettingPatchIssue {
+                path: path.clone(),
+                detail: "Model-profile defaults must be changed through profile selection, not config.patch.".into(),
+            });
+            continue;
+        }
+        if path == "modelProfile.ownership" {
+            issues.push(SettingPatchIssue {
+                path: path.clone(),
+                detail: "The versioned model-profile ownership record is internal and cannot be patched generically.".into(),
+            });
+            continue;
+        }
+        if is_session_ownership_settings_path(path) {
+            issues.push(SettingPatchIssue {
+                path: path.clone(),
+                detail: SESSION_OWNERSHIP_PATCH_REFUSAL.into(),
+            });
+            continue;
+        }
+        if path == "fallback.concurrencyWaitMs" {
+            let valid = value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
+            if !valid {
+                issues.push(SettingPatchIssue {
+                    path: path.clone(),
+                    detail: "Expected finite number >= 0.".into(),
+                });
+            }
+            continue;
+        }
+        if path == "tools.bashOutputTailBytes" || path == "tools.bashOutputHeadBytes" {
+            let valid = value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0);
+            if !valid {
+                issues.push(SettingPatchIssue {
+                    path: path.clone(),
+                    detail: "Expected number.".into(),
+                });
+            }
+            continue;
+        }
+        if path == "providers.webSearch" {
+            let valid = value.as_str().is_some_and(|s| WEB_SEARCH_PROVIDERS.contains(&s));
+            if !valid {
+                issues.push(SettingPatchIssue {
+                    path: path.clone(),
+                    detail: format!("Expected one of: {}.", WEB_SEARCH_PROVIDERS.join(", ")),
+                });
+            }
+            continue;
+        }
+        if path == "edit.mode" {
+            let valid = value.as_str().is_some_and(|s| matches!(s, "auto" | "replace" | "patch" | "vim" | "apply_patch"));
+            if !valid {
+                issues.push(SettingPatchIssue {
+                    path: path.clone(),
+                    detail: "Expected one of: auto, replace, patch, vim, apply_patch.".into(),
+                });
+            }
+            continue;
+        }
+    }
+    issues
+}
+
 /// 전역 전용 키(프로젝트·오버라이드 레이어에서 삭제).
 const GLOBAL_ONLY: &[&str] = &[
     "crashReport.upstream",
@@ -91,10 +208,94 @@ fn remove_path(v: &mut Value, path: &str) -> bool {
     cur.as_object_mut().is_some_and(|o| o.remove(last).is_some())
 }
 
+fn set_path_value(v: &mut Value, path: &str, value: Value) {
+    let segs: Vec<&str> = path.split('.').collect();
+    if segs.is_empty() {
+        return;
+    }
+    let mut cur = v;
+    for seg in &segs[..segs.len() - 1] {
+        if !cur.is_object() {
+            *cur = Value::Object(Map::new());
+        }
+        let map = cur.as_object_mut().expect("object");
+        cur = map.entry((*seg).to_string()).or_insert_with(|| Value::Object(Map::new()));
+    }
+    if !cur.is_object() {
+        *cur = Value::Object(Map::new());
+    }
+    if let Some(map) = cur.as_object_mut() {
+        map.insert(segs[segs.len() - 1].to_string(), value);
+    }
+}
+
+/// Put back protected global values that a merged layer erased by replacing an ancestor with a
+/// non-object (`null`, a scalar, or an array). Mirrors upstream `restoreProtectedGlobalValues`.
+fn restore_protected_global_values(merged: &mut Value, global: &Value, protected_paths: &[&str]) {
+    for &path in protected_paths {
+        let Some(global_val) = get_path(global, path) else { continue };
+        if get_path(merged, path).is_some() {
+            continue;
+        }
+        set_path_value(merged, path, global_val.clone());
+    }
+}
+
+fn project_protected_paths() -> Vec<&'static str> {
+    let mut paths = Vec::with_capacity(GLOBAL_ONLY.len() + 1 + PROJECT_DENIED.len() + PROJECT_AUTH_KEYS.len());
+    paths.extend_from_slice(GLOBAL_ONLY);
+    paths.push(SESSION_OWNERSHIP_SETTINGS_NAMESPACE);
+    paths.extend_from_slice(PROJECT_DENIED);
+    paths.extend_from_slice(PROJECT_AUTH_KEYS);
+    paths
+}
+
+fn runtime_protected_paths() -> Vec<&'static str> {
+    let mut paths = Vec::with_capacity(GLOBAL_ONLY.len() + 1);
+    paths.extend_from_slice(GLOBAL_ONLY);
+    paths.push(SESSION_OWNERSHIP_SETTINGS_NAMESPACE);
+    paths
+}
+
 fn defaults() -> Value {
-    let mut m = Map::new();
-    m.insert("defaultThinkingLevel".to_string(), Value::String("high".to_string()));
-    Value::Object(m)
+    serde_json::json!({
+        "defaultThinkingLevel": "high",
+        "session": {
+            "ownership": {
+                "mode": "enforce"
+            }
+        },
+        "fallback": {
+            "concurrencyWaitMs": DEFAULT_FALLBACK_CONCURRENCY_WAIT_MS
+        },
+        "tools": {
+            "bashOutputTailBytes": DEFAULT_BASH_OUTPUT_TAIL_BYTES_KB,
+            "bashOutputHeadBytes": DEFAULT_BASH_OUTPUT_HEAD_BYTES_KB
+        }
+    })
+}
+
+/// Sanitize a runtime override layer: strip global-only keys, `session.ownership.*`, and malformed sections.
+fn sanitize_runtime(layer: &mut Value) {
+    for k in GLOBAL_ONLY {
+        remove_path(layer, k);
+    }
+    remove_path(layer, SESSION_OWNERSHIP_SETTINGS_NAMESPACE);
+    if let Some(o) = layer.as_object_mut() {
+        for section in ["hindsight", "compaction"] {
+            if let Some(v) = o.get(section)
+                && !v.is_null()
+                && !v.is_object()
+            {
+                o.remove(section);
+            }
+        }
+        if let Some(task) = o.get_mut("task").and_then(Value::as_object_mut)
+            && task.get("isolation").is_some_and(|v| !v.is_null() && !v.is_object())
+        {
+            task.remove("isolation");
+        }
+    }
 }
 
 /// 프로젝트 레이어 정화: 전역 전용·거부 키 제거와 경고.
@@ -102,6 +303,7 @@ fn sanitize_project(layer: &mut Value, warnings: &mut Vec<String>) {
     for k in GLOBAL_ONLY.iter().chain(PROJECT_DENIED) {
         remove_path(layer, k);
     }
+    remove_path(layer, SESSION_OWNERSHIP_SETTINGS_NAMESPACE);
     let mut auth_removed = false;
     for k in PROJECT_AUTH_KEYS {
         auth_removed |= remove_path(layer, k);
@@ -121,6 +323,21 @@ fn sanitize_project(layer: &mut Value, warnings: &mut Vec<String>) {
             if o.get(k).is_some_and(|v| !v.is_object()) {
                 o.remove(k);
             }
+        }
+        // Non-object section tolerance (#8034/#8035): drop malformed non-object values while
+        // preserving explicit `null` section resets (protected global children are restored after merge).
+        for section in ["hindsight", "compaction"] {
+            if let Some(v) = o.get(section)
+                && !v.is_null()
+                && !v.is_object()
+            {
+                o.remove(section);
+            }
+        }
+        if let Some(task) = o.get_mut("task").and_then(Value::as_object_mut)
+            && task.get("isolation").is_some_and(|v| !v.is_null() && !v.is_object())
+        {
+            task.remove("isolation");
         }
     }
 }
@@ -168,32 +385,98 @@ impl Settings {
     }
 
     /// 이미 파싱된 계층으로 만든다(`project`는 정화되지 않은 값이어도 된다).
-    pub fn from_layers(global: Value, mut project: Value, mut warnings: Vec<String>) -> Settings {
+    pub fn from_layers(mut global: Value, mut project: Value, mut warnings: Vec<String>) -> Settings {
+        crate::settings_migrate::reconcile_removed_settings(&mut global);
+        crate::settings_migrate::reconcile_removed_settings(&mut project);
         sanitize_project(&mut project, &mut warnings);
         let mut merged = defaults();
         deep_merge(&mut merged, &global);
         deep_merge(&mut merged, &project);
+        restore_protected_global_values(&mut merged, &global, &project_protected_paths());
+        // Ensure default `session.ownership.mode` survives even if project set `session: null` and global omitted it.
+        if get_path(&merged, "session.ownership.mode").is_none() {
+            set_path_value(&mut merged, "session.ownership.mode", Value::String("enforce".into()));
+        }
         Settings { merged, global, project, warnings }
     }
 
     /// 런타임 오버라이드를 최상위 계층으로 얹는다. 전역 전용·거부 키는 무시된다.
     pub fn with_overrides(mut self, mut overrides: Value) -> Settings {
+        crate::settings_migrate::reconcile_removed_settings(&mut overrides);
+        sanitize_runtime(&mut overrides);
         sanitize_project(&mut overrides, &mut self.warnings);
         deep_merge(&mut self.merged, &overrides);
+        restore_protected_global_values(&mut self.merged, &self.global, &runtime_protected_paths());
+        if get_path(&self.merged, "session.ownership.mode").is_none() {
+            set_path_value(&mut self.merged, "session.ownership.mode", Value::String("enforce".into()));
+        }
         self
     }
 
     /// 점 경로 하나를 런타임 오버라이드로 얹는다(원본 `settings.override(path, value)`/`overrideModelRoles`). 프로젝트 계층 정화를 거치지 않는다:
     /// 명령줄이 준 값이라 `clipboard.transport`처럼 프로젝트 파일이 못 쓰는 키도 쓸 수 있다. 영속하지 않는다.
+    /// 단 `GLOBAL_ONLY` 및 `session.ownership.*` 보호 경로는 런타임 오버라이드로 내릴 수 없다.
     pub fn override_path(mut self, path: &str, value: Value) -> Settings {
+        if GLOBAL_ONLY.contains(&path) || is_session_ownership_settings_path(path) {
+            return self;
+        }
         let mut node = value;
         for seg in path.rsplit('.') {
             let mut map = Map::new();
             map.insert(seg.to_string(), node);
             node = Value::Object(map);
         }
+        sanitize_runtime(&mut node);
         deep_merge(&mut self.merged, &node);
+        restore_protected_global_values(&mut self.merged, &self.global, &runtime_protected_paths());
+        if get_path(&self.merged, "session.ownership.mode").is_none() {
+            set_path_value(&mut self.merged, "session.ownership.mode", Value::String("enforce".into()));
+        }
         self
+    }
+
+    /// Global `session.ownership.mode` setting value (default `"enforce"`).
+    pub fn session_ownership_mode(&self) -> &str {
+        get_path(&self.global, "session.ownership.mode")
+            .and_then(Value::as_str)
+            .or_else(|| self.get_str("session.ownership.mode"))
+            .unwrap_or("enforce")
+    }
+
+    /// Wire this `Settings`' global `session.ownership.mode` into the process-wide
+    /// `ownership::mode` setting source hook (used by CLI startup).
+    pub fn install_session_ownership_setting_source(&self) {
+        let configured = get_path(&self.global, "session.ownership.mode")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        crate::ownership::mode::set_session_ownership_setting_source(Some(std::sync::Arc::new(
+            move |_bypass_cache| configured.clone(),
+        )));
+    }
+
+    /// Effective `fallback.concurrencyWaitMs` (default `300_000`, finite >= 0).
+    pub fn fallback_concurrency_wait_ms(&self) -> u64 {
+        self.get("fallback.concurrencyWaitMs")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .map(|n| n.floor() as u64)
+            .unwrap_or(DEFAULT_FALLBACK_CONCURRENCY_WAIT_MS)
+    }
+
+    /// Effective `tools.bashOutputTailBytes` in KB (default `1.0`).
+    pub fn bash_output_tail_bytes_kb(&self) -> f64 {
+        self.get("tools.bashOutputTailBytes")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(DEFAULT_BASH_OUTPUT_TAIL_BYTES_KB)
+    }
+
+    /// Effective `tools.bashOutputHeadBytes` in KB (default `0.0`).
+    pub fn bash_output_head_bytes_kb(&self) -> f64 {
+        self.get("tools.bashOutputHeadBytes")
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .unwrap_or(DEFAULT_BASH_OUTPUT_HEAD_BYTES_KB)
     }
 
     /// 병합된 전체 값(미지의 키 포함).
@@ -446,5 +729,70 @@ mod tests {
         assert_eq!(s.enabled_models(Path::new("/work/a/sub"), home), ["g/all", "a/only"]);
         assert_eq!(s.enabled_models(Path::new("/home/u/b"), home), ["g/all", "b/only"]);
         assert_eq!(s.enabled_models(Path::new("/work/ab"), home), ["g/all"]);
+    }
+
+    #[test]
+    fn restore_protected_global_values_survives_non_object_ancestor_replacement() {
+        let global = json!({
+            "session": { "ownership": { "mode": "enforce" } },
+            "hindsight": { "apiUrl": "https://global.invalid", "scoping": "global" },
+            "compaction": { "remoteEndpoint": "https://compact.invalid", "enabled": true },
+            "auth": { "credentialPins": { "anthropic": 7 } },
+            "ui": { "language": "ko" }
+        });
+        // Project tries to wipe ancestors with null / scalar / array.
+        let project = json!({
+            "session": null,
+            "hindsight": null,
+            "compaction": "bad-scalar",
+            "auth": 42,
+            "ui": ["not-an-object"]
+        });
+        let s = Settings::from_layers(global, project, Vec::new());
+        assert_eq!(s.get_str("session.ownership.mode"), Some("enforce"));
+        assert_eq!(s.get_str("hindsight.apiUrl"), Some("https://global.invalid"));
+        assert!(s.get("hindsight.scoping").is_none(), "explicit null resets non-protected sibling");
+        assert_eq!(s.get_str("compaction.remoteEndpoint"), Some("https://compact.invalid"));
+        assert_eq!(s.get_bool("compaction.enabled"), Some(true), "malformed scalar section was dropped");
+        assert_eq!(s.get("auth.credentialPins"), Some(&json!({ "anthropic": 7 })));
+        assert_eq!(s.get_str("ui.language"), Some("ko"));
+
+        // Runtime layer also cannot lower session.ownership.mode or replace `session` with null.
+        let s2 = s.override_path("session.ownership.mode", json!("off")).with_overrides(json!({"session": null}));
+        assert_eq!(s2.get_str("session.ownership.mode"), Some("enforce"));
+    }
+
+    #[test]
+    fn validate_setting_patch_refuses_session_ownership_and_accepts_new_keys() {
+        let bad: Map<String, Value> = serde_json::from_value(json!({
+            "session.ownership.mode": "off",
+            "session.ownership": { "mode": "off" },
+            "fallback.concurrencyWaitMs": -1
+        }))
+        .unwrap();
+        let issues = validate_setting_patch(&bad);
+        assert_eq!(issues.len(), 3);
+        assert!(issues.iter().any(|i| i.path == "session.ownership.mode" && i.detail == SESSION_OWNERSHIP_PATCH_REFUSAL));
+        assert!(issues.iter().any(|i| i.path == "session.ownership" && i.detail == SESSION_OWNERSHIP_PATCH_REFUSAL));
+        assert!(issues.iter().any(|i| i.path == "fallback.concurrencyWaitMs"));
+
+        let good: Map<String, Value> = serde_json::from_value(json!({
+            "fallback.concurrencyWaitMs": 300000,
+            "tools.bashOutputTailBytes": 2.5,
+            "tools.bashOutputHeadBytes": 0,
+            "providers.webSearch": "keenable",
+            "edit.mode": "auto"
+        }))
+        .unwrap();
+        assert!(validate_setting_patch(&good).is_empty());
+    }
+
+    #[test]
+    fn defaults_include_ownership_concurrency_wait_and_bash_output_caps() {
+        let s = Settings::from_layers(json!({}), json!({}), Vec::new());
+        assert_eq!(s.session_ownership_mode(), "enforce");
+        assert_eq!(s.fallback_concurrency_wait_ms(), 300_000);
+        assert_eq!(s.bash_output_tail_bytes_kb(), 1.0);
+        assert_eq!(s.bash_output_head_bytes_kb(), 0.0);
     }
 }

@@ -198,8 +198,7 @@ pub(super) async fn run(run: &Run) -> R<ToolResult> {
             let c = client::get_or_create_client(cfg, &run.cwd, None).await?;
             for (old_uri, _) in &pairs {
                 if c.open_files.lock().expect("락").contains_key(old_uri) {
-                    send_notification(&c, "textDocument/didClose", json!({"textDocument": {"uri": old_uri}})).await?;
-                    c.open_files.lock().expect("락").remove(old_uri);
+                    super::docs::close_document(&c, old_uri).await?;
                 }
             }
             send_notification(&c, "workspace/didRenameFiles", lsp_params.clone()).await

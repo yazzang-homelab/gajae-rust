@@ -13,6 +13,54 @@ use serde_json::{Map, Value, json};
 const DESCRIPTION: &str = include_str!("../prompts/job.md");
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
+/// `SessionScope` 확장 키: 사용자 steer 또는 follow-up 메시지가 들어올 때 `job` poll 기다림을 즉시 깨운다 (#7873).
+pub const USER_MESSAGE_SIGNAL_KEY: &str = "gjc.job.user_message_signal";
+
+/// 사용자 steer·follow-up 도착 신호(원본 `waitForUserSteering`·`waitForFollowUpQueued` 대응, 유예 창 없음).
+/// 단조 카운터를 쓰므로 구독 *이후*에 도착한 메시지만 깨운다.
+#[derive(Clone)]
+pub struct UserMessageSignal {
+    steering: tokio::sync::watch::Sender<u64>,
+    follow_up: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for UserMessageSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UserMessageSignal {
+    pub fn new() -> Self {
+        Self {
+            steering: tokio::sync::watch::channel(0).0,
+            follow_up: tokio::sync::watch::channel(0).0,
+        }
+    }
+
+    /// 새 사용자 steer 메시지가 수락됐음을 알린다.
+    pub fn notify_steering(&self) {
+        self.steering.send_modify(|v| *v += 1);
+    }
+
+    /// 새 사용자 follow-up 메시지가 대기열에 들어왔음을 알린다.
+    pub fn notify_follow_up(&self) {
+        self.follow_up.send_modify(|v| *v += 1);
+    }
+
+    pub fn subscribe_steering(&self) -> tokio::sync::watch::Receiver<u64> {
+        let mut rx = self.steering.subscribe();
+        rx.borrow_and_update();
+        rx
+    }
+
+    pub fn subscribe_follow_up(&self) -> tokio::sync::watch::Receiver<u64> {
+        let mut rx = self.follow_up.subscribe();
+        rx.borrow_and_update();
+        rx
+    }
+}
+
 /// 원본 `parseWaitDurationMs`(`async.pollWaitDuration`): 모르는 값이면 30초.
 pub fn parse_wait_duration_ms(value: Option<&str>) -> u64 {
     match value {
@@ -171,14 +219,13 @@ fn build_result(hub: &JobHub, jobs: &[JobView], cancels: &[CancelOutcome], tails
     ToolResult::text(lines.join("\n").trim_end().to_string()).with_details(Value::Object(details))
 }
 
-/// 원본 `foldAwaitReasonLine`(모든 접힘의 까닭이 steer다).
-fn fold_await_reason_line(ids: &[String]) -> String {
+/// 원본 `jobAwaitInterruptedLine` (#7873): 새 사용자 메시지가 `poll` 기다림을 즉시 끝냈을 때 붙는 줄.
+pub fn job_await_interrupted_line(ids: &[String]) -> String {
     let names = ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ");
     let plural = ids.len() != 1;
     format!(
-        "Folded the job await for {names} because a user steer arrived; the job{} running with {}, and {} will wake a later turn.",
-        if plural { "s keep" } else { " keeps" },
-        if plural { "their original deadlines" } else { "its original deadline" },
+        "Job await interrupted by a new user message; {names} {} running and {} will be delivered automatically on completion. Handle the user message next; do not re-poll first.",
+        if plural { "keep" } else { "keeps" },
         if plural { "their results" } else { "its result" }
     )
 }
@@ -259,9 +306,12 @@ async fn run_job(poll_wait_ms: u64, args: Value, ctx: ToolContext) -> Result<Too
         return Ok(build_result(&hub, &all, &outcomes, &read_output_tails(&hub, tail.as_ref())));
     }
 
-    // 끝나는 작업이 하나 생기거나, 기다림이 끝나거나, 호출이 끊기거나, steer로 접힐 때까지 기다린다.
+    // 끝나는 작업이 하나 생기거나, 기다림이 끝나거나, 호출이 끊기거나, 새 사용자 메시지가 오면 즉시 끝낸다 (#7873).
+    // 작업은 이미 뒤에서 돌고 있으므로 fold adapter나 2초 유예 창을 두지 않는다.
     let watched: Vec<String> = running.iter().map(|j| j.id.clone()).collect();
-    let (await_id, fold) = hub.register_await();
+    let user_signal = scope.extension(USER_MESSAGE_SIGNAL_KEY).and_then(|a| a.downcast::<UserMessageSignal>().ok());
+    let mut steer_rx = user_signal.as_ref().map(|s| s.subscribe_steering());
+    let mut follow_up_rx = user_signal.as_ref().map(|s| s.subscribe_follow_up());
     hub.watch_jobs(&watched);
     let mut tracked = visible_jobs(&hub, &cancel_ids);
     tracked.extend(to_watch);
@@ -281,21 +331,43 @@ async fn run_job(poll_wait_ms: u64, args: Value, ctx: ToolContext) -> Result<Too
     progress(&hub);
     let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
     ticker.tick().await;
-    let mut folded: Vec<String> = Vec::new();
+    let mut interrupted_by_user_message = false;
     loop {
         if watched.iter().any(|id| hub.get(id).is_none_or(|j| is_terminal(j.status))) {
             break;
         }
+        let wait_steer = async {
+            match steer_rx.as_mut() {
+                Some(rx) => {
+                    if rx.changed().await.is_ok() {
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let wait_follow_up = async {
+            match follow_up_rx.as_mut() {
+                Some(rx) => {
+                    if rx.changed().await.is_ok() {
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
+            biased;
             _ = &mut deadline => break,
             _ = ctx.cancel.cancelled() => break,
-            _ = fold.cancelled() => {
-                for id in &watched {
-                    if hub.get(id).is_some_and(|j| j.status == Status::Running) {
-                        hub.mark_backgrounded(id, "steer");
-                        folded.push(id.clone());
-                    }
-                }
+            () = wait_steer => {
+                interrupted_by_user_message = true;
+                break;
+            }
+            () = wait_follow_up => {
+                interrupted_by_user_message = true;
                 break;
             }
             _ = changes.changed() => {}
@@ -303,12 +375,23 @@ async fn run_job(poll_wait_ms: u64, args: Value, ctx: ToolContext) -> Result<Too
         }
     }
     hub.unwatch_jobs(&watched);
-    hub.unregister_await(await_id);
 
     let mut result = build_result(&hub, &tracked, &outcomes, &read_output_tails(&hub, tail.as_ref()));
-    if !folded.is_empty() {
-        let text = format!("{}\n\n{}", result.joined_text(), fold_await_reason_line(&folded)).trim().to_string();
-        result.content = ToolResult::text(text).content;
+    if interrupted_by_user_message {
+        let still_running: Vec<String> = result
+            .details
+            .as_ref()
+            .and_then(|d| d.get("jobs"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|j| j.get("status").and_then(Value::as_str) == Some("running"))
+            .filter_map(|j| j.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if !still_running.is_empty() {
+            let text = format!("{}\n\n{}", result.joined_text(), job_await_interrupted_line(&still_running)).trim().to_string();
+            result.content = ToolResult::text(text).content;
+        }
     }
     Ok(result)
 }
@@ -361,5 +444,83 @@ pub fn format_async_result(result: &str, artifacts_dir: Option<&std::path::Path>
             format!("{preview}\n{notice}: artifact://{id}")
         }
         None => format!("{preview}\n[Completion output storage unavailable; only the preview is available here.]"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gjc_core::SessionScope;
+    use std::sync::Arc;
+
+    #[test]
+    fn interrupted_line_handles_singular_and_plural() {
+        assert_eq!(
+            job_await_interrupted_line(&["bg_1".into()]),
+            "Job await interrupted by a new user message; `bg_1` keeps running and its result will be delivered automatically on completion. Handle the user message next; do not re-poll first."
+        );
+        assert_eq!(
+            job_await_interrupted_line(&["bg_1".into(), "bg_2".into()]),
+            "Job await interrupted by a new user message; `bg_1`, `bg_2` keep running and their results will be delivered automatically on completion. Handle the user message next; do not re-poll first."
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_ends_immediately_on_steering_or_followup_without_folding() {
+        for mode in ["steering", "follow_up"] {
+            let dir = tempfile::tempdir().unwrap();
+            let scope = Arc::new(SessionScope::new("job-test"));
+            let signal = Arc::new(UserMessageSignal::new());
+            // Pre-existing signals before poll starts must NOT prematurely wake the poll.
+            signal.notify_steering();
+            signal.notify_follow_up();
+            scope.set_extension(USER_MESSAGE_SIGNAL_KEY, signal.clone());
+            let _job = scope.jobs().start("long cmd");
+
+            let mut ctx = ToolContext::new(dir.path());
+            ctx.scope = Some(scope.clone());
+            let tool = JobTool::new(30_000);
+
+            let sig = signal.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if mode == "steering" {
+                    sig.notify_steering();
+                } else {
+                    sig.notify_follow_up();
+                }
+            });
+
+            let start = std::time::Instant::now();
+            let res = tool.execute("c1", json!({"poll": ["bg_1"]}), ctx).await.unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1), "{mode}: must end immediately with no 2s grace window");
+            let text = res.joined_text();
+            assert!(
+                text.contains("Job await interrupted by a new user message; `bg_1` keeps running and its result will be delivered automatically on completion. Handle the user message next; do not re-poll first."),
+                "{mode}: {text}"
+            );
+            // Must NOT mark the job as folded or emit bash_folded events.
+            assert!(scope.jobs().get("bg_1").unwrap().fold_reason.is_none());
+            assert!(scope.jobs().take_events().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_omits_interrupted_line_if_job_finished_before_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = Arc::new(SessionScope::new("job-test-done"));
+        let signal = Arc::new(UserMessageSignal::new());
+        scope.set_extension(USER_MESSAGE_SIGNAL_KEY, signal.clone());
+        let handle = scope.jobs().start("quick cmd");
+        let mut ctx = ToolContext::new(dir.path());
+        ctx.scope = Some(scope.clone());
+        let tool = JobTool::new(30_000);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            handle.finish(true, "done");
+        });
+        let res = tool.execute("c1", json!({"poll": ["bg_1"]}), ctx).await.unwrap();
+        assert!(!res.joined_text().contains("Job await interrupted"), "{}", res.joined_text());
+        assert!(res.joined_text().contains("## Completed (1)"), "{}", res.joined_text());
     }
 }

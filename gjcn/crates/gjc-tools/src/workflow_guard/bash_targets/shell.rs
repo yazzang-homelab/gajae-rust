@@ -1291,3 +1291,45 @@ pub(super) fn shell_word_has_expansion(word: &str) -> bool {
     }
     quote.is_some()
 }
+
+/// 원본 `hasUnquotedGlobCharacters` (#7859): 따옴표 밖의 `*`, `?`, `[`만 셸 글롭 확장으로 본다.
+/// 따옴표 안의 글롭 문자는 리터럴이므로 `false`다.
+pub(super) fn has_unquoted_glob_characters(word: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut index = 0;
+    while index < word.len() {
+        let character = char_at(word, index).unwrap_or('\u{ffff}');
+        let step = character.len_utf8();
+        if quote == Some('\'') {
+            if character == '\'' {
+                quote = None;
+            }
+            index += step;
+            continue;
+        }
+        if quote == Some('"') {
+            if character == '\\' {
+                index += step;
+                index += char_len(word, index);
+                continue;
+            }
+            if character == '"' {
+                quote = None;
+            }
+            index += step;
+            continue;
+        }
+        if character == '\\' {
+            index += step;
+            index += char_len(word, index);
+            continue;
+        }
+        if character == '\'' || character == '"' {
+            quote = Some(character);
+        } else if matches!(character, '*' | '?' | '[') {
+            return true;
+        }
+        index += step;
+    }
+    false
+}

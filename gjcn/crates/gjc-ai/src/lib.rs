@@ -9,6 +9,7 @@
 
 pub mod anthropic;
 mod anthropic_recovery;
+pub mod antigravity_acp;
 pub mod claude_code;
 pub mod azure;
 pub mod codex;
@@ -18,6 +19,8 @@ pub mod aws_eventstream;
 pub mod aws_sigv4;
 pub mod bedrock;
 pub mod common;
+pub mod credential_id;
+pub mod loopback_transport;
 pub mod model_pricing;
 pub mod composer_discipline;
 pub mod google;
@@ -29,8 +32,11 @@ pub mod ollama;
 pub mod oauth;
 pub mod openai_completions;
 pub mod openai_responses;
+pub mod provider_auth_catalog;
+pub mod provider_presets;
 pub mod remote_compaction;
 mod responses_history;
+pub mod thinking_loop;
 pub use bedrock::extract_retry_hint;
 pub use responses_history::is_known_provider;
 /// JSC `JSON.parse` 오류 문구(`JSON Parse error: …`). 받아들이는 입력이면 `None`.
@@ -119,7 +125,7 @@ pub fn supports_reasoning_control(model: &Model) -> bool {
         gjc_core::Api::GoogleGenerativeAi | gjc_core::Api::GoogleVertex => true,
         gjc_core::Api::AnthropicMessages => true,
         // 원본 `modelSupportsReasoningControl`은 모르는 api(`grok-cli-responses`)를 `reasoning` 그대로 본다(위에서 이미 참).
-        gjc_core::Api::GrokCliResponses => true,
+        gjc_core::Api::GrokCliResponses | gjc_core::Api::AntigravityAcp => true,
     }
 }
 
@@ -182,13 +188,13 @@ impl Dec {
             Api::OpenAiCompletions => Self::Completions(Box::new(openai_completions::Decoder::new(model))),
             Api::OpenAiResponses | Api::AzureOpenAiResponses | Api::OpenAiCodexResponses => Self::Responses(openai_responses::Decoder::new(model)),
             // `stream`이 먼저 `bedrock::stream`으로 보내므로 여기에 오지 않는다(eventstream 해석기는 SSE 디코더와 따로 있다).
-            Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat => unreachable!("별도 스트림 함수가 처리한다"),
+            Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::AntigravityAcp => unreachable!("별도 스트림 함수가 처리한다"),
             Api::GrokCliResponses => unreachable!("`stream`이 api를 openai-responses로 바꿔 부른다"),
         }
     }
 
-    /// 요청 옵션을 아는 디코더(Anthropic OAuth의 도구 이름 접두 떼기·보낸 `service_tier`의 비용 배수).
-    fn for_request(model: &Model, options: &StreamOptions, body: &Value) -> Self {
+    /// 요청 옵션을 아는 디코더(Anthropic OAuth의 도구 이름 접두 떼기·보낸 `service_tier`의 비용 배수·DSML/Venice 게이트).
+    fn for_request(model: &Model, context: &Context, options: &StreamOptions, body: &Value) -> Self {
         let tier = body.get("service_tier").and_then(Value::as_str);
         match model.api {
             Api::AnthropicMessages => {
@@ -198,7 +204,11 @@ impl Dec {
                 }
                 Self::Anthropic(d)
             }
-            Api::OpenAiCompletions => Self::Completions(Box::new(openai_completions::Decoder::new(model).with_request_tier(tier))),
+            Api::OpenAiCompletions => Self::Completions(Box::new(
+                openai_completions::Decoder::new(model)
+                    .with_request_tier(tier)
+                    .with_request_context(context.tool_list(), body, options.tool_choice),
+            )),
             Api::OpenAiResponses | Api::AzureOpenAiResponses | Api::OpenAiCodexResponses => Self::Responses(openai_responses::Decoder::new(model).with_request_tier(tier)),
             _ => Self::new(model),
         }
@@ -268,7 +278,7 @@ fn build_request(model: &Model, context: &Context, options: &StreamOptions) -> R
         Api::OpenAiResponses => openai_responses::build_request(model, context, options),
         Api::AzureOpenAiResponses => return azure::build_request(model, context, options),
         Api::OpenAiCodexResponses => codex::build_request(model, context, options),
-        Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat => unreachable!("별도 스트림 함수가 처리한다"),
+        Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::AntigravityAcp => unreachable!("별도 스트림 함수가 처리한다"),
         Api::GrokCliResponses => unreachable!("`stream`이 api를 openai-responses로 바꿔 부른다"),
     })
 }
@@ -303,7 +313,7 @@ fn missing_key_message(model: &Model) -> String {
         Api::OpenAiCompletions | Api::OpenAiResponses | Api::OpenAiCodexResponses | Api::GrokCliResponses => {
             "OpenAI API key is required. Set OPENAI_API_KEY environment variable or pass it as an argument.".to_string()
         }
-        Api::AnthropicMessages | Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat => format!("No API key for provider: {}.", model.provider),
+        Api::AnthropicMessages | Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::AntigravityAcp => format!("No API key for provider: {}.", model.provider),
     }
 }
 
@@ -349,6 +359,7 @@ fn watchdog_message(model: &Model, first: bool) -> String {
         Api::GrokCliResponses => "OpenAI responses",
         Api::BedrockConverseStream => "Bedrock",
         Api::GoogleGenerativeAi | Api::GoogleVertex => "Google",
+        Api::AntigravityAcp => "Antigravity ACP",
     };
     if first {
         format!("{who} stream timed out while waiting for the first event")
@@ -591,8 +602,19 @@ enum Chunk {
 pub fn stream(client: &reqwest::Client, model: &Model, context: &Context, options: &StreamOptions, cancel: Cancel) -> EventStream {
     use futures::StreamExt;
     let started = std::time::Instant::now();
+    // 원본 #8100: `options.credential_id`는 `options.api_key`가 직접 제공된 요청의 응답 증거가 있을 때만 기록한다.
+    let attr_credential_id = options
+        .credential_id
+        .filter(|_| options.api_key.as_deref().is_some_and(|k| !k.is_empty()));
+    let mut responded = false;
     Box::pin(stream_inner(client, model, context, options, cancel).map(move |mut ev| {
         rebase_timing(&mut ev, started.elapsed().as_millis() as u64);
+        if let Some(cid) = attr_credential_id {
+            responded = responded || credential_id::is_provider_response_evidence(&ev);
+            if responded {
+                credential_id::stamp_credential_id_on_event(&mut ev, cid);
+            }
+        }
         ev
     }))
 }
@@ -637,6 +659,9 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
     if model.api == Api::OllamaChat {
         return ollama::stream(client, model, context, options, cancel);
     }
+    if model.api == Api::AntigravityAcp {
+        return antigravity_acp::stream_antigravity_acp(model, context, options, cancel);
+    }
     let client = client.clone();
     let model = model.clone();
     let context = context.clone();
@@ -676,6 +701,14 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
                 }
                 return;
             }
+        };
+        let request_client = if matches!(model.api, Api::OpenAiCompletions | Api::OpenAiResponses)
+            && loopback_transport::uses_loopback_direct_transport(&model.provider)
+            && loopback_transport::is_direct_loopback_endpoint_url(&parts.url)
+        {
+            loopback_transport::loopback_direct_client()
+        } else {
+            client.clone()
         };
         let mut body: Bytes = match serde_json::to_vec(&parts.body) {
             Ok(b) => Bytes::from(b),
@@ -736,7 +769,7 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
             let max_request_retries = if ceiling_bound { 0 } else { max_request_retries };
             // 1단계: 요청 전송과 HTTP 오류 재시도.
             let mut resp = loop {
-                let mut rb = client.post(parts.url.as_str());
+                let mut rb = request_client.post(parts.url.as_str());
                 let retry_version = grok_retry_version.take();
                 for (k, v) in &parts.headers {
                     match &retry_version {
@@ -751,6 +784,7 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
                 };
                 // 다시 보내지 않고 끝낼 수리 오류(원본 `createCpaToolAliasTerminalError`).
                 let mut terminal_repair: Option<String> = None;
+                let mut upstream_forbids_retry = false;
                 let failure = match sent {
                     None => Failure::aborted(),
                     Some(Err(e)) => {
@@ -760,6 +794,13 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
                                 match sleep_or_cancel(&cancel, retry::sdk_backoff_ms(request_retries)).await {
                                     Sleep::Done => continue,
                                     Sleep::Cancelled => Failure::aborted(),
+                                }
+                            } else if model.api == Api::OpenAiCompletions && e.is_timeout() {
+                                // 원본: 응답 헤더 전 타임아웃은 공급자 무관하게 FirstEventTimeoutError로 정규화한다.
+                                Failure {
+                                    message: watchdog_message(&model, true),
+                                    transport: Some(json!({"kind": "transport", "providerCode": session_retry::STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE})),
+                                    ..Default::default()
                                 }
                             } else {
                                 transport_failure(&e, parts.url.as_str())
@@ -774,6 +815,7 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
                             break r;
                         }
                         let headers = r.headers().clone();
+                        upstream_forbids_retry = retry::should_retry_from_headers(&headers) == Some(false);
                         let text = tokio::select! {
                             _ = cancel.cancelled() => None,
                             t = r.text() => Some(t.unwrap_or_default()),
@@ -978,6 +1020,7 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
                     // 재시도 예산을 소비한다. 다시 보낼 때는 오류 이벤트를 내지 않는다(SSE 소비 중의 같은 분기와 마찬가지).
                     if ev.is_terminal()
                         && !ceiling_stop
+                        && !upstream_forbids_retry
                         && terminal_repair.is_none()
                         && provider_retries
                         && !cancel.is_cancelled()
@@ -1001,7 +1044,9 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
             };
 
             // 2단계: SSE 본문 소비.
-            let mut dec = Dec::for_request(&model, &options, &parts.body);
+            // 원본 #7917/#8186: HTTP 200 응답에 `x-should-retry: false`가 붙었으면 스트림 오류에서도 재시도를 금지한다.
+            let response_forbids_retry = retry::should_retry_from_headers(resp.headers()) == Some(false);
+            let mut dec = Dec::for_request(&model, &context, &options, &parts.body);
             // Chat Completions는 내용 있는 청크가 오기 전까지 청크를 잡아 둔다(원본 `replaySafeChunks`). 그 사이 `network_error`로
             // 끝나면 잡아 둔 것을 버리고 다시 보낸다. `None`이면 이미 내용이 나와 그대로 흘려보낸다.
             let mut replay_buffer: Option<Vec<sse::SseEvent>> = (model.api == Api::OpenAiCompletions).then(Vec::new);
@@ -1009,6 +1054,10 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
             let mut progress = stream_watchdog::Progress::for_request(&model, &parts.body, timeouts.idle_ms);
             // 원본 `firstEventWaitStartedAt`: 응답 머리를 받은 뒤부터 잰다.
             let mut watch = stream_watchdog::Watchdog::start(first_watchdog_ms, timeouts.idle_ms);
+            // 원본 #8239: 청크마다 타이머를 새로 만들지 않고 핀된 단일 Sleep을 마감 변화 시에만 reset한다.
+            let watchdog_sleep = tokio::time::sleep_until(tokio::time::Instant::now() + FAR_FUTURE);
+            tokio::pin!(watchdog_sleep);
+            let mut armed_deadline: Option<std::time::Instant> = None;
             // 원본 `activeAbortTracker.abortLocally`: 감시 시간 초과는 공급자 재시도 없이 그대로 던진다.
             let watchdog_failure = |watch: &stream_watchdog::Watchdog| -> Failure {
                 if !watch.awaiting_first() {
@@ -1033,17 +1082,26 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
                 f
             };
             loop {
-                let limit = watch.remaining();
+                let target = watch.next_deadline();
+                if target != armed_deadline {
+                    armed_deadline = target;
+                    let tokio_deadline = match target {
+                        Some(d) => tokio::time::Instant::from_std(d),
+                        None => tokio::time::Instant::now() + FAR_FUTURE,
+                    };
+                    watchdog_sleep.as_mut().reset(tokio_deadline);
+                }
                 // 이번 걸음의 실패가 공급자 재시도를 받지 않는가(로컬 감시 중단·업로드 상한).
                 let mut no_provider_retry = false;
                 let next = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => Chunk::Cancelled,
-                    r = tokio::time::timeout(limit.unwrap_or(FAR_FUTURE), resp.chunk()) => match r {
-                        Err(_) => Chunk::Timeout,
-                        Ok(Ok(Some(b))) => Chunk::Data(b),
-                        Ok(Ok(None)) => Chunk::End,
-                        Ok(Err(e)) => Chunk::Failed(e),
+                    c = resp.chunk() => match c {
+                        Ok(Some(b)) => Chunk::Data(b),
+                        Ok(None) => Chunk::End,
+                        Err(e) => Chunk::Failed(e),
                     },
+                    _ = &mut watchdog_sleep, if target.is_some() => Chunk::Timeout,
                 };
                 // SSE 이벤트 하나씩 디코드해 바로 내보낸다. 한 네트워크 청크의 이벤트를 모아서 내보내면
                 // 앞선 `partial` 스냅샷이 살아 있어 델타마다 메시지 전체가 복사된다(긴 응답에서 제곱 비용).
@@ -1207,7 +1265,7 @@ fn stream_inner(client: &reqwest::Client, model: &Model, context: &Context, opti
                                     message.error_message.clone_from(&strict_fallback_error);
                                 }
                             }
-                            if provider_retries && !no_provider_retry && stream_retries < max_stream_retries && is_transient_early_error(&ev) {
+                            if provider_retries && !no_provider_retry && !response_forbids_retry && stream_retries < max_stream_retries && is_transient_early_error(&ev) {
                                 retry = true;
                                 break;
                             }

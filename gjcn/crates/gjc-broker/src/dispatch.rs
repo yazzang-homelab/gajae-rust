@@ -40,9 +40,13 @@ pub async fn handle_request(broker: &Arc<Broker>, operation: &str, input: &Map<S
     if broker.is_stopping() {
         return error_reply("broker_restarting", "broker is stopping");
     }
+    if operation != "session.revise" && input.contains_key("body") {
+        return error_reply("invalid_input", "body is supported only by session.revise, not lifecycle history operations.");
+    }
     match operation {
         "broker.diagnostics" => diagnostics(broker),
         "session.control" => ops_control::control(broker, input, idempotency_key).await,
+        "session.revise" => ops_control::revise(broker, input, idempotency_key).await,
         "session.list" | "session.get_endpoint" | "model.resolve" => {
             let input = match ops_list::normalize_input(operation, input) {
                 Ok(input) => input,
@@ -57,11 +61,15 @@ pub async fn handle_request(broker: &Arc<Broker>, operation: &str, input: &Map<S
         "session.spawn" => crate::ops_spawn::handle(broker, input, idempotency_key).await,
         "session.lookup" | "broker.lookup_lifecycle" => ops_lifecycle::handle(broker, operation, input, idempotency_key).await,
         op if ops_lifecycle::LIFECYCLE_OPERATIONS.contains(&op) => {
+            if operation == "session.close" && input.get("ifIdle").is_some_and(|v| !v.is_boolean()) {
+                return error_reply("invalid_input", "ifIdle must be a boolean");
+            }
             // spawn으로 만든 자식의 닫기는 claim/authority를 거친다(원본 5550). 일반 경로는 정확한 증명 없이 PID에 신호를 줄 수 있다.
-            if operation == "session.close" {
+            // `ifIdle: true`면 먼저 일반 경로에서 유휴 종료를 시도한 뒤(호스트가 busy면 재시도 가능 거절) spawn 권한을 닫는다(#7540).
+            if operation == "session.close" && input.get("ifIdle") != Some(&Value::Bool(true)) {
                 let me = Arc::clone(broker);
                 let raw = input.clone();
-                if let Ok(Some(reply)) = tokio::task::spawn_blocking(move || crate::ops_spawn::maybe_close_child(&me, &raw)).await {
+                if let Ok(Some(reply)) = tokio::task::spawn_blocking(move || crate::ops_spawn::maybe_close_child(&me, &raw, None)).await {
                     return reply;
                 }
             }

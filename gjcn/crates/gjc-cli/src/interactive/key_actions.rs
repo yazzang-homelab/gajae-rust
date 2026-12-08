@@ -106,7 +106,7 @@ pub fn exec(app: &mut App, rt: &mut Runtime, id: &str, direct: bool) {
     }
 }
 
-/// 원본 `AgentSession.cycleThinkingLevel`: `[off, …지원 단계]`에서 다음 단계로(`inherit`는 `off`로 본다). 세션 범위(`operatorIntent`)로 적는다.
+/// 원본 `AgentSession.cycleThinkingLevel`: `[off(지원 시), …지원 단계]`에서 다음 단계로(`inherit`는 `off`로 본다). 세션 범위(`operatorIntent`)로 적는다.
 fn cycle_thinking(app: &mut App, rt: &mut Runtime, direct: bool) {
     if !rt.cfg.model.reasoning {
         if direct {
@@ -114,14 +114,15 @@ fn cycle_thinking(app: &mut App, rt: &mut Runtime, direct: bool) {
         }
         return;
     }
-    let mut levels = vec!["off"];
-    levels.extend(crate::host::meta::supported_efforts(&rt.cfg.model).unwrap_or_default());
+    let efforts = crate::host::meta::supported_efforts(&rt.cfg.model).unwrap_or_default();
+    let levels = gjc_ui::components::model_selector::selectable_thinking_levels(&rt.cfg.model.id, &efforts, None);
+    let Some(first) = levels.first() else { return };
     let current = if app.thinking_level == "inherit" { "off" } else { app.thinking_level.as_str() };
-    let next = match levels.iter().position(|l| *l == current) {
-        Some(i) => levels[(i + 1) % levels.len()],
-        None => levels[0],
+    let next = match levels.iter().position(|l| l == current) {
+        Some(i) => levels.get((i + 1) % levels.len()).unwrap_or(first),
+        None => first,
     };
-    if next == app.thinking_level {
+    if next == app.thinking_level.as_str() {
         return;
     }
     super::cmd_effort::apply_thinking(app, rt, next, false);
@@ -260,7 +261,7 @@ fn apply_model(app: &App, rt: &mut Runtime, registry: &gjc_session::ModelRegistr
 }
 
 fn persist_error(e: gjc_session::SessionError) -> String {
-    format!("Failed to persist session entry: {e}")
+    super::ownership_ui::session_error_message(&e)
 }
 
 /// 원본 `setModelTemporary(model, 명시 단계, {cause: "temporary-operation"})`. 앞선 임시 순환이 연 범위가 있으면 먼저 그 범위를

@@ -16,11 +16,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gjc_sdk::broker::{BrokerClient, BrokerDiscovery, BrokerLauncher, DEFAULT_REQUEST_TIMEOUT, EndpointAuthority, EnsureOptions, HEARTBEAT_TTL, ensure_broker, read_broker_discovery};
+use gjc_sdk::protocol::{is_session_lifecycle_mutation, validate_adapter_secret_fields};
 use gjc_sdk::{Client, SdkError};
 use gjc_sdk_state::js::js_json;
 use serde_json::{Map, Value, json};
 
-use crate::sdk_ops::{self, Kind};
+use crate::sdk_failure::{self, BrokerLockRefusalInfo};
+use crate::sdk_ops::{self, Disposition, Kind};
 use crate::sdk_session as session;
 
 pub const SERVER_NAME: &str = "gjc-sdk-mcp";
@@ -43,33 +45,6 @@ const MAX_SESSION_LIST_PAGES: usize = 10_000;
 const PROMPT_OPERATIONS: [&str; 4] = ["turn.prompt", "turn.steer", "turn.follow_up", "turn.abort_and_prompt"];
 const RELOAD_COMPONENTS: [&str; 5] = ["config", "models", "skills", "extensions", "tools"];
 const SERVICE_TIERS: [&str; 9] = ["none", "auto", "default", "flex", "scale", "priority", "ultrafast", "openai-only", "claude-only"];
-
-/// MCP 어댑터에서 `prohibited`인 연산(원본 `operation-registry.ts`의 `adapterDispositions.mcp`). 없는 연산은 `unknown_operation`이다.
-const MCP_PROHIBITED: [(Kind, &str); 23] = [
-    (Kind::Control, "bash.execute"),
-    (Kind::Control, "bash.abort"),
-    (Kind::Control, "session.new"),
-    (Kind::Control, "session.fork"),
-    (Kind::Control, "session.resume"),
-    (Kind::Control, "session.close"),
-    (Kind::Control, "session.switch"),
-    (Kind::Control, "session.branch"),
-    (Kind::Control, "session.handoff"),
-    (Kind::Control, "auth.login"),
-    (Kind::Control, "host_tools.register"),
-    (Kind::Control, "host_uri.register"),
-    (Kind::Control, "session.delete"),
-    (Kind::Control, "turn.image.begin"),
-    (Kind::Control, "turn.image.append"),
-    (Kind::Control, "turn.image.finish"),
-    (Kind::Control, "turn.image.discard"),
-    (Kind::Control, "permission.channel.set"),
-    (Kind::Control, "permission.respond"),
-    (Kind::Global, "session.get_endpoint"),
-    (Kind::Global, "session.spawn"),
-    (Kind::Global, "session.lookup"),
-    (Kind::Query, "permission.requests.list"),
-];
 
 // ───────── 도구 스키마 ─────────
 
@@ -151,39 +126,30 @@ fn kind_label(kind: Kind) -> &'static str {
 
 /// 원본 `mcpOperationError`(= `adapterDispositionError("mcp", …, true)`와 `session.get_endpoint` 거절).
 fn mcp_operation_error(kind: Kind, operation: &str) -> Option<Value> {
-    if sdk_ops::find(kind, operation).is_none() {
+    let disposition = sdk_ops::find_mcp(kind, operation);
+    let Some(disposition) = disposition else {
         return Some(error_payload("unknown_operation", &format!("Unknown {} operation: {operation}", kind_label(kind))));
-    }
+    };
     if kind == Kind::Global && operation == ENDPOINT_CREDENTIAL_OPERATION {
         return Some(error_payload("endpoint_credential_forbidden", "session.get_endpoint is not available through MCP"));
     }
-    if MCP_PROHIBITED.iter().any(|(k, id)| *k == kind && *id == operation) {
-        return Some(error_payload("adapter_operation_prohibited", &format!("{operation} is not available through mcp.")));
-    }
-    None
-}
-
-fn contains_ultrafast_service_tier(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(contains_ultrafast_service_tier),
-        Value::Object(map) => map.iter().any(|(key, nested)| ((key == "serviceTier" || key.ends_with(".serviceTier")) && nested.as_str() == Some("ultrafast")) || contains_ultrafast_service_tier(nested)),
-        _ => false,
+    match disposition {
+        Disposition::Prohibited => Some(error_payload(
+            "adapter_operation_prohibited",
+            &format!("{operation} is not available through mcp."),
+        )),
+        Disposition::MachineOnly => Some(error_payload(
+            "adapter_machine_only",
+            &format!("{operation} is available only to machine-facing mcp clients."),
+        )),
+        Disposition::GenericSafe => None,
     }
 }
 
 /// 원본 `validateAdapterSecretFields`.
 fn validate_secret_fields(operation: &str, input: &Map<String, Value>) -> Option<Value> {
-    if operation != "config.patch" {
-        return None;
-    }
     let value = Value::Object(input.clone());
-    if session::contains_secret_field(&value) {
-        return Some(error_payload("secret_field_forbidden", "config.patch secret fields are not available through this adapter."));
-    }
-    if contains_ultrafast_service_tier(&value) {
-        return Some(error_payload("ultrafast_tier_forbidden", "config.patch serviceTier ultrafast is restricted to trusted local sources."));
-    }
-    None
+    validate_adapter_secret_fields(operation, &value).map(|(code, message)| error_payload(code, message))
 }
 
 /// 원본 `validateRequiredPromptText`.
@@ -238,7 +204,20 @@ fn idempotency_key(args: &Map<String, Value>) -> Result<Option<String>, Value> {
 }
 
 fn is_lifecycle_operation(operation: &str) -> bool {
-    matches!(operation, "session.create" | "session.fork" | "session.resume" | "session.close" | "session.delete" | "session.reconcile_uncertain")
+    // MCP 전역 경로는 생명주기 6연산만 받으며 `session.spawn`·`session.revise`는 제외한다.
+    operation != "session.spawn" && is_session_lifecycle_mutation(operation)
+}
+
+/// 경로·stderr 없이 API 안전 잠금 거절 오류를 만든다(원본 `resultError` 잠금 거절 갈래).
+pub(crate) fn lock_refusal_error_payload(info: BrokerLockRefusalInfo) -> Value {
+    error_payload("broker_unavailable", &sdk_failure::broker_lock_refusal_api_message(info))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // ───────── 오류 문구 ─────────
@@ -302,13 +281,24 @@ struct Server {
 
 /// 원본 `ensureBroker`: `gjcn sdk session`과 같은 정책(G1)으로 브로커를 보장한다.
 pub(super) fn ensure(agent_dir: &Path) -> Result<BrokerDiscovery, SdkError> {
+    ensure_with_refusal(agent_dir).map_err(|(err, _)| err)
+}
+
+fn ensure_with_refusal(agent_dir: &Path) -> Result<BrokerDiscovery, (SdkError, Option<BrokerLockRefusalInfo>)> {
     let mut options = EnsureOptions::new(agent_dir);
-    if gjc_broker::guard_operational_dir(agent_dir).is_ok()
-        && let Ok(exe) = std::env::current_exe()
-    {
+    let can_autostart = gjc_broker::guard_operational_dir(agent_dir).is_ok();
+    if can_autostart && let Ok(exe) = std::env::current_exe() {
         options = options.launcher(BrokerLauncher::gjc(exe));
     }
-    ensure_broker(&options)
+    let started_at_ms = now_ms();
+    ensure_broker(&options).map_err(|err| {
+        let refusal = if can_autostart {
+            sdk_failure::detect_broker_lock_refusal(agent_dir, None, Some(started_at_ms))
+        } else {
+            None
+        };
+        (err, refusal)
+    })
 }
 
 /// `ensureBroker`가 던진 오류를 `resultError`로: `SdkClientError`(거절)만 코드를 갖고, 그 밖의 오류는 `unavailable`.
@@ -415,7 +405,7 @@ impl Server {
 
     /// `gjc_session_list`·`session.list`: 브로커를 보장한 뒤 모든 쪽을 모은다.
     fn list(&self, input: &Map<String, Value>) -> Value {
-        match ensure(&self.agent_dir) {
+        match ensure_with_refusal(&self.agent_dir) {
             Ok(discovery) => {
                 let listed = self.paginated_session_list(&discovery, input);
                 // 원본 라우터는 시작하면서 색인의 살아 있는 세션 전부에 붙는다.
@@ -429,16 +419,29 @@ impl Server {
                 drop(known);
                 listed
             }
-            Err(error) => ensure_error_payload(&error),
+            Err((_, Some(info))) => lock_refusal_error_payload(info),
+            Err((error, None)) => ensure_error_payload(&error),
         }
     }
 
     /// 원본 `runLifecycle`(`SessionLifecycleService.execute`): 구조화된 결과를 그대로 돌려준다.
     fn lifecycle(&self, operation: &str, input: &Map<String, Value>, request_key: &str) -> Value {
-        let failure = |certainty: &str, code: &str, message: &str| json!({"ok": false, "operation": operation, "certainty": certainty, "error": {"code": code, "message": message}});
+        let failure = |certainty: &str, code: &str, message: &str| {
+            json!({"ok": false, "operation": operation, "certainty": certainty, "error": {"code": code, "message": message}})
+        };
+        if !session::valid_source_entry_id(operation, input) {
+            return failure("terminal", "invalid_input", "sourceEntryId must be a fork entry ID or null");
+        }
         if operation == "session.close" {
+            if !session::valid_session_close_if_idle(input) {
+                return failure("terminal", "invalid_input", "session.close endpoint authority is invalid");
+            }
             let (has_generation, has_incarnation) = (input.contains_key("endpointGeneration"), input.contains_key("endpointIncarnation"));
-            if has_generation != has_incarnation || (has_generation && !(session::valid_generation(input.get("endpointGeneration")) && session::valid_incarnation(input.get("endpointIncarnation")))) {
+            if has_generation != has_incarnation
+                || (has_generation
+                    && !(session::valid_generation(input.get("endpointGeneration"))
+                        && session::valid_incarnation(input.get("endpointIncarnation"))))
+            {
                 return failure("terminal", "invalid_input", "session.close endpoint authority is invalid");
             }
         }
@@ -459,11 +462,12 @@ impl Server {
             let (_, message) = sdk_error_parts(error);
             failure(session::certainty_for_thrown(&code, sent), &code, &message)
         };
-        let discovery = match ensure(&self.agent_dir) {
+        let discovery = match ensure_with_refusal(&self.agent_dir) {
             Ok(discovery) => discovery,
-            Err(error @ SdkError::Rejected { .. }) => return thrown(&error),
+            Err((_, Some(info))) => return lock_refusal_error_payload(info),
+            Err((error @ SdkError::Rejected { .. }, None)) => return thrown(&error),
             // 원본은 `ensureBroker`의 일반 오류(코드 없음)를 이 한 문구로 낸다.
-            Err(_) => return failure("retryable", "unavailable", "lifecycle broker request was unavailable"),
+            Err((_, None)) => return failure("retryable", "unavailable", "lifecycle broker request was unavailable"),
         };
         let timeout = session::lifecycle_request_timeout(operation, input).unwrap_or(DEFAULT_REQUEST_TIMEOUT);
         let mut broker = match BrokerClient::connect(&discovery, ATTACH_TIMEOUT) {
@@ -476,8 +480,22 @@ impl Server {
             Ok(response) => response,
             Err(error) => return thrown(&error),
         };
-        if let Some((code, message)) = session::broker_error_of(&response) {
-            return failure(session::certainty_for_broker_code(&code), &code, &message);
+        if let Some(detail) = session::broker_error_detail(&response) {
+            let mut err_obj = Map::new();
+            err_obj.insert("code".into(), json!(detail.code));
+            err_obj.insert("message".into(), json!(detail.message));
+            if let Some(details) = detail.details {
+                err_obj.insert("details".into(), details);
+            }
+            if let Some(holder) = detail.holder {
+                err_obj.insert("holder".into(), holder.to_value());
+            }
+            return json!({
+                "ok": false,
+                "operation": operation,
+                "certainty": session::certainty_for_broker_code(&detail.code),
+                "error": Value::Object(err_obj),
+            });
         }
         if response.get("ok") != Some(&Value::Bool(true)) {
             return failure("uncertain", "malformed_response", "lifecycle broker returned a malformed response");
@@ -740,12 +758,91 @@ mod tests {
         };
         assert_eq!(reply(json!({"id": 3, "method": "initialize"}))["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(reply(json!({"id": 3, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}))["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(reply(json!({"id": 3, "method": "initialize", "params": {"protocolVersion": "1999"}}))["result"]["serverInfo"], json!({"name": "gjc-sdk-mcp", "version": "0.20.0"}));
+        assert_eq!(reply(json!({"id": 3, "method": "initialize", "params": {"protocolVersion": "1999"}}))["result"]["serverInfo"], json!({"name": "gjc-sdk-mcp", "version": "0.22.5"}));
         assert_eq!(reply(json!({"id": 4}))["error"], json!({"code": -32601, "message": "unknown_method:undefined"}));
         assert_eq!(reply(json!({"id": 4, "method": 5}))["error"]["message"], "unknown_method:5");
         assert_eq!(reply(json!({"id": 4, "method": "ping"}))["error"]["message"], "unknown_method:ping");
         let call = reply(json!({"id": 7, "method": "tools/call"}));
         assert_eq!(call["result"]["isError"], true);
         assert_eq!(call["result"]["content"][0]["text"], r#"{"ok":false,"error":{"code":"unknown_tool","message":"Unknown SDK MCP tool: "}}"#);
+    }
+
+    #[test]
+    fn mcp_prohibits_session_revise_and_secure_local_ops_and_enforces_lifecycle_checks() {
+        // session.revise prohibited on both control and global for MCP
+        assert_eq!(
+            code_of(&payload("gjc_session_global", json!({"operation": "session.revise"}))),
+            ("adapter_operation_prohibited", "session.revise is not available through mcp.")
+        );
+        assert_eq!(
+            code_of(&payload("gjc_session_control", json!({"sessionId": "s", "operation": "session.revise"}))),
+            ("adapter_operation_prohibited", "session.revise is not available through mcp.")
+        );
+        assert!(!is_lifecycle_operation("session.revise"));
+        assert!(!is_lifecycle_operation("session.spawn"));
+        assert!(is_lifecycle_operation("session.close"));
+
+        // Secure-local operations prohibited on MCP
+        for op in ["auth.login", "auth.start", "auth.apiKey.store", "provider.preset.add", "provider.endpoint.set"] {
+            assert_eq!(
+                code_of(&payload("gjc_session_control", json!({"sessionId": "s", "operation": op}))).0,
+                "adapter_operation_prohibited",
+                "{op}"
+            );
+        }
+        for q in ["auth.providers.status", "auth.accounts.list", "provider.presets.list", "provider.endpoint.get"] {
+            assert_eq!(
+                code_of(&payload("gjc_session_query", json!({"sessionId": "s", "query": q}))).0,
+                "adapter_operation_prohibited",
+                "{q}"
+            );
+        }
+
+        // Generic-safe queries added in dev pass mcp_operation_error
+        for q in ["model.roles.get", "composer.catalog", "btw.read"] {
+            assert!(mcp_operation_error(Kind::Query, q).is_none(), "{q}");
+        }
+
+        // Lifecycle input validation: ifIdle & sourceEntryId
+        let s = server();
+        let bad_if_idle = s.lifecycle("session.close", json!({"sessionId": "s", "ifIdle": "yes"}).as_object().unwrap(), "k1");
+        assert_eq!(code_of(&bad_if_idle).0, "invalid_input");
+        let bad_source_entry = s.lifecycle("session.create", json!({"cwd": "/tmp", "sourceEntryId": "e1"}).as_object().unwrap(), "k2");
+        assert_eq!(code_of(&bad_source_entry).0, "invalid_input");
+    }
+
+    #[test]
+    fn lock_refusal_payloads_are_path_free_and_match_upstream_messages() {
+        use gjc_broker::lock_refusal::BrokerLockRefusalCode;
+        let live = lock_refusal_error_payload(BrokerLockRefusalInfo {
+            refusal_code: Some(BrokerLockRefusalCode::LiveOwner),
+            cleanup_unverified: false,
+        });
+        assert_eq!(
+            code_of(&live),
+            ("broker_unavailable", "SDK broker startup refused existing lock, held by a live owner.")
+        );
+        let foreign_cleanup = lock_refusal_error_payload(BrokerLockRefusalInfo {
+            refusal_code: Some(BrokerLockRefusalCode::ForeignHost),
+            cleanup_unverified: true,
+        });
+        assert_eq!(
+            code_of(&foreign_cleanup),
+            (
+                "broker_unavailable",
+                "SDK broker startup refused existing lock, held by an owner whose liveness cannot be verified. Spawned broker cleanup was not verified."
+            )
+        );
+        let unknown = lock_refusal_error_payload(BrokerLockRefusalInfo {
+            refusal_code: None,
+            cleanup_unverified: false,
+        });
+        assert_eq!(
+            code_of(&unknown),
+            (
+                "broker_unavailable",
+                "SDK broker startup refused existing lock (held by an owner whose liveness cannot be verified)."
+            )
+        );
     }
 }

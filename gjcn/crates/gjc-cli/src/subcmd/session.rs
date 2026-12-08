@@ -15,10 +15,13 @@ const PROFILE_OPTION: &str = "@gjc-profile";
 const PROFILE_VALUE: &str = "1";
 
 pub fn def() -> CommandDef {
-    let mut d = CommandDef::new("session", "List, inspect, attach, and remove tagged GJC-managed tmux sessions");
+    let mut d = CommandDef::new(
+        "session",
+        "List, inspect, attach, and remove tagged GJC-managed tmux sessions, or list session owners (`owners`)",
+    );
     d.strict = false;
     d.args = vec![
-        ArgDef::new("action", "list (default), status, create, attach, or remove"),
+        ArgDef::new("action", "list (default), status, create, attach, remove, or owners"),
         ArgDef::new("session", "Session name for status, attach, or remove"),
     ];
     d.flags = vec![
@@ -33,6 +36,7 @@ pub fn def() -> CommandDef {
         "gjc session attach <session>",
         "gjc session remove <session>",
         "gjc session force-close <session> --session-id <id>",
+        "gjc session owners --json",
     ];
     d
 }
@@ -298,6 +302,10 @@ fn execute(action: &str, session_name: Option<&str>, session_id_flag: Option<&st
         write_text(io, &[format!("created: {}", session.name)]);
         return Ok(());
     }
+    if action == "owners" {
+        run_owners(json_out, io);
+        return Ok(());
+    }
     let Some(name) = session_name else { return Err("missing_session_name".into()) };
     match action {
         "status" => {
@@ -331,5 +339,113 @@ fn execute(action: &str, session_name: Option<&str>, session_id_flag: Option<&st
             super::session_ops::attach(name)
         }
         _ => Err(format!("unknown_session_action:{action}")),
+    }
+}
+
+/// Run an async future from synchronous CLI command dispatch.
+fn block_on_session_future<F: std::future::Future>(fut: F) -> Result<F::Output, String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => Ok(tokio::task::block_in_place(|| handle.block_on(fut))),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("Failed to create tokio runtime: {e}"))?;
+            Ok(rt.block_on(fut))
+        }
+    }
+}
+
+/// `gjc session owners [--json]` (upstream `cli/session-owners-cli.ts`).
+fn run_owners(json_out: bool, io: &mut Io) {
+    match block_on_session_future(gjc_session::owners_report::collect_session_owners_report(None)) {
+        Ok(Ok(report)) => {
+            if json_out {
+                io.println(&gjc_session::owners_report::render_session_owners_json(&report));
+            } else {
+                write_text(io, &gjc_session::owners_report::render_session_owners_text(&report));
+            }
+        }
+        Ok(Err(failure)) => {
+            io.code = 1;
+            if json_out {
+                io.println(&gjc_session::owners_report::render_session_owners_error_json(&failure));
+            } else {
+                io.eprintln(&failure.message);
+            }
+        }
+        Err(err) => {
+            io.code = 1;
+            if json_out {
+                write_json(io, &json!({"ok": false, "reason": "session_owners_unavailable", "detail": err}));
+            } else {
+                io.eprintln(&err);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn def_advertises_owners_subcommand() {
+        let d = def();
+        assert!(d.description.contains("owners"));
+        assert!(d.args.iter().any(|a| a.name == "action" && a.description.contains("owners")));
+        assert!(d.examples.contains(&"gjc session owners --json"));
+    }
+
+    #[test]
+    fn owners_subcommand_reports_absent_directory_and_live_claims() {
+        let _guard = crate::export_html::ownership_test_guard();
+        let home = tempfile::tempdir().unwrap();
+        let _ = gjc_session::ownership::reset_session_ownership_for_tests();
+        gjc_session::ownership::mode::with_test_hooks(|h| {
+            h.home_override = Some(home.path().to_path_buf());
+        });
+
+        let d = def();
+        let mut io_text = Io::default();
+        run(&d, &["owners".into()], &mut io_text).unwrap();
+        assert_eq!(io_text.code, 0);
+        assert_eq!(io_text.out.trim(), "No session owners directory: no session has been claimed under this home.");
+
+        let mut io_json = Io::default();
+        run(&d, &["owners".into(), "--json".into()], &mut io_json).unwrap();
+        assert_eq!(io_json.code, 0);
+        let parsed: Value = serde_json::from_str(&io_json.out).unwrap();
+        assert_eq!(parsed["ok"], json!(true));
+        assert_eq!(parsed["directory"], json!("missing"));
+        assert_eq!(parsed["owners"], json!([]));
+
+        // Acquire a live claim and verify `gjc session owners --json` lists it.
+        let claim = block_on_session_future(gjc_session::claim_session_owner(
+            "sess-cli-owners-test",
+            gjc_session::ClaimRequest::new(gjc_session::SessionOwnerBaseSurface::Terminal),
+        ))
+        .unwrap()
+        .unwrap();
+        let held_claim = match claim {
+            gjc_session::SessionOwnerClaimResult::Claimed(c) => c,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+
+        let mut io_live = Io::default();
+        run(&d, &["owners".into(), "--json".into()], &mut io_live).unwrap();
+        assert_eq!(io_live.code, 0);
+        let live: Value = serde_json::from_str(&io_live.out).unwrap();
+        assert_eq!(live["ok"], json!(true));
+        assert_eq!(live["directory"], json!("present"));
+        assert_eq!(live["owners"].as_array().map(Vec::len), Some(1));
+        assert_eq!(live["owners"][0]["sessionId"], json!("sess-cli-owners-test"));
+        assert_eq!(live["owners"][0]["holder"]["surface"], json!("terminal"));
+
+        held_claim.release();
+        gjc_session::ownership::mode::with_test_hooks(|h| {
+            h.home_override = None;
+        });
+        let _ = gjc_session::ownership::reset_session_ownership_for_tests();
     }
 }

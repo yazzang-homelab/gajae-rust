@@ -141,8 +141,24 @@ pub enum ThinkingRepair {
     All,
 }
 
+/// [`transform_messages_with_options`]의 선택지(원본 `transformMessages`의 `options`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct TransformOptions {
+    pub repair: ThinkingRepair,
+    /// 원본 `dropPrefixInvalidatedThinking`(#8258): 클라이언트 압축 뒤 살아남은 턴처럼 서명된 앞부분이 바뀐
+    /// Anthropic 사고 블록을 첫 요청에서 미리 뺀다.
+    pub drop_prefix_invalidated_thinking: bool,
+}
+
+/// 원본 `carryThinkingPrefixInvalidated`: 복사본 메시지에 무효화 표식을 옮긴다.
+pub fn carry_thinking_prefix_invalidated(source: &AssistantMessage, target: &mut AssistantMessage) {
+    if source.is_thinking_prefix_invalidated() {
+        target.mark_thinking_prefix_invalidated();
+    }
+}
+
 /// 첫 패스: assistant 블록 변환과 tool call id 재매핑.
-fn first_pass(messages: &[Message], model: &Model, normalize: Option<NormalizeToolCallId>, repair: ThinkingRepair) -> Vec<Message> {
+fn first_pass(messages: &[Message], model: &Model, normalize: Option<NormalizeToolCallId>, options: TransformOptions) -> Vec<Message> {
     let mut id_map: HashMap<String, String> = HashMap::new();
     let latest_assistant = messages.iter().rposition(|m| matches!(m, Message::Assistant(_)));
     let mut out = Vec::with_capacity(messages.len());
@@ -170,7 +186,9 @@ fn first_pass(messages: &[Message], model: &Model, normalize: Option<NormalizeTo
                 let preserve_latest_anthropic =
                     Some(index) == latest_assistant && model.api == Api::AnthropicMessages && a.api == "anthropic-messages";
                 let partial = matches!(a.stop_reason, StopReason::Aborted | StopReason::Error);
-                let drop_for_repair = (repair == ThinkingRepair::All || (repair == ThinkingRepair::Latest && Some(index) == latest_assistant))
+                let drop_for_repair = (options.repair == ThinkingRepair::All
+                    || (options.repair == ThinkingRepair::Latest && Some(index) == latest_assistant)
+                    || (options.drop_prefix_invalidated_thinking && a.is_thinking_prefix_invalidated()))
                     && model.api == Api::AnthropicMessages
                     && a.api == "anthropic-messages";
                 let mut content: Vec<AssistantContent> = Vec::with_capacity(a.content.len());
@@ -312,7 +330,12 @@ pub fn transform_messages(messages: &[Message], model: &Model, normalize: Option
 
 /// [`transform_messages`]에 Anthropic 사고 재전송 수선을 더한 것.
 pub fn transform_messages_with_repair(messages: &[Message], model: &Model, normalize: Option<NormalizeToolCallId>, repair: ThinkingRepair) -> Vec<Message> {
-    let transformed = first_pass(messages, model, normalize, repair);
+    transform_messages_with_options(messages, model, normalize, TransformOptions { repair, drop_prefix_invalidated_thinking: false })
+}
+
+/// [`transform_messages`]에 사고 수선과 압축 뒤 무효화 사고 제거(#8258) 옵션을 더한 것.
+pub fn transform_messages_with_options(messages: &[Message], model: &Model, normalize: Option<NormalizeToolCallId>, options: TransformOptions) -> Vec<Message> {
+    let transformed = first_pass(messages, model, normalize, options);
     let real_ids: HashSet<String> = transformed
         .iter()
         .filter_map(|m| if let Message::ToolResult(t) = m { Some(t.tool_call_id.clone()) } else { None })
@@ -590,5 +613,36 @@ mod tests {
         assert!(out.starts_with(&para));
         let few = [para.as_str(); 5].join("\n\n");
         assert_eq!(compress_repeated_thinking_paragraphs(&few), few);
+    }
+
+    #[test]
+    fn prefix_invalidated_thinking_dropped_only_when_option_enabled_for_anthropic() {
+        let m = model(Api::AnthropicMessages, "anthropic", "claude-sonnet-4-6");
+        let signed = AssistantContent::Thinking(ThinkingContent {
+            thinking: "old thought".into(),
+            thinking_signature: Some("sig-1".into()),
+            ..Default::default()
+        });
+        let redacted = AssistantContent::RedactedThinking { data: "opaque".into() };
+        let text = AssistantContent::Text(TextContent { text: "kept reply".into(), text_signature: None });
+        let mut msg = assistant(&m, vec![signed, redacted, text], StopReason::Stop, 1);
+        if let Message::Assistant(a) = &mut msg {
+            a.mark_thinking_prefix_invalidated();
+        }
+        // Without option enabled, native thinking stays intact.
+        let keep = transform_messages(&[msg.clone()], &m, None);
+        let Message::Assistant(a_keep) = &keep[0] else { panic!() };
+        assert_eq!(a_keep.content.len(), 3);
+
+        // With drop_prefix_invalidated_thinking enabled, signed & redacted thinking are dropped.
+        let dropped = transform_messages_with_options(
+            &[msg],
+            &m,
+            None,
+            TransformOptions { repair: ThinkingRepair::None, drop_prefix_invalidated_thinking: true },
+        );
+        let Message::Assistant(a_drop) = &dropped[0] else { panic!() };
+        assert_eq!(a_drop.content.len(), 1);
+        assert!(matches!(&a_drop.content[0], AssistantContent::Text(t) if t.text == "kept reply"));
     }
 }

@@ -27,6 +27,9 @@ pub enum Api {
     /// 번들 확장 `grok-build`(cli-chat-proxy)의 api. 전송은 Responses와 같고 헤더·본문 정리만 다르다(`gjc-ai`의 `grok_build`).
     #[serde(rename = "grok-cli-responses")]
     GrokCliResponses,
+    /// Antigravity CLI(`agy acp`) Inverted MCP Tool-Yield ACP Bridge / agent 전송 API.
+    #[serde(rename = "antigravity-acp")]
+    AntigravityAcp,
 }
 
 impl Api {
@@ -42,6 +45,7 @@ impl Api {
             Self::AzureOpenAiResponses => "azure-openai-responses",
             Self::OpenAiCodexResponses => "openai-codex-responses",
             Self::GrokCliResponses => "grok-cli-responses",
+            Self::AntigravityAcp => "antigravity-acp",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -56,6 +60,7 @@ impl Api {
             "azure-openai-responses" => Self::AzureOpenAiResponses,
             "openai-codex-responses" => Self::OpenAiCodexResponses,
             "grok-cli-responses" => Self::GrokCliResponses,
+            "antigravity-acp" => Self::AntigravityAcp,
             _ => return None,
         })
     }
@@ -481,9 +486,43 @@ impl ToolChoice {
     }
 }
 
+/// Antigravity ACP 실행 모드(원본 `AntigravityAcpMode`: `"bridge"` 기본, `"agent"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AntigravityAcpMode {
+    #[default]
+    Bridge,
+    Agent,
+}
+
+/// Antigravity ACP 권한 응답 정책(원본 `AntigravityAcpPermissionMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AntigravityAcpPermissionMode {
+    #[default]
+    Allow,
+    Deny,
+}
+
+/// Antigravity CLI ACP 공급자 설정(원본 `AntigravityAcpConfig`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityAcpConfig {
+    pub cli_path: Option<String>,
+    #[serde(default)]
+    pub cli_args: Vec<String>,
+    pub cwd: Option<String>,
+    pub mode: Option<AntigravityAcpMode>,
+    pub permission_mode: Option<AntigravityAcpPermissionMode>,
+    pub tool_coalesce_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StreamOptions {
     pub api_key: Option<String>,
+    /// 이 요청의 `api_key`를 공급한 저장 자격증명 행 ID(원본 `StreamOptions.credentialId`, #8100).
+    /// 외부·환경변수 키일 때는 `None`.
+    pub credential_id: Option<i64>,
     /// 참이면 세션의 `stream_fn`이 요청마다 키를 다시 풀지 않고 `api_key`를 그대로 보낸다
     /// (원본 `#resolveCompactionCandidate`가 정해 넘기는 압축 후보 키, 사용 한도 회전 뒤의 키 포함).
     pub api_key_pinned: bool,
@@ -491,6 +530,8 @@ pub struct StreamOptions {
     pub temperature: Option<f64>,
     pub reasoning: Option<Effort>,
     pub session_id: Option<String>,
+    /// 공급자 세션 친화도 ID(원본 `providerSessionId`). 없으면 `session_id`를 쓴다.
+    pub provider_session_id: Option<String>,
     pub headers: BTreeMap<String, String>,
     /// 요청 재시도 최대 횟수(None이면 프로바이더 기본값).
     pub request_max_retries: Option<u32>,
@@ -514,4 +555,12 @@ pub struct StreamOptions {
     /// 원본 `fallbackManaged`: 관리형 폴백 사슬(항목 둘 이상)이 재시도를 맡는다. 요청·스트림 재시도 예산을 0으로 두고,
     /// 거절 뒤 요청을 고쳐 다시 보내는 공급자 재시도도 하지 않는다(`stream.ts` 742·1132).
     pub fallback_managed: bool,
+    /// 원본 `maintenanceCall`: 압축·핸드오프·제목 생성 등 유지보수 호출 표시.
+    pub maintenance_call: bool,
+    /// 원본 `initiatorOverride`(예: `"agent"`).
+    pub initiator_override: Option<String>,
+    /// 원본 `disableReasoning`: 추론 옵션을 명시적으로 비활성화한다(`antigravity-acp`).
+    pub disable_reasoning: bool,
+    /// Antigravity CLI ACP 공급자 설정(`antigravity-acp` 전용).
+    pub antigravity_acp: Option<AntigravityAcpConfig>,
 }

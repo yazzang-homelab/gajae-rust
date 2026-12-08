@@ -359,18 +359,122 @@ fn be16(b: &[u8], at: usize) -> usize {
     usize::from(u16::from_be_bytes([b[at], b[at + 1]]))
 }
 
-/// zlib 흐름을 끝까지 풀어야 성공(Node `inflateSync`).
+/// 압축 해제 폭탄을 막는 IDAT 최대 크기(원본 `MAX_PNG_DECOMPRESSED_SIZE`, 256 MiB).
+const MAX_PNG_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
+
+const PNG_FILTER_NONE: u8 = 0;
+const PNG_FILTER_SUB: u8 = 1;
+const PNG_FILTER_UP: u8 = 2;
+const PNG_FILTER_AVERAGE: u8 = 3;
+const PNG_FILTER_PAETH: u8 = 4;
+
+fn png_paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let (ai, bi, ci) = (i32::from(a), i32::from(b), i32::from(c));
+    let p = ai + bi - ci;
+    let pa = (p - ai).abs();
+    let pb = (p - bi).abs();
+    let pc = (p - ci).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+fn unfilter_png_scanline(filter_type: u8, filtered: &[u8], unfiltered: &mut [u8], prior: Option<&[u8]>, bpp: usize) -> Option<()> {
+    let stride = filtered.len();
+    if unfiltered.len() != stride {
+        return None;
+    }
+    match filter_type {
+        PNG_FILTER_NONE => unfiltered.copy_from_slice(filtered),
+        PNG_FILTER_SUB => {
+            for i in 0..stride {
+                let src = *filtered.get(i)?;
+                let left = if i < bpp { 0 } else { *unfiltered.get(i - bpp)? };
+                *unfiltered.get_mut(i)? = src.wrapping_add(left);
+            }
+        }
+        PNG_FILTER_UP => {
+            for i in 0..stride {
+                let src = *filtered.get(i)?;
+                let above = prior.and_then(|p| p.get(i).copied()).unwrap_or(0);
+                *unfiltered.get_mut(i)? = src.wrapping_add(above);
+            }
+        }
+        PNG_FILTER_AVERAGE => {
+            for i in 0..stride {
+                let src = *filtered.get(i)?;
+                let left = if i < bpp { 0 } else { *unfiltered.get(i - bpp)? };
+                let above = prior.and_then(|p| p.get(i).copied()).unwrap_or(0);
+                let average = ((u16::from(left) + u16::from(above)) / 2) as u8;
+                *unfiltered.get_mut(i)? = src.wrapping_add(average);
+            }
+        }
+        PNG_FILTER_PAETH => {
+            for i in 0..stride {
+                let src = *filtered.get(i)?;
+                let left = if i < bpp { 0 } else { *unfiltered.get(i - bpp)? };
+                let above = prior.and_then(|p| p.get(i).copied()).unwrap_or(0);
+                let upper_left = if i >= bpp { prior.and_then(|p| p.get(i - bpp).copied()).unwrap_or(0) } else { 0 };
+                let predictor = png_paeth_predictor(left, above, upper_left);
+                *unfiltered.get_mut(i)? = src.wrapping_add(predictor);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// 원본 `unfilterPngData`: PNG 스캔라인 필터(None/Sub/Up/Average/Paeth)를 풀어 실제 화소 바이트를 돌려준다.
+fn unfilter_png_data(deflated: &[u8], width: usize, height: usize, bpp: usize) -> Option<Vec<u8>> {
+    let stride = width.checked_mul(bpp)?;
+    let row_bytes = stride.checked_add(1)?;
+    let expected = height.checked_mul(row_bytes)?;
+    if deflated.len() != expected {
+        return None;
+    }
+    let total = height.checked_mul(stride)?;
+    let mut unfiltered = vec![0u8; total];
+    for row in 0..height {
+        let src_start = row.checked_mul(row_bytes)?;
+        let filter_type = *deflated.get(src_start)?;
+        let filtered = deflated.get(src_start + 1..src_start + row_bytes)?;
+        let dst_start = row.checked_mul(stride)?;
+        let (before, rest) = unfiltered.split_at_mut_checked(dst_start)?;
+        let curr = rest.get_mut(..stride)?;
+        let prior = if row == 0 { None } else { before.get(dst_start - stride..dst_start) };
+        unfilter_png_scanline(filter_type, filtered, curr, prior, bpp)?;
+    }
+    Some(unfiltered)
+}
+
+/// zlib 흐름을 끝까지 풀어야 성공(Node `inflateSync(..., { maxOutputLength: MAX_PNG_DECOMPRESSED_SIZE })`).
 fn inflate(data: &[u8]) -> Option<Vec<u8>> {
     let mut d = flate2::Decompress::new(true);
-    let mut out = Vec::with_capacity(data.len().saturating_mul(4).max(64));
+    let max_cap = MAX_PNG_DECOMPRESSED_SIZE.saturating_add(1);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).clamp(64, max_cap));
     loop {
+        if out.len() > MAX_PNG_DECOMPRESSED_SIZE {
+            return None;
+        }
         if out.len() == out.capacity() {
-            out.reserve(out.capacity());
+            let remaining = max_cap.saturating_sub(out.len());
+            if remaining == 0 {
+                return None;
+            }
+            out.reserve_exact(out.capacity().max(64).min(remaining));
         }
         let (before_in, before_out) = (d.total_in(), d.total_out());
         let consumed = usize::try_from(before_in).ok()?;
-        if d.decompress_vec(&data[consumed..], &mut out, flate2::FlushDecompress::None).ok()? == flate2::Status::StreamEnd {
-            return Some(out);
+        let rest = data.get(consumed..)?;
+        if d.decompress_vec(rest, &mut out, flate2::FlushDecompress::None).ok()? == flate2::Status::StreamEnd {
+            return (out.len() <= MAX_PNG_DECOMPRESSED_SIZE).then_some(out);
+        }
+        if out.len() > MAX_PNG_DECOMPRESSED_SIZE {
+            return None;
         }
         // 출력 자리가 남았는데 더 나아가지 못하면 입력이 잘린 것이다.
         if out.len() < out.capacity() && d.total_in() == before_in && d.total_out() == before_out {
@@ -388,27 +492,28 @@ struct Dims {
 
 /// 원본 `parsePngDimensions`.
 fn parse_png(b: &[u8]) -> Option<Dims> {
-    if b.len() < 45 || b[..8] != [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] {
+    if b.len() < 45 || b.get(..8)? != [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] {
         return None;
     }
     let mut off = 8;
     let (mut width, mut height) = (0usize, 0usize);
+    let mut color_type = 0u8;
     let (mut saw_ihdr, mut saw_idat) = (false, false);
     let mut idat = Vec::new();
     while off + 12 <= b.len() {
         let start = off;
         let len = be32(b, off) as usize;
         off += 4;
-        let kind = &b[off..off + 4];
+        let kind = b.get(off..off + 4)?;
         off += 4;
-        if off + len + 4 > b.len() {
+        if off.checked_add(len)?.checked_add(4)? > b.len() {
             return None;
         }
-        let data = &b[off..off + len];
+        let data = b.get(off..off + len)?;
         off += len;
         let expected = be32(b, off);
         off += 4;
-        if crc32(&b[start + 4..off - 4]) != expected {
+        if crc32(b.get(start + 4..off - 4)?) != expected {
             return None;
         }
         if !saw_ihdr {
@@ -417,7 +522,8 @@ fn parse_png(b: &[u8]) -> Option<Dims> {
             }
             width = be32(data, 0) as usize;
             height = be32(data, 4) as usize;
-            if width == 0 || height == 0 || data[8] != 8 || ![2, 6].contains(&data[9]) || data[10] != 0 || data[11] != 0 || data[12] != 0 {
+            color_type = *data.get(9)?;
+            if width == 0 || height == 0 || *data.get(8)? != 8 || !matches!(color_type, 2 | 6) || *data.get(10)? != 0 || *data.get(11)? != 0 || *data.get(12)? != 0 {
                 return None;
             }
             saw_ihdr = true;
@@ -435,7 +541,10 @@ fn parse_png(b: &[u8]) -> Option<Dims> {
             if len != 0 || !saw_idat || off != b.len() {
                 return None;
             }
-            return inflate(&idat).map(|s| Dims { width, height, header: 8, sample: Some(s) });
+            let deflated = inflate(&idat)?;
+            let bpp = if color_type == 2 { 3 } else { 4 };
+            let unfiltered = unfilter_png_data(&deflated, width, height, bpp)?;
+            return Some(Dims { width, height, header: 8, sample: Some(unfiltered) });
         }
     }
     None
@@ -1245,5 +1354,104 @@ mod tests {
     #[test]
     fn crc는_png_표준값과_같다() {
         assert_eq!(crc32(b"IEND"), 0xae42_6082);
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() + 12);
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[4..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    fn encode_filtered_png(width: u32, height: u32, color_type: u8, pixels: &[u8], filter_for_row: impl Fn(usize) -> u8) -> Vec<u8> {
+        use std::io::Write;
+        let bpp = if color_type == 2 { 3usize } else { 4usize };
+        let stride = width as usize * bpp;
+        let mut raw = Vec::with_capacity(height as usize * (stride + 1));
+        for row in 0..height as usize {
+            let filter = filter_for_row(row);
+            raw.push(filter);
+            let curr = &pixels[row * stride..(row + 1) * stride];
+            let prior = if row == 0 { None } else { Some(&pixels[(row - 1) * stride..row * stride]) };
+            for i in 0..stride {
+                let x = curr[i];
+                let a = if i < bpp { 0 } else { curr[i - bpp] };
+                let b = prior.map_or(0, |p| p[i]);
+                let c = if i >= bpp { prior.map_or(0, |p| p[i - bpp]) } else { 0 };
+                let encoded = match filter {
+                    PNG_FILTER_NONE => x,
+                    PNG_FILTER_SUB => x.wrapping_sub(a),
+                    PNG_FILTER_UP => x.wrapping_sub(b),
+                    PNG_FILTER_AVERAGE => x.wrapping_sub(((u16::from(a) + u16::from(b)) / 2) as u8),
+                    PNG_FILTER_PAETH => x.wrapping_sub(png_paeth_predictor(a, b, c)),
+                    other => other,
+                };
+                raw.push(encoded);
+            }
+        }
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&raw).unwrap();
+        let idat = enc.finish().unwrap();
+        let mut png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&png_chunk(b"IDAT", &idat));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    #[test]
+    fn png_스캔라인_필터_다섯_가지를_모두_복원한다() {
+        let (w, h) = (8u32, 5u32);
+        for color_type in [2u8, 6u8] {
+            let bpp = if color_type == 2 { 3usize } else { 4usize };
+            let pixels: Vec<u8> = (0..(w as usize * h as usize * bpp)).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+            for filter in [PNG_FILTER_NONE, PNG_FILTER_SUB, PNG_FILTER_UP, PNG_FILTER_AVERAGE, PNG_FILTER_PAETH] {
+                let png = encode_filtered_png(w, h, color_type, &pixels, |_| filter);
+                let dims = parse_png(&png).expect("valid filtered png");
+                assert_eq!((dims.width, dims.height), (w as usize, h as usize));
+                assert_eq!(dims.sample.as_deref(), Some(pixels.as_slice()), "color_type={color_type} filter={filter}");
+            }
+            // 행마다 다른 필터를 섞어도 정확히 복원된다.
+            let mixed = encode_filtered_png(w, h, color_type, &pixels, |row| (row % 5) as u8);
+            assert_eq!(parse_png(&mixed).unwrap().sample.as_deref(), Some(pixels.as_slice()));
+        }
+    }
+
+    #[test]
+    fn 필터된_그라데이션_png는_복원되어_비균일로_통과하고_단색은_거절된다() {
+        // Sub/Paeth 필터로 압축된 부드러운 그라데이션은 필터링된 바이트만 보면 0/1뿐이지만 복원하면 비균일하다.
+        let (w, h) = (320u32, 180u32);
+        let mut grad = Vec::with_capacity(w as usize * h as usize * 3);
+        for y in 0..h {
+            for x in 0..w {
+                grad.push((x % 256) as u8);
+                grad.push(((y * 2) % 256) as u8);
+                grad.push(((x + y) % 256) as u8);
+            }
+        }
+        let grad_png = encode_filtered_png(w, h, 2, &grad, |row| if row == 0 { PNG_FILTER_SUB } else { PNG_FILTER_PAETH });
+        let dims = parse_png(&grad_png).unwrap();
+        assert!(non_uniform(&grad_png, &dims));
+
+        // 단색 이미지는 필터를 걸어도 복원 후 단색으로 거절된다.
+        let solid = vec![0x7fu8; w as usize * h as usize * 4];
+        let solid_png = encode_filtered_png(w, h, 6, &solid, |row| (row % 5) as u8);
+        let solid_dims = parse_png(&solid_png).unwrap();
+        assert!(!non_uniform(&solid_png, &solid_dims));
+    }
+
+    #[test]
+    fn 잘못된_png_필터와_길이_불일치는_거절된다() {
+        let pixels = vec![10u8; 4 * 4 * 3];
+        let bad_filter = encode_filtered_png(4, 4, 2, &pixels, |_| 9);
+        assert!(parse_png(&bad_filter).is_none());
+        assert!(unfilter_png_data(&[0, 1, 2], 4, 4, 3).is_none());
     }
 }

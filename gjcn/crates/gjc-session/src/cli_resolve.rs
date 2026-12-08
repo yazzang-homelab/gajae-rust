@@ -577,10 +577,10 @@ mod tests {
 
     #[test]
     fn 자격이_없어도_전체_목록에서_원본과_같은_모델을_고른다() {
-        // 아래 기대값은 원본 gjc-0.20.0을 키 없는 HOME에서 돌린 실측(`No API key for <선택>`)이다.
+        // 아래 기대값은 원본 gjc-0.22.5-dev를 키 없는 HOME에서 돌린 실측(`No API key for <선택>`)이다.
         let cases = [
             ("anthropic/claude-sonnet-4-5", "anthropic/claude-sonnet-4-5"),
-            ("claude-sonnet-4-5", "google-antigravity/claude-sonnet-4-5"),
+            ("claude-sonnet-4-5", "kiro/claude-sonnet-4-5"),
             ("claude-sonnet", "kilo/~anthropic/claude-sonnet-latest"),
             ("sonnet", "amazon-bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0"),
             ("gpt-5", "github-copilot/gpt-5"),

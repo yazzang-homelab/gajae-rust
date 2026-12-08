@@ -69,7 +69,7 @@ pub(crate) fn canonical_json(value: Option<&Value>) -> String {
     match value {
         None => "undefined".to_string(),
         Some(Value::Null) => "null".to_string(),
-        Some(v @ (Value::Bool(_) | Value::String(_))) => serde_json::to_string(v).expect("단순 값"),
+        Some(v @ (Value::Bool(_) | Value::String(_))) => serde_json::to_string(v).unwrap_or_default(),
         Some(Value::Number(n)) => js_number(n),
         Some(Value::Array(items)) => {
             let inner: Vec<String> = items
@@ -88,7 +88,7 @@ pub(crate) fn canonical_json(value: Option<&Value>) -> String {
                 .iter()
                 .filter_map(|key| {
                     let encoded = canonical_json(map.get(*key));
-                    (encoded != "undefined").then(|| format!("{}:{}", serde_json::to_string(key).expect("키"), encoded))
+                    (encoded != "undefined").then(|| format!("{}:{}", serde_json::to_string(key).unwrap_or_default(), encoded))
                 })
                 .collect();
             format!("{{{}}}", parts.join(","))

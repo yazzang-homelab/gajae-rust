@@ -202,10 +202,11 @@ fn available(profile: &Profile, models: &[ListedModel], authed: &dyn Fn(&str) ->
 /// 정렬 전 목록. 호출자가 `id`의 `localeCompare` 차례로 정렬한다.
 /// 레지스트리를 읽지 못했으면 원본 `projectModelProfileCatalog`처럼 `ModelProfileRegistryError` 문구로 실패한다.
 pub fn catalog(registry: &ModelRegistry) -> Result<Vec<Value>, &'static str> {
-    if registry.preset_registry().error.is_some() {
+    let profiles = merged(registry);
+    let ids: Vec<String> = profiles.iter().map(|p| p.id.clone()).collect();
+    if profile_names::should_reject_profile_catalog(&ids, registry.preset_registry().error.is_some()) {
         return Err(REGISTRY_ERROR_MESSAGE);
     }
-    let profiles = merged(registry);
     let models = registry.listing();
     let authed = |provider: &str| registry.provider_authenticated(provider);
     let items = profiles
@@ -371,14 +372,13 @@ pub enum Pick {
 
 /// 원본 `validateModelProfileName` → `prepareModelProfileActivation`의 자격 사전검사.
 pub fn pick(registry: &ModelRegistry, name: &str, clamp: &dyn Fn(&gjc_core::Model, &str) -> Option<String>) -> Pick {
-    // 원본 `validateModelProfileName`: 레지스트리 오류가 있으면 이름을 보기 전에 실패한다(호출자는 `invalid_input`으로 낸다).
-    if registry.preset_registry().error.is_some() {
-        return Pick::Unknown(REGISTRY_ERROR_MESSAGE.to_string());
-    }
     let profiles = merged(registry);
-    let resolved = profile_names::resolve_alias(name, &|candidate| profiles.iter().any(|p| p.id == candidate));
+    let ids: Vec<String> = profiles.iter().map(|p| p.id.clone()).collect();
+    let resolved = match profile_names::validate(name, &ids, registry.preset_registry().error.is_some()) {
+        Ok(id) => id,
+        Err(err) => return Pick::Unknown(err.message),
+    };
     let Some(profile) = profiles.iter().find(|p| p.id == resolved) else {
-        let ids: Vec<String> = profiles.iter().map(|p| p.id.clone()).collect();
         return Pick::Unknown(profile_names::ProfileError::unknown(name, &ids).message);
     };
     let models = registry.listing();

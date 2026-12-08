@@ -15,19 +15,31 @@
 //!   `gjc_tools::file_mention::to_llm_message`로 변환한다. 복원 시 제외하고 `SessionContext::dropped_messages`에 센다).
 //! - 포인터 파일/터미널 breadcrumb 기반 이어하기(`readTerminalBreadcrumb`).
 
+use crate::claim_set::{ResolvedSessionOwnership, SessionClaimSet, with_scoped_session_claim};
+use crate::managed_storage::{
+    ManagedAppendIdentityMismatchError, ManagedCommittedMutationError, ManagedFileIdentity,
+    ManagedWriteError, append_managed_checked, capture_managed_identity, replace_managed_checked,
+};
+use crate::ownership::SessionOwnershipError;
+use crate::ownership::holder::SessionHeldError;
+use crate::ownership::operator_error::OperatorError;
 use crate::paths::{self, Paths};
 use crate::prompt;
 use gjc_core::{Message, UserContent, UserContentBlock, UserMessage};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// 현재 세션 파일 버전.
 pub const CURRENT_SESSION_VERSION: u64 = 5;
+/// Maximum transcript size loaded eagerly into memory (128 MiB).
+pub const EAGER_RESUME_TRANSCRIPT_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum transcript size admitted by bounded read-only snapshots (2 GiB + 1 MiB).
+pub const BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024 + 1024 * 1024;
 const HEADER_MAX_BYTES: u64 = 64 * 1024;
 const COMPACTION_SUMMARY_TEMPLATE: &str = include_str!("../prompts/compaction-summary-context.md");
 const BRANCH_SUMMARY_TEMPLATE: &str = include_str!("../prompts/branch-summary-context.md");
@@ -41,6 +53,151 @@ pub enum SessionError {
     Io(#[from] io::Error),
     #[error("{0}")]
     Invalid(String),
+    #[error("read_only_snapshot")]
+    ReadOnlySnapshot,
+    #[error("Session transcript exceeds maximum supported size ({size} bytes)")]
+    TranscriptOversized { size: u64 },
+    #[error("Bounded read-only open unsupported ({size} bytes): {reason}")]
+    BoundedOpenUnsupported { size: u64, reason: String },
+    #[error("Session transcript was replaced or truncated after the read-only snapshot opened")]
+    SnapshotSourceChanged,
+    #[error(transparent)]
+    Held(#[from] SessionHeldError),
+    #[error(transparent)]
+    Ownership(#[from] SessionOwnershipError),
+    #[error(transparent)]
+    IdentityMismatch(#[from] ManagedAppendIdentityMismatchError),
+    #[error(transparent)]
+    CommittedUncertain(#[from] ManagedCommittedMutationError),
+    #[error("transcript_busy")]
+    TranscriptBusy,
+}
+
+impl SessionError {
+    /// Operator-safe explanation when this error carries one.
+    pub fn operator_message(&self) -> Option<&str> {
+        match self {
+            Self::Held(e) => e.operator_message(),
+            Self::Ownership(e) => e.operator_message(),
+            Self::IdentityMismatch(e) => e.operator_message(),
+            _ => None,
+        }
+    }
+
+    /// Retryable bounded transcript lock wait refusal (never latches).
+    pub fn is_transcript_busy(&self) -> bool {
+        matches!(self, Self::TranscriptBusy)
+    }
+}
+
+impl From<ManagedWriteError> for SessionError {
+    fn from(err: ManagedWriteError) -> Self {
+        match err {
+            ManagedWriteError::IdentityMismatch(e) => Self::IdentityMismatch(e),
+            ManagedWriteError::TranscriptBusy => Self::TranscriptBusy,
+            ManagedWriteError::CommittedUncertain(e) => Self::CommittedUncertain(e),
+            ManagedWriteError::PreWriteRefusal { code, detail } => {
+                if code == "transcript_busy" || code == "destination_busy" {
+                    Self::TranscriptBusy
+                } else {
+                    Self::Invalid(format!("{code}: {detail}"))
+                }
+            }
+            ManagedWriteError::Io(e) => Self::Io(e),
+        }
+    }
+}
+
+/// Event emitted after `/clear`, SDK/remote `context.clear`, or `ctx.clearContext()`.
+///
+/// Mirrors upstream `SessionContextClearEvent` (`type: "session_context_clear"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextClearEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub session_id: String,
+}
+
+impl SessionContextClearEvent {
+    pub const TYPE: &'static str = "session_context_clear";
+
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self { event_type: Self::TYPE.to_string(), session_id: session_id.into() }
+    }
+}
+
+/// Follow-up message bound to the prompt run (`run_id`) that queued it.
+///
+/// When the run ends, aborts, or context is cleared, follow-ups from stale runs
+/// are discarded rather than firing across run boundaries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunBoundFollowUp {
+    pub run_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Value>,
+    pub queued_at_ms: u64,
+}
+
+/// Queue of prompt-run-bound follow-ups.
+#[derive(Debug, Default, Clone)]
+pub struct RunBoundFollowUpQueue {
+    items: VecDeque<RunBoundFollowUp>,
+}
+
+impl RunBoundFollowUpQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, item: RunBoundFollowUp) {
+        self.items.push_back(item);
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Pop the next follow-up belonging to `run_id`, dropping any leading stale items from other runs.
+    pub fn pop_for_run(&mut self, run_id: &str) -> Option<RunBoundFollowUp> {
+        while let Some(front) = self.items.front() {
+            if front.run_id == run_id {
+                return self.items.pop_front();
+            }
+            self.items.pop_front();
+        }
+        None
+    }
+
+    /// Drop all follow-ups bound to `run_id`.
+    pub fn discard_run(&mut self, run_id: &str) -> usize {
+        let before = self.items.len();
+        self.items.retain(|item| item.run_id != run_id);
+        before - self.items.len()
+    }
+
+    /// Drop all queued follow-ups (e.g. on context clear / session switch).
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// Extract persisted `credentialId` (SQLite row id, #8100) from an assistant message entry.
+pub fn entry_assistant_credential_id(entry: &SessionEntry) -> Option<i64> {
+    if entry.kind != "message" {
+        return None;
+    }
+    let msg = entry.raw.get("message")?;
+    if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    msg.get("credentialId").and_then(Value::as_i64)
 }
 
 pub type Result<T> = std::result::Result<T, SessionError>;
@@ -352,9 +509,33 @@ fn open_append(file: &Path) -> io::Result<File> {
     opts.open(file)
 }
 
-fn fsync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
+/// Validated source identity for a bounded read-only snapshot (>128 MiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotScanIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+}
+
+#[derive(Debug, Clone)]
+enum LatchedPersistFailure {
+    IdentityMismatch(ManagedAppendIdentityMismatchError),
+    Other(String),
+}
+
+impl LatchedPersistFailure {
+    fn to_session_error(&self) -> SessionError {
+        match self {
+            Self::IdentityMismatch(e) => SessionError::IdentityMismatch(e.clone()),
+            Self::Other(msg) => SessionError::Invalid(msg.clone()),
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::IdentityMismatch(e) => e.operator_message_text(),
+            Self::Other(msg) => msg.as_str(),
+        }
     }
 }
 
@@ -384,11 +565,28 @@ pub struct SessionManager {
     memory: bool,
     /// 임시 세션의 산출물 폴더(원본 `#ensureEphemeralArtifactManager`의 `<tmp>/gjc-session-artifacts-XXXXXX`). 첫 산출물을 쓸 때 생기고 세션을 버릴 때 지운다.
     ephemeral_artifacts: Option<PathBuf>,
+    /// Set only by [`SessionManager::open_read_only_snapshot`]: refuses every mutation with `read_only_snapshot`.
+    read_only_snapshot: bool,
+    /// Validated source `(dev, ino, size)` for a bounded (>128 MiB) read-only snapshot.
+    snapshot_scan_identity: Option<SnapshotScanIdentity>,
+    /// Private temp cache directory for a bounded read-only snapshot (never beside the source; cleaned on Drop).
+    snapshot_sidecar_dir: Option<PathBuf>,
+    /// Compare-and-append / compare-and-replace expected file identity on disk.
+    expected_identity: Option<ManagedFileIdentity>,
+    /// Latched persistence failure rethrown before every subsequent write (retryable `TranscriptBusy` never latches).
+    latched_failure: Option<LatchedPersistFailure>,
+    /// Monotonic counter bumped whenever the active branch changes other than by appending a child of the leaf.
+    branch_generation: u64,
+    /// Single-owner claim-set tracking for this manager (defaults to `exempt`).
+    claim_set: SessionClaimSet,
 }
 
 impl Drop for SessionManager {
     fn drop(&mut self) {
         if let Some(dir) = &self.ephemeral_artifacts {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        if let Some(dir) = &self.snapshot_sidecar_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -517,6 +715,64 @@ impl SessionManager {
         Ok(fork)
     }
 
+    /// Exact-entry fork (`forkAtEntry`): creates a new managed session in `cwd` containing
+    /// the ancestor branch up to and including `entry_id`, preserving title/titleSource and
+    /// applicable labels on that branch.
+    pub fn fork_at_entry(paths: &Paths, cwd: &Path, source: &SessionManager, entry_id: &str) -> Result<SessionManager> {
+        Self::fork_at_entry_inner(paths.session_dir(cwd), cwd, Some(paths::canonical_cwd(cwd)), source, entry_id)
+    }
+
+    /// Exact-entry fork into an explicit directory.
+    pub fn fork_at_entry_in(dir: &Path, cwd: &Path, source: &SessionManager, entry_id: &str) -> Result<SessionManager> {
+        Self::fork_at_entry_inner(dir.to_path_buf(), cwd, None, source, entry_id)
+    }
+
+    fn fork_at_entry_inner(
+        dir: PathBuf,
+        cwd: &Path,
+        binding_cwd: Option<String>,
+        source: &SessionManager,
+        entry_id: &str,
+    ) -> Result<SessionManager> {
+        if !source.index.contains_key(entry_id) {
+            return Err(invalid(format!("Entry {entry_id} not found")));
+        }
+        let branch = source.get_branch(Some(entry_id));
+        if branch.is_empty() {
+            return Err(invalid(format!("Entry {entry_id} not found")));
+        }
+        let mut fork = Self::new_inner(dir, cwd, None, binding_cwd, Some(source.session_id()));
+        if let Some(header) = fork.header.as_object_mut() {
+            for key in ["title", "titleSource"] {
+                if let Some(value) = source.header.get(key) {
+                    header.insert(key.into(), value.clone());
+                }
+            }
+        }
+        let mut labels: Vec<(String, Option<String>)> = Vec::new();
+        for e in &source.entries {
+            if e.kind != "label" {
+                continue;
+            }
+            let Some(target) = e.field("targetId").and_then(Value::as_str) else { continue };
+            let label = e.field("label").and_then(Value::as_str).filter(|l| !l.is_empty()).map(str::to_string);
+            match labels.iter_mut().find(|(t, _)| t == target) {
+                Some(slot) => slot.1 = label,
+                None => labels.push((target.to_string(), label)),
+            }
+        }
+        for e in branch.iter().filter(|e| e.kind != "label") {
+            fork.push_entry((*e).clone());
+        }
+        for (target, label) in labels {
+            if let (Some(label), true) = (label, fork.index.contains_key(&target)) {
+                fork.append_label(&target, Some(&label))?;
+            }
+        }
+        fork.write_initial()?;
+        Ok(fork)
+    }
+
     /// 새 세션 id(UUID v7). 세션 파일을 쓰지 않는 실행(`--no-session`)도 원본처럼 id를 하나 갖는다.
     /// 프로바이더 요청의 세션 표시(`metadata.user_id`, `prompt_cache_key`, `session_id` 헤더)에 쓰인다.
     pub fn new_session_id() -> String {
@@ -553,11 +809,19 @@ impl SessionManager {
             needs_full_rewrite: false,
             memory: false,
             ephemeral_artifacts: None,
+            read_only_snapshot: false,
+            snapshot_scan_identity: None,
+            snapshot_sidecar_dir: None,
+            expected_identity: None,
+            latched_failure: None,
+            branch_generation: 0,
+            claim_set: SessionClaimSet::exempt(),
         }
     }
 
     /// 기존 세션 파일을 연다. 손상된 줄은 건너뛴다.
     pub fn open(file: &Path) -> Result<SessionManager> {
+        let expected_identity = capture_managed_identity(file, false).ok();
         let bytes = fs::read(file)?;
         let parsed = parse_session_bytes(&bytes)?;
         let mut index = HashMap::with_capacity(parsed.entries.len());
@@ -581,7 +845,326 @@ impl SessionManager {
             needs_full_rewrite: parsed.migrated,
             memory: false,
             ephemeral_artifacts: None,
+            read_only_snapshot: false,
+            snapshot_scan_identity: None,
+            snapshot_sidecar_dir: None,
+            expected_identity,
+            latched_failure: None,
+            branch_generation: 0,
+            claim_set: SessionClaimSet::exempt(),
         })
+    }
+
+    /// Open a read-only snapshot for export/inspection without acquiring ownership claims
+    /// or creating sidecars beside the source transcript.
+    ///
+    /// - Transcripts `<= 128 MiB` load eagerly into memory.
+    /// - Transcripts `> 128 MiB` and `<= 2 GiB + 1 MiB` open in bounded streaming mode
+    ///   with a private temporary cache directory (cleaned on `Drop`) and export via
+    ///   [`Self::visit_entries_for_export`].
+    /// - Transcripts `> 2 GiB + 1 MiB` fail with [`SessionError::TranscriptOversized`].
+    /// - Every mutating method fails with [`SessionError::ReadOnlySnapshot`].
+    pub fn open_read_only_snapshot(file: &Path) -> Result<SessionManager> {
+        Self::open_read_only_snapshot_with_eager_cap(file, EAGER_RESUME_TRANSCRIPT_MAX_BYTES)
+    }
+
+    /// Same as [`Self::open_read_only_snapshot`] with an explicit eager-load ceiling
+    /// (allows deterministic tests of the bounded streaming path without multi-hundred-MiB fixtures).
+    pub fn open_read_only_snapshot_with_eager_cap(file: &Path, eager_cap: u64) -> Result<SessionManager> {
+        let canonical = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        let pre_id = capture_managed_identity(&canonical, false)?;
+        let size = pre_id.size;
+        if size > BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES {
+            return Err(SessionError::TranscriptOversized { size });
+        }
+        if size > eager_cap {
+            return Self::open_bounded_read_only_snapshot(&canonical, pre_id);
+        }
+        let mut mgr = Self::open(&canonical)?;
+        mgr.needs_full_rewrite = false;
+        mgr.read_only_snapshot = true;
+        mgr.claim_set = SessionClaimSet::exempt();
+        Ok(mgr)
+    }
+
+    fn open_bounded_read_only_snapshot(file: &Path, pre_id: ManagedFileIdentity) -> Result<SessionManager> {
+        let mut header = read_header_line(file)
+            .ok_or_else(|| invalid("Could not open session: invalid header"))?;
+        let version = header.get("version");
+        if let Some(v) = version {
+            match v.as_u64() {
+                Some(n) if n <= CURRENT_SESSION_VERSION => {}
+                _ => return Err(invalid(format!("Unsupported session version: {}", display_json(v)))),
+            }
+        }
+        let overlay = list_header_overlay(file, &header);
+        if let Some(obj) = header.as_object_mut() {
+            if let Some(cwd) = overlay.cwd {
+                obj.insert("cwd".into(), json!(cwd));
+            }
+            if let Some(title) = overlay.title {
+                obj.insert("title".into(), json!(title));
+            }
+            if let Some(starred) = overlay.starred {
+                obj.insert("starred".into(), json!(starred));
+            }
+        }
+
+        // Private temp cache directory (never created beside the source transcript).
+        let cache_dir = std::env::temp_dir().join(format!(
+            "gjc-snapshot-cache-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        create_private_dir(&cache_dir)?;
+
+        let post_id = match capture_managed_identity(file, false) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&cache_dir);
+                return Err(e.into());
+            }
+        };
+        if post_id.dev != pre_id.dev || post_id.ino != pre_id.ino || post_id.size < pre_id.size {
+            let _ = fs::remove_dir_all(&cache_dir);
+            return Err(SessionError::BoundedOpenUnsupported {
+                size: pre_id.size,
+                reason: "bounded_first_open_descriptor_changed".to_string(),
+            });
+        }
+
+        Ok(Self {
+            file: file.to_path_buf(),
+            header,
+            entries: Vec::new(),
+            index: HashMap::new(),
+            leaf: None,
+            flushed: true,
+            writer: None,
+            needs_leading_newline: false,
+            skipped: 0,
+            binding_cwd: None,
+            mirror: None,
+            blobs_dir: None,
+            needs_full_rewrite: false,
+            memory: false,
+            ephemeral_artifacts: None,
+            read_only_snapshot: true,
+            snapshot_scan_identity: Some(SnapshotScanIdentity {
+                dev: pre_id.dev,
+                ino: pre_id.ino,
+                size: pre_id.size,
+            }),
+            snapshot_sidecar_dir: Some(cache_dir),
+            expected_identity: Some(post_id),
+            latched_failure: None,
+            branch_generation: 0,
+            claim_set: SessionClaimSet::exempt(),
+        })
+    }
+
+    /// True for a manager created by [`Self::open_read_only_snapshot`].
+    pub fn is_read_only_snapshot(&self) -> bool {
+        self.read_only_snapshot
+    }
+
+    /// True for a bounded (>128 MiB) read-only snapshot that streams its source lazily on export.
+    pub fn is_bounded_read_only_snapshot(&self) -> bool {
+        self.read_only_snapshot && self.snapshot_scan_identity.is_some()
+    }
+
+    /// Visit entries for export (streaming bounded snapshots without hydrating full history in RAM).
+    ///
+    /// For bounded snapshots, verifies source `(dev, ino, size >= validated_size)` before and
+    /// after scanning and stops strictly at `validated_size`; throws [`SessionError::SnapshotSourceChanged`]
+    /// if the source transcript was replaced or truncated.
+    pub fn visit_entries_for_export<F>(&self, mut visitor: F) -> Result<()>
+    where
+        F: FnMut(&SessionEntry),
+    {
+        if let Some(scan_id) = self.snapshot_scan_identity {
+            self.assert_snapshot_source_retained(scan_id)?;
+            let f = File::open(&self.file)?;
+            let mut limited = BufReader::new(f.take(scan_id.size));
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let n = limited.read_until(b'\n', &mut line)?;
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim_ascii();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(rec) = serde_json::from_slice::<Value>(trimmed) else { continue };
+                let Some(ty) = rec.get("type").and_then(Value::as_str) else { continue };
+                if matches!(ty, "session" | "header_patch" | "entry_patch") {
+                    continue;
+                }
+                let Some(id) = rec.get("id").and_then(Value::as_str) else { continue };
+                let parent_id = rec.get("parentId").and_then(Value::as_str).map(str::to_string);
+                let entry = SessionEntry {
+                    id: id.to_string(),
+                    parent_id,
+                    kind: ty.to_string(),
+                    raw: std::sync::Arc::new(rec),
+                };
+                visitor(&entry);
+            }
+            self.assert_snapshot_source_retained(scan_id)?;
+            return Ok(());
+        }
+
+        for entry in &self.entries {
+            visitor(entry);
+        }
+        Ok(())
+    }
+
+    fn assert_snapshot_source_retained(&self, expected: SnapshotScanIdentity) -> Result<()> {
+        let current = capture_managed_identity(&self.file, false)
+            .map_err(|_| SessionError::SnapshotSourceChanged)?;
+        if current.dev != expected.dev || current.ino != expected.ino || current.size < expected.size {
+            return Err(SessionError::SnapshotSourceChanged);
+        }
+        Ok(())
+    }
+
+    fn assert_writable(&self) -> Result<()> {
+        if self.read_only_snapshot {
+            return Err(SessionError::ReadOnlySnapshot);
+        }
+        Ok(())
+    }
+
+    /// Monotonic counter incremented on branch switches, resets, and context clears (not ordinary child appends).
+    pub fn branch_generation(&self) -> u64 {
+        self.branch_generation
+    }
+
+    /// Explicitly bump [`Self::branch_generation`] before an upcoming branch/session transition.
+    pub fn invalidate_branch_generation(&mut self) {
+        self.branch_generation = self.branch_generation.saturating_add(1);
+    }
+
+    /// Latched persistence error message if a non-retryable write error stopped saving.
+    pub fn latched_persistence_failure(&self) -> Option<&str> {
+        self.latched_failure.as_ref().map(LatchedPersistFailure::message)
+    }
+
+    /// Current expected on-disk identity of the transcript file (when persisted).
+    pub fn expected_identity(&self) -> Option<&ManagedFileIdentity> {
+        self.expected_identity.as_ref()
+    }
+
+    /// Attach a [`ResolvedSessionOwnership`] policy to this manager's [`SessionClaimSet`].
+    pub fn set_ownership(&mut self, ownership: ResolvedSessionOwnership) {
+        self.claim_set = SessionClaimSet::new(ownership, None);
+    }
+
+    pub fn claim_set(&self) -> &SessionClaimSet {
+        &self.claim_set
+    }
+
+    pub fn claim_set_mut(&mut self) -> &mut SessionClaimSet {
+        &mut self.claim_set
+    }
+
+    /// Drop (delete) a session file and its companion artifacts directory under a scoped
+    /// ownership claim so a session held by another process is never touched.
+    pub async fn drop_session_claimed(
+        &mut self,
+        ownership: &ResolvedSessionOwnership,
+        session_path: &Path,
+    ) -> Result<()> {
+        self.assert_writable()?;
+        let header = match read_header_line(session_path) {
+            Some(h) => h,
+            None => {
+                if !session_path.exists() {
+                    return Ok(());
+                }
+                return Err(invalid("Session header missing or unreadable"));
+            }
+        };
+        let session_id = header
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("Session header missing id"))?
+            .to_string();
+        let target = session_path.to_path_buf();
+        let is_self = fs::canonicalize(&self.file).ok() == fs::canonicalize(&target).ok()
+            || self.file == target;
+        let result = with_scoped_session_claim(*ownership, &session_id, "delete", || async {
+            if is_self {
+                self.writer = None;
+                self.flushed = false;
+                self.expected_identity = None;
+            }
+            match fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(SessionError::Io(e)),
+            }
+            let s = target.to_string_lossy();
+            let artifacts = PathBuf::from(s.strip_suffix(".jsonl").unwrap_or(&s).to_string());
+            if artifacts.is_dir() {
+                let _ = fs::remove_dir_all(&artifacts);
+            }
+            Ok(())
+        })
+        .await;
+        match result {
+            Ok(inner) => inner,
+            Err(e) => Err(match e.cause {
+                crate::claim_set::ClaimRefusalError::Held(h) => SessionError::Held(h),
+                crate::claim_set::ClaimRefusalError::Ownership(o) => SessionError::Ownership(o),
+            }),
+        }
+    }
+
+    /// Append a `context_clear` root marker (`parentId: null`) starting a fresh active branch
+    /// without changing the session ID or deleting prior history.
+    ///
+    /// Preserves any `modelProfileOwnership` custom marker present on the active branch,
+    /// bumps [`Self::branch_generation`], and rolls back cleanly on pre-write refusal.
+    pub fn append_context_clear_entry(&mut self, data: Option<Value>) -> Result<String> {
+        self.assert_writable()?;
+        let ownership_marker = self
+            .get_branch(None)
+            .into_iter()
+            .rev()
+            .find(|e| {
+                e.kind == "custom"
+                    && e.field("customType").and_then(Value::as_str) == Some("modelProfileOwnership")
+            })
+            .and_then(|e| e.field("data").cloned());
+
+        let prev_leaf = self.leaf.clone();
+        let prev_gen = self.branch_generation;
+        self.leaf = None;
+        self.branch_generation = self.branch_generation.saturating_add(1);
+
+        let mut fields = vec![("customType", json!("context_clear"))];
+        if let Some(d) = data {
+            fields.push(("data", d));
+        }
+        let id = match self.append_raw_entry("custom", fields) {
+            Ok(id) => id,
+            Err(e) => {
+                // Only roll back leaf & branch_generation if the entry itself did not land.
+                if self.leaf.is_none() {
+                    self.leaf = prev_leaf;
+                    self.branch_generation = prev_gen;
+                }
+                return Err(e);
+            }
+        };
+        if let Some(marker) = ownership_marker {
+            let _ = self.append_custom("modelProfileOwnership", Some(marker))?;
+        }
+        Ok(id)
     }
 
     /// 블롭 폴더를 정한다: 앞으로 적는 큰 이미지는 이 폴더로 옮겨 적고, 이미 읽은 엔트리의 블롭 참조는 base64로 되살린다.
@@ -662,8 +1245,12 @@ impl SessionManager {
 
     /// leaf 포인터만 옮긴다(파일은 바뀌지 않는다).
     pub fn branch(&mut self, id: &str) -> Result<()> {
+        self.assert_writable()?;
         if !self.index.contains_key(id) {
             return Err(invalid(format!("Entry {id} not found")));
+        }
+        if self.leaf.as_deref() != Some(id) {
+            self.branch_generation = self.branch_generation.saturating_add(1);
         }
         self.leaf = Some(id.to_string());
         Ok(())
@@ -671,6 +1258,12 @@ impl SessionManager {
 
     /// leaf를 비운다. 다음 append는 루트의 자식이 된다.
     pub fn reset_leaf(&mut self) {
+        if self.read_only_snapshot {
+            return;
+        }
+        if self.leaf.is_some() {
+            self.branch_generation = self.branch_generation.saturating_add(1);
+        }
         self.leaf = None;
     }
 
@@ -687,10 +1280,59 @@ impl SessionManager {
         uuid::Uuid::now_v7().simple().to_string()
     }
 
+    fn check_write_preconditions(&self) -> Result<()> {
+        self.assert_writable()?;
+        if let Some(latched) = &self.latched_failure {
+            return Err(latched.to_session_error());
+        }
+        if !self.memory {
+            let sid = self.session_id();
+            self.claim_set
+                .check_write("session.write", Some(sid))
+                .map_err(|e| match e {
+                    crate::claim_set::WriteCheckError::Refused(
+                        crate::claim_set::ClaimRefusalError::Held(h),
+                    ) => SessionError::Held(h),
+                    crate::claim_set::WriteCheckError::Refused(
+                        crate::claim_set::ClaimRefusalError::Ownership(o),
+                    ) => SessionError::Ownership(o),
+                    crate::claim_set::WriteCheckError::StrictWithoutClaim(w) => {
+                        invalid(w.to_string())
+                    }
+                })?;
+        }
+        Ok(())
+    }
+
+    fn latch_if_needed(&mut self, err: &SessionError) {
+        if err.is_transcript_busy() || matches!(err, SessionError::ReadOnlySnapshot) {
+            return;
+        }
+        if self.latched_failure.is_none() {
+            self.latched_failure = Some(match err {
+                SessionError::IdentityMismatch(e) => LatchedPersistFailure::IdentityMismatch(e.clone()),
+                other => LatchedPersistFailure::Other(other.to_string()),
+            });
+        }
+    }
+
+    fn rollback_pushed_entry(&mut self, id: &str, prev_leaf: Option<String>, prev_mirror_len: Option<usize>) {
+        self.entries.pop();
+        self.index.remove(id);
+        self.leaf = prev_leaf;
+        if let (Some(mirror), Some(len)) = (&self.mirror, prev_mirror_len) {
+            mirror
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .truncate(len);
+        }
+    }
+
     /// 임의 종류의 엔트리를 현재 leaf의 자식으로 추가한다. 새 엔트리 id를 돌려준다.
     /// `fields`는 `type/id/parentId/timestamp` 뒤에 이 순서로 붙는다. 단 `custom`·`custom_message`는 원본 객체 리터럴처럼
     /// `type` 바로 뒤에 붙고 `id/parentId/timestamp`가 맨 끝에 온다(`appendCustomEntry`·`appendCustomMessageEntry`).
     pub fn append_raw_entry(&mut self, kind: &str, fields: Vec<(&str, Value)>) -> Result<String> {
+        self.check_write_preconditions()?;
         let id = self.new_entry_id();
         let payload_first = matches!(kind, "custom" | "custom_message");
         let mut obj = Map::new();
@@ -717,18 +1359,38 @@ impl SessionManager {
             kind: kind.to_string(),
             raw: std::sync::Arc::new(raw),
         };
+        let prev_leaf = self.leaf.clone();
+        let prev_mirror_len = self
+            .mirror
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
         if self.flushed && self.needs_full_rewrite {
             // 옛 버전에서 옮긴 파일: 새 엔트리를 더한 전체를 다시 쓴다.
             self.push_entry(entry);
-            self.write_initial()?;
+            if let Err(e) = self.write_initial() {
+                if !matches!(e, SessionError::CommittedUncertain(_)) {
+                    self.rollback_pushed_entry(&id, prev_leaf, prev_mirror_len);
+                }
+                self.latch_if_needed(&e);
+                return Err(e);
+            }
             self.needs_full_rewrite = false;
         } else if self.flushed {
-            self.write_line(&entry.raw)?;
+            if let Err(e) = self.write_line(&entry.raw) {
+                self.latch_if_needed(&e);
+                return Err(e);
+            }
             self.push_entry(entry);
         } else {
             self.push_entry(entry);
             if triggers_persist {
-                self.write_initial()?;
+                if let Err(e) = self.write_initial() {
+                    if !matches!(e, SessionError::CommittedUncertain(_)) {
+                        self.rollback_pushed_entry(&id, prev_leaf, prev_mirror_len);
+                    }
+                    self.latch_if_needed(&e);
+                    return Err(e);
+                }
             }
         }
         Ok(id)
@@ -750,8 +1412,8 @@ impl SessionManager {
     }
 
     fn write_line(&mut self, record: &Value) -> Result<()> {
-        if self.writer.is_none() {
-            self.writer = Some(open_append(&self.file)?);
+        if self.memory {
+            return Ok(());
         }
         let mut buf = Vec::with_capacity(256);
         if self.needs_leading_newline {
@@ -760,8 +1422,19 @@ impl SessionManager {
         let persisted = crate::persist::persisted_record(record, self.blobs_dir.as_deref());
         serde_json::to_writer(&mut buf, persisted.as_ref().unwrap_or(record)).map_err(|e| invalid(e.to_string()))?;
         buf.push(b'\n');
-        if let Some(w) = self.writer.as_mut() {
-            w.write_all(&buf)?;
+        if let Some(expected) = self.expected_identity.clone() {
+            // Drop any cached open writer before fenced append so Linux flock + post-write stat observe a clean state.
+            self.writer = None;
+            let next_id = append_managed_checked(&self.file, &expected, &buf)?;
+            self.expected_identity = Some(next_id);
+        } else {
+            if self.writer.is_none() {
+                self.writer = Some(open_append(&self.file)?);
+            }
+            if let Some(w) = self.writer.as_mut() {
+                w.write_all(&buf)?;
+            }
+            self.expected_identity = capture_managed_identity(&self.file, false).ok();
         }
         self.needs_leading_newline = false;
         Ok(())
@@ -769,6 +1442,7 @@ impl SessionManager {
 
     /// 최초 기록: 임시 파일에 전체를 쓰고 fsync → 원자적 rename → 디렉터리 fsync.
     fn write_initial(&mut self) -> Result<()> {
+        self.assert_writable()?;
         if self.memory {
             return Ok(());
         }
@@ -793,26 +1467,18 @@ impl SessionManager {
             serde_json::to_writer(&mut buf, persisted.as_ref().unwrap_or(&e.raw)).map_err(|e| invalid(e.to_string()))?;
             buf.push(b'\n');
         }
-        let name = self.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-        {
-            let mut f = private_file_options().write(true).create_new(true).open(&tmp)?;
-            f.write_all(&buf)?;
-            f.sync_all()?;
-        }
-        if let Err(e) = fs::rename(&tmp, &self.file) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        fsync_dir(&dir);
+        let expected = if self.flushed { self.expected_identity.clone() } else { None };
+        let next_id = replace_managed_checked(&self.file, expected.as_ref(), &buf, false)?;
         self.flushed = true;
         self.needs_leading_newline = false;
-        self.writer = Some(open_append(&self.file)?);
+        self.expected_identity = Some(next_id);
+        self.writer = None;
         Ok(())
     }
 
     /// 디스크에 내린다. 새 세션이면 파일을 만들고, 이미 있으면 `fsync`한다.
     pub fn flush(&mut self) -> Result<()> {
+        self.assert_writable()?;
         if !self.flushed {
             return self.write_initial();
         }
@@ -824,6 +1490,7 @@ impl SessionManager {
 
     /// 원본 `SessionManager.flush()`: 이미 디스크에 있으면 `fsync`하고, 아직 없는 세션(첫 어시스턴트 메시지 전)은 파일을 만들지 않는다.
     pub fn flush_persisted(&mut self) -> Result<()> {
+        self.assert_writable()?;
         if self.flushed { self.flush() } else { Ok(()) }
     }
 
@@ -832,12 +1499,14 @@ impl SessionManager {
     /// 디스크에 아직 없는 세션(첫 assistant 메시지 전)은 헤더와 파일 경로만 바꾼다(원본의 마지막 `else` 가지).
     /// `new_cwd`는 이미 정규화한 경로여야 한다. 실패하면 옮기기 전 상태로 되돌린다.
     pub fn move_to(&mut self, paths: &Paths, new_cwd: &Path) -> Result<()> {
+        self.assert_writable()?;
         let name = self.file.file_name().map(|n| n.to_os_string()).ok_or_else(|| invalid("세션 파일 이름이 없습니다"))?;
         let new_file = paths.session_dir(new_cwd).join(name);
         let old_file = std::mem::replace(&mut self.file, new_file.clone());
         let old_artifacts = PathBuf::from(old_file.to_string_lossy().strip_suffix(".jsonl").unwrap_or(&old_file.to_string_lossy()).to_string());
         let old_header = self.header.clone();
         let old_binding = self.binding_cwd.replace(paths::canonical_cwd(new_cwd));
+        let old_identity = self.expected_identity.clone();
         if let Some(h) = self.header.as_object_mut() {
             h.insert("cwd".into(), json!(new_cwd.to_string_lossy()));
         }
@@ -845,10 +1514,14 @@ impl SessionManager {
             return Ok(());
         }
         self.writer = None;
+        if new_file != old_file {
+            self.expected_identity = None;
+        }
         if let Err(e) = self.write_initial() {
             self.file = old_file;
             self.header = old_header;
             self.binding_cwd = old_binding;
+            self.expected_identity = old_identity;
             self.writer = open_append(&self.file).ok();
             return Err(e);
         }
@@ -908,6 +1581,7 @@ impl SessionManager {
     /// 압축으로 요약된 구간(첫 엔트리부터 `first_kept_entry_id` 앞까지)의 큰 본문을 블롭 저장소로 옮기고 세션 파일을 다시 쓴다
     /// (원본 `evictCompactedContent`와 `rewriteEntries`). 덜어 낸 엔트리 수를 돌려준다. 디스크에 아직 없는 세션은 하지 않는다.
     pub fn evict_compacted_content(&mut self, first_kept_entry_id: &str, compaction_entry_id: &str, blobs_dir: &Path) -> Result<usize> {
+        self.assert_writable()?;
         if !self.index.contains_key(first_kept_entry_id) {
             return Err(invalid(format!("Entry {first_kept_entry_id} not found")));
         }
@@ -973,6 +1647,7 @@ impl SessionManager {
 /// 디스크에 아직 없는 세션은 메모리 속 엔트리만 바꾼다. 파일 다시 쓰기가 실패하면 원래 `raw`로 되돌린다.
 /// 바뀐 엔트리 수를 돌려준다.
 pub fn apply_entry_updates(&mut self, updates: &[SessionEntry]) -> Result<usize> {
+    self.assert_writable()?;
     let mut replaced: Vec<(usize, std::sync::Arc<Value>)> = Vec::new();
     for updated in updates {
         let Some(&at) = self.index.get(&updated.id) else { continue };
@@ -1047,33 +1722,57 @@ pub fn apply_entry_updates(&mut self, updates: &[SessionEntry]) -> Result<usize>
         self.append_raw_entry("branch_summary", fields)
     }
 
-    /// 제목 설정. 디스크에 있으면 `header_patch` 줄을 append한다.
+    /// 제목 설정. 디스크에 있으면 `header_patch` 줄을 append한다. 쓰기가 거절되면 헤더 필드를 원래 값으로 되돌린다.
     pub fn set_title(&mut self, title: &str, source: &str) -> Result<()> {
+        self.check_write_preconditions()?;
         let patch = json!({ "title": title, "titleSource": source });
+        let prev_title = self.header.get("title").cloned();
+        let prev_source = self.header.get("titleSource").cloned();
         if let Some(h) = self.header.as_object_mut() {
             h.insert("title".into(), json!(title));
             h.insert("titleSource".into(), json!(source));
         }
         if self.flushed {
-            // 원본 `#appendHeaderPatch`: 별 표시 패치 판(`starredPatchVersion: 1`)의 헤더면 별 표시 상태를 먼저 적는다.
-            if self.header.get("starredPatchVersion").and_then(Value::as_u64) == Some(1) {
-                let starred = self.header.get("starred").and_then(Value::as_bool) == Some(true);
-                self.write_line(&json!({ "type": "header_patch", "patch": { "starred": starred } }))?;
+            let write_res = (|| -> Result<()> {
+                // 원본 `#appendHeaderPatch`: 별 표시 패치 판(`starredPatchVersion: 1`)의 헤더면 별 표시 상태를 먼저 적는다.
+                if self.header.get("starredPatchVersion").and_then(Value::as_u64) == Some(1) {
+                    let starred = self.header.get("starred").and_then(Value::as_bool) == Some(true);
+                    self.write_line(&json!({ "type": "header_patch", "patch": { "starred": starred } }))?;
+                }
+                self.write_line(&json!({ "type": "header_patch", "patch": patch }))
+            })();
+            if let Err(e) = write_res {
+                if !matches!(e, SessionError::CommittedUncertain(_)) {
+                    if let Some(h) = self.header.as_object_mut() {
+                        match prev_title {
+                            Some(v) => { h.insert("title".into(), v); }
+                            None => { h.remove("title"); }
+                        }
+                        match prev_source {
+                            Some(v) => { h.insert("titleSource".into(), v); }
+                            None => { h.remove("titleSource"); }
+                        }
+                    }
+                }
+                self.latch_if_needed(&e);
+                return Err(e);
             }
-            self.write_line(&json!({ "type": "header_patch", "patch": patch }))?;
         }
         Ok(())
     }
 
     /// 지금 열린 세션의 별 표시(원본 `/star`·`/unstar`와 `#ensureStarPatchCapability`). 이미 그 상태면 아무것도 하지 않는다.
     /// `starredPatchVersion: 1`이 아닌 헤더는 먼저 올리고(디스크에 있으면 파일을 다시 쓴다) 패치를 붙인다.
+    /// 쓰기가 거절되면 헤더 필드를 원래 값으로 되돌린다.
     /// 돌려주는 값은 원본 `setSessionStarred`처럼 실제로 바꿨는지다.
     pub fn set_starred(&mut self, starred: bool) -> Result<bool> {
+        self.check_write_preconditions()?;
         let capable = self.header.get("starredPatchVersion").and_then(Value::as_u64) == Some(1);
         // 원본 `isSessionStarred`: 패치 판(1)인 헤더의 `starred === true`만 별이 붙은 것으로 본다.
         if (capable && self.header.get("starred").and_then(Value::as_bool) == Some(true)) == starred {
             return Ok(false);
         }
+        let prev_header = self.header.clone();
         if !capable {
             if let Some(h) = self.header.as_object_mut() {
                 h.insert("starredPatchVersion".into(), json!(1));
@@ -1081,14 +1780,32 @@ pub fn apply_entry_updates(&mut self, updates: &[SessionEntry]) -> Result<usize>
             }
             if self.flushed {
                 self.writer = None;
-                self.write_initial()?;
+                if let Err(e) = self.write_initial() {
+                    if !matches!(e, SessionError::CommittedUncertain(_)) {
+                        self.header = prev_header;
+                    }
+                    self.latch_if_needed(&e);
+                    return Err(e);
+                }
             }
         }
+        let prev_starred = self.header.get("starred").cloned();
         if let Some(h) = self.header.as_object_mut() {
             h.insert("starred".into(), json!(starred));
         }
         if self.flushed {
-            self.write_line(&json!({ "type": "header_patch", "patch": { "starred": starred } }))?;
+            if let Err(e) = self.write_line(&json!({ "type": "header_patch", "patch": { "starred": starred } })) {
+                if !matches!(e, SessionError::CommittedUncertain(_)) {
+                    if let Some(h) = self.header.as_object_mut() {
+                        match prev_starred {
+                            Some(v) => { h.insert("starred".into(), v); }
+                            None => { h.remove("starred"); }
+                        }
+                    }
+                }
+                self.latch_if_needed(&e);
+                return Err(e);
+            }
         }
         Ok(true)
     }
@@ -1142,6 +1859,7 @@ pub fn apply_entry_updates(&mut self, updates: &[SessionEntry]) -> Result<usize>
         }
 
         let (compaction, entries) = context_entries(&path, compaction_idx);
+        let kept_len = compaction.map_or(0, |(_, k)| k);
         let mut skip = 0usize;
         if let Some((comp, kept)) = compaction {
             let summary = comp.field("summary").and_then(Value::as_str).unwrap_or("");
@@ -1161,9 +1879,14 @@ pub fn apply_entry_updates(&mut self, updates: &[SessionEntry]) -> Result<usize>
                 skip = kept;
             }
         }
-        for e in entries.iter().skip(skip).copied() {
-            match entry_to_message(e) {
-                Converted::Message(m) => ctx.messages.push(m),
+        for (idx, e) in entries.iter().enumerate().skip(skip) {
+            match entry_to_message(*e) {
+                Converted::Message(mut m) => {
+                    if idx < kept_len {
+                        crate::compaction::mark_kept_turn_thinking(&mut m);
+                    }
+                    ctx.messages.push(m);
+                }
                 Converted::Skip => {}
                 Converted::Dropped => ctx.dropped_messages += 1,
             }
@@ -1560,62 +2283,132 @@ pub fn list_header_overlay(path: &Path, header: &Value) -> ListHeaderOverlay {
     list_header_overlay_in(&mut f, size, header)
 }
 
+/// Whether `needle` occurs in `head` followed directly by `tail`, without concatenating them.
+///
+/// Mirrors upstream commit `b708998c57` (`adjacentBytesInclude`), avoiding copying entire
+/// transcripts during `/resume` trailing-patch walks when chunks hold no `header_patch`.
+pub(crate) fn adjacent_bytes_include(head: &[u8], tail: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if gjc_hot::find(head, needle).is_some() || gjc_hot::find(tail, needle).is_some() {
+        return true;
+    }
+    let overlap = needle.len() - 1;
+    if overlap == 0 || head.is_empty() || tail.is_empty() {
+        return false;
+    }
+    let head_tail = &head[head.len().saturating_sub(overlap)..];
+    let tail_head = &tail[..tail.len().min(overlap)];
+    let mut seam = [0u8; 32];
+    let seam_len = head_tail.len() + tail_head.len();
+    if seam_len <= seam.len() {
+        seam[..head_tail.len()].copy_from_slice(head_tail);
+        seam[head_tail.len()..seam_len].copy_from_slice(tail_head);
+        gjc_hot::find(&seam[..seam_len], needle).is_some()
+    } else {
+        let mut owned = Vec::with_capacity(seam_len);
+        owned.extend_from_slice(head_tail);
+        owned.extend_from_slice(tail_head);
+        gjc_hot::find(&owned, needle).is_some()
+    }
+}
+
 /// [`list_header_overlay`]와 같되 이미 연 파일과 그 크기를 받는다(목록이 파일마다 다시 열고 `stat`하지 않게 한다).
 pub fn list_header_overlay_in(f: &mut File, size: u64, header: &Value) -> ListHeaderOverlay {
+    const HEADER_PATCH_MARKER: &[u8] = b"header_patch";
     let mut out = ListHeaderOverlay::default();
     let version = header.get("version").and_then(Value::as_u64).unwrap_or(1);
     let include_starred = header.get("starredPatchVersion").and_then(Value::as_u64) == Some(1);
     if !(4..=CURRENT_SESSION_VERSION).contains(&version) || size <= LIST_PREFIX_BYTES {
         return out;
     }
-    let chunk = size.min(LIST_TRAILING_PATCH_BYTES);
+    let chunk_cap = size.min(LIST_TRAILING_PATCH_BYTES) as usize;
+    let mut buf = vec![0u8; chunk_cap];
     let mut position = size;
     let mut carry: Vec<u8> = Vec::new();
     while position > 0 && (out.cwd.is_none() || out.title.is_none() || (include_starred && out.starred.is_none())) {
-        let start = position.saturating_sub(chunk);
-        let mut buf = vec![0u8; (position - start) as usize];
-        if f.seek(SeekFrom::Start(start)).and_then(|_| f.read_exact(&mut buf)).is_err() {
+        let start = position.saturating_sub(chunk_cap as u64);
+        let len = (position - start) as usize;
+        let chunk = &mut buf[..len];
+        if f.seek(SeekFrom::Start(start)).and_then(|_| f.read_exact(chunk)).is_err() {
             break;
         }
-        buf.extend_from_slice(&carry);
-        let complete: Vec<u8> = if start > 0 {
-            match buf.iter().position(|&b| b == b'\n') {
-                Some(i) => {
-                    carry = buf[..i].to_vec();
-                    buf[i + 1..].to_vec()
-                }
-                None => {
-                    carry = buf;
-                    position = start;
+        // `carry` directly follows `chunk` and never holds a newline, so the first newline
+        // of `chunk + carry` is always inside `chunk`.
+        let first_nl = if start > 0 {
+            chunk.iter().position(|&b| b == b'\n')
+        } else {
+            None
+        };
+        if start > 0 && first_nl.is_none() {
+            let mut next_carry = Vec::with_capacity(chunk.len() + carry.len());
+            next_carry.extend_from_slice(chunk);
+            next_carry.extend_from_slice(&carry);
+            carry = next_carry;
+            position = start;
+            continue;
+        }
+        // Zero-copy gate: only concatenate & parse when `header_patch` appears in chunk, carry, or across the seam.
+        if adjacent_bytes_include(chunk, &carry, HEADER_PATCH_MARKER) {
+            let after_nl = match first_nl {
+                Some(i) => &chunk[i + 1..],
+                None => chunk,
+            };
+            let mut complete = Vec::with_capacity(after_nl.len() + carry.len());
+            complete.extend_from_slice(after_nl);
+            complete.extend_from_slice(&carry);
+            for line in String::from_utf8_lossy(&complete).split('\n').rev() {
+                if !line.contains("header_patch") {
                     continue;
                 }
+                let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
+                if rec.get("type").and_then(Value::as_str) != Some("header_patch") || !valid_header_patch(&rec) {
+                    continue;
+                }
+                let patch = &rec["patch"];
+                if out.cwd.is_none() {
+                    out.cwd = patch.get("cwd").and_then(Value::as_str).map(str::to_string);
+                }
+                if out.title.is_none() {
+                    out.title = patch.get("title").and_then(Value::as_str).map(str::to_string);
+                }
+                if include_starred && out.starred.is_none() {
+                    out.starred = patch.get("starred").and_then(Value::as_bool);
+                }
             }
+        }
+        if let Some(i) = first_nl {
+            carry.clear();
+            carry.extend_from_slice(&chunk[..i]);
         } else {
             carry.clear();
-            buf
-        };
-        for line in String::from_utf8_lossy(&complete).split('\n').rev() {
-            if !line.contains("header_patch") {
-                continue;
-            }
-            let Ok(rec) = serde_json::from_str::<Value>(line) else { continue };
-            if rec.get("type").and_then(Value::as_str) != Some("header_patch") || !valid_header_patch(&rec) {
-                continue;
-            }
-            let patch = &rec["patch"];
-            if out.cwd.is_none() {
-                out.cwd = patch.get("cwd").and_then(Value::as_str).map(str::to_string);
-            }
-            if out.title.is_none() {
-                out.title = patch.get("title").and_then(Value::as_str).map(str::to_string);
-            }
-            if include_starred && out.starred.is_none() {
-                out.starred = patch.get("starred").and_then(Value::as_bool);
-            }
         }
         position = start;
     }
     out
+}
+
+/// [`set_session_starred_on_disk`] guarded by a scoped single-owner session claim (`"star"`).
+pub async fn set_session_starred_on_disk_claimed(
+    ownership: &ResolvedSessionOwnership,
+    path: &Path,
+    session_id: &str,
+    starred: bool,
+) -> std::result::Result<(), SessionError> {
+    let target = path.to_path_buf();
+    let sid = session_id.to_string();
+    let res = with_scoped_session_claim(*ownership, session_id, "star", || async move {
+        set_session_starred_on_disk(&target, &sid, starred).map_err(SessionError::Invalid)
+    })
+    .await;
+    match res {
+        Ok(inner) => inner,
+        Err(e) => Err(match e.cause {
+            crate::claim_set::ClaimRefusalError::Held(h) => SessionError::Held(h),
+            crate::claim_set::ClaimRefusalError::Ownership(o) => SessionError::Ownership(o),
+        }),
+    }
 }
 
 /// 원본 `SessionManager.setSessionStarredForPicker`(관리형 경로 검사는 목록이 이미 거른 파일이라 생략): 디스크의 다른 세션 파일의
@@ -2375,5 +3168,149 @@ mod tests {
         assert_eq!(pick_resumable(&list, "2026-02").unwrap().id, "aaaa2222", "파일 이름 접두사");
         assert_eq!(pick_resumable(&list, "AAAA2").unwrap().id, "aaaa2222", "대소문자 무시");
         assert!(pick_resumable(&list, "zzzz").is_none());
+    }
+
+    #[test]
+    fn context_clear_starts_fresh_root_preserves_history_and_bumps_branch_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = SessionManager::create_in(dir.path(), dir.path());
+        assert_eq!(s.branch_generation(), 0);
+        let u1 = s.append_message(&Message::user_text("before")).unwrap();
+        assert_eq!(s.branch_generation(), 0, "ordinary child append does not bump branch_generation");
+        s.append_custom("modelProfileOwnership", Some(json!({"profile": "work"}))).unwrap();
+        let a1 = s.append_message(&assistant_msg("reply")).unwrap();
+        assert_eq!(s.branch_generation(), 0);
+
+        let clear_id = s.append_context_clear_entry(Some(json!({"reason": "user"}))).unwrap();
+        assert_eq!(s.branch_generation(), 1);
+        assert_eq!(s.entry(&clear_id).unwrap().parent_id, None);
+        assert_eq!(s.entry(&clear_id).unwrap().field("customType").and_then(Value::as_str), Some("context_clear"));
+        // Active branch starts after context_clear, so prior messages are no longer in LLM context.
+        assert!(s.messages().is_empty());
+        // History remains intact in entries!
+        assert!(s.entry(&u1).is_some() && s.entry(&a1).is_some());
+        // modelProfileOwnership marker was preserved onto the fresh branch!
+        let branch_custom_types: Vec<_> = s
+            .get_branch(None)
+            .into_iter()
+            .filter_map(|e| e.field("customType").and_then(Value::as_str))
+            .collect();
+        assert_eq!(branch_custom_types, vec!["context_clear", "modelProfileOwnership"]);
+    }
+
+    #[test]
+    fn read_only_snapshot_refuses_all_mutations_and_supports_bounded_streaming() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_session(dir.path(), &[HEADER, MODEL_CHANGE, THINKING, USER, ASSISTANT, HEADER_PATCH]);
+
+        // Eager snapshot
+        let mut eager = SessionManager::open_read_only_snapshot(&path).unwrap();
+        assert!(eager.is_read_only_snapshot());
+        assert!(!eager.is_bounded_read_only_snapshot());
+        assert!(matches!(eager.append_message(&Message::user_text("x")), Err(SessionError::ReadOnlySnapshot)));
+        assert!(matches!(eager.set_title("t", "user"), Err(SessionError::ReadOnlySnapshot)));
+        assert!(matches!(eager.set_starred(true), Err(SessionError::ReadOnlySnapshot)));
+        assert!(matches!(eager.flush(), Err(SessionError::ReadOnlySnapshot)));
+        assert!(matches!(eager.append_context_clear_entry(None), Err(SessionError::ReadOnlySnapshot)));
+        assert!(matches!(eager.branch("c3d4e5f6"), Err(SessionError::ReadOnlySnapshot)));
+
+        let mut eager_ids = Vec::new();
+        eager.visit_entries_for_export(|e| eager_ids.push(e.id.clone())).unwrap();
+        assert_eq!(eager_ids, vec!["a1b2c3d4", "b2c3d4e5", "c3d4e5f6", "d4e5f6a7"]);
+
+        // Bounded streaming snapshot (using small eager_cap to exercise >128MiB path)
+        let bounded = SessionManager::open_read_only_snapshot_with_eager_cap(&path, 16).unwrap();
+        assert!(bounded.is_read_only_snapshot());
+        assert!(bounded.is_bounded_read_only_snapshot());
+        let mut bounded_ids = Vec::new();
+        bounded.visit_entries_for_export(|e| bounded_ids.push(e.id.clone())).unwrap();
+        assert_eq!(bounded_ids, eager_ids);
+
+        // Replacing or truncating the source causes SnapshotSourceChanged!
+        fs::write(&path, format!("{HEADER}\n")).unwrap();
+        assert!(matches!(
+            bounded.visit_entries_for_export(|_| {}),
+            Err(SessionError::SnapshotSourceChanged)
+        ));
+    }
+
+    #[test]
+    fn external_modification_refuses_append_rolls_back_and_latches() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = write_session(dir.path(), &[HEADER, MODEL_CHANGE, USER, ASSISTANT]);
+        let mut s = SessionManager::open(&f).unwrap();
+        let before_entries = s.entries().len();
+        let before_leaf = s.leaf_id().map(str::to_string);
+        let before_title = s.title().map(str::to_string);
+
+        // External process appends behind our back.
+        let mut other = OpenOptions::new().append(true).open(&f).unwrap();
+        writeln!(other, "{THINKING}").unwrap();
+        drop(other);
+
+        let err = s.set_title("stolen", "user").unwrap_err();
+        assert!(matches!(err, SessionError::IdentityMismatch(_)));
+        assert!(err.operator_message().unwrap().contains("/resume"));
+        assert_eq!(s.title().map(str::to_string), before_title, "header title must roll back");
+        assert!(s.latched_persistence_failure().is_some());
+
+        // Subsequent append must rethrow latched failure before touching entries.
+        let err2 = s.append_message(&Message::user_text("after")).unwrap_err();
+        assert!(matches!(err2, SessionError::IdentityMismatch(_)));
+        assert_eq!(s.entries().len(), before_entries);
+        assert_eq!(s.leaf_id().map(str::to_string), before_leaf);
+    }
+
+    #[test]
+    fn list_header_overlay_finds_header_patch_split_across_64k_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk_bytes = 64 * 1024usize;
+        let marker = "header_patch";
+        for bytes_before_edge in 1..marker.len() {
+            let header = r#"{"type":"session","version":5,"id":"split","timestamp":"t","cwd":"/a","title":"orig"}"#;
+            let padding = format!(r#"{{"type":"custom","id":"p","parentId":null,"customType":"pad","data":"{}"}}"#, "p".repeat(chunk_bytes));
+            let patch = format!(r#"{{"type":"header_patch","patch":{{"title":"renamed-{bytes_before_edge}"}}}}"#);
+            let marker_from_eof = chunk_bytes + bytes_before_edge;
+            let patch_marker_idx = patch.find(marker).unwrap();
+            let patch_bytes_from_marker = patch.len() - patch_marker_idx;
+            let filler = "f".repeat(marker_from_eof - patch_bytes_from_marker - 2);
+            let content = format!("{header}\n{padding}\n{patch}\n{filler}\n");
+            assert_eq!(content.len() - content.rfind(marker).unwrap(), marker_from_eof);
+            let path = dir.path().join(format!("split-{bytes_before_edge}.jsonl"));
+            fs::write(&path, content).unwrap();
+            let overlay = list_header_overlay(&path, &serde_json::from_str(header).unwrap());
+            assert_eq!(overlay.title.as_deref(), Some(format!("renamed-{bytes_before_edge}").as_str()));
+        }
+    }
+
+    #[test]
+    fn fork_at_entry_copies_exact_branch_and_credential_id_extractor_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_agent_dir(dir.path().join(".gjc/agent"));
+        let cwd = dir.path().join("proj");
+        fs::create_dir_all(&cwd).unwrap();
+        let assistant_with_cred = r#"{"type":"message","id":"d4e5f6a7","parentId":"c3d4e5f6","timestamp":"2026-05-31T12:35:05.000Z","message":{"role":"assistant","credentialId":42,"content":[{"type":"text","text":"hi"}],"api":"anthropic-messages","provider":"anthropic","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2},"stopReason":"stop","timestamp":1}}"#;
+        let f = write_session(dir.path(), &[HEADER, MODEL_CHANGE, THINKING, USER, assistant_with_cred, LABEL]);
+        let src = SessionManager::open(&f).unwrap();
+        assert_eq!(entry_assistant_credential_id(src.entry("d4e5f6a7").unwrap()), Some(42));
+        assert_eq!(entry_assistant_credential_id(src.entry("c3d4e5f6").unwrap()), None);
+
+        let forked = SessionManager::fork_at_entry(&paths, &cwd, &src, "c3d4e5f6").unwrap();
+        assert_ne!(forked.session_id(), src.session_id());
+        assert_eq!(forked.header()["parentSession"], src.session_id());
+        assert!(forked.entry("c3d4e5f6").is_some());
+        assert!(forked.entry("d4e5f6a7").is_none(), "entries after fork point excluded");
+        // Label targeting c3d4e5f6 is preserved!
+        assert!(forked.entries().iter().any(|e| e.kind == "label" && e.field("targetId").and_then(Value::as_str) == Some("c3d4e5f6")));
+    }
+
+    #[test]
+    fn run_bound_follow_up_queue_drops_stale_runs() {
+        let mut q = RunBoundFollowUpQueue::new();
+        q.push(RunBoundFollowUp { run_id: "r1".into(), text: "old".into(), images: vec![], queued_at_ms: 1 });
+        q.push(RunBoundFollowUp { run_id: "r2".into(), text: "cur".into(), images: vec![], queued_at_ms: 2 });
+        let popped = q.pop_for_run("r2").unwrap();
+        assert_eq!(popped.text, "cur");
+        assert!(q.is_empty());
     }
 }

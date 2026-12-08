@@ -44,11 +44,11 @@ const CONDITION_GLOB_SCOPE_TOOLS: [&str; 2] = ["edit", "write"];
 fn normalize_rule_field(value: Option<&Value>) -> Option<Vec<String>> {
     match value? {
         Value::String(s) => {
-            let token = crate::hashline::js_trim(s);
+            let token = crate::js_trim(s);
             (!token.is_empty()).then(|| vec![token.to_string()])
         }
         Value::Array(items) => {
-            let tokens: Vec<String> = items.iter().filter_map(Value::as_str).map(|s| crate::hashline::js_trim(s).to_string()).filter(|s| !s.is_empty()).collect();
+            let tokens: Vec<String> = items.iter().filter_map(Value::as_str).map(|s| crate::js_trim(s).to_string()).filter(|s| !s.is_empty()).collect();
             if tokens.is_empty() { None } else { Some(dedupe(tokens)) }
         }
         _ => None,
@@ -85,7 +85,7 @@ fn split_scope_tokens(value: &str) -> Vec<String> {
             '{' => brace += 1,
             '}' => brace = brace.saturating_sub(1),
             ',' if paren == 0 && bracket == 0 && brace == 0 => {
-                let token = crate::hashline::js_trim(&current);
+                let token = crate::js_trim(&current);
                 if !token.is_empty() {
                     tokens.push(token.to_string());
                 }
@@ -98,7 +98,7 @@ fn split_scope_tokens(value: &str) -> Vec<String> {
         current.push(c);
         prev = Some(c);
     }
-    let tail = crate::hashline::js_trim(&current);
+    let tail = crate::js_trim(&current);
     if !tail.is_empty() {
         tokens.push(tail.to_string());
     }
@@ -114,7 +114,7 @@ fn normalize_scope_field(value: Option<&Value>) -> Option<Vec<String>> {
 
 /// 원본 `isLikelyFileGlob`: `*.rs`처럼 파일 글롭으로 보이는 조건 약식.
 fn is_likely_file_glob(value: &str) -> bool {
-    let token = crate::hashline::js_trim(value);
+    let token = crate::js_trim(value);
     if token.is_empty() || token.contains(['\\', '^', '$', '+', '|', '(', ')']) || !token.contains(['?', '*', '[', ']', '{', '}']) {
         return false;
     }

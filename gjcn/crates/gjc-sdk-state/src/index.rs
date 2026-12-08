@@ -44,6 +44,34 @@ const CHECKPOINT_ATTEMPTS: usize = 4;
 const PROBE_FRESHNESS_MS: u64 = 50;
 /// 조사 뒤 잠금 아래 재생까지 허용하는 시간(원본 `SESSION_INDEX_REPLAY_FRESHNESS_MS`).
 const REPLAY_FRESHNESS_MS: u64 = 2_000;
+/// 직접 세션 등록·해제 한 번에 허용하는 색인 잠금 재시도 횟수(원본 `DIRECT_SESSION_REGISTRATION_ATTEMPTS`).
+pub const DIRECT_SESSION_REGISTRATION_ATTEMPTS: usize = 3;
+
+/// 원본 `isTransientSessionIndexLockError`: 잠금 경합으로 실패해 짧은 재시도로 회복할 수 있는 오류인지.
+pub fn is_transient_session_index_lock_io(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBUSY | libc::EPERM | libc::EACCES | libc::ENOTEMPTY)
+    ) || matches!(error.kind(), std::io::ErrorKind::PermissionDenied)
+}
+
+/// 문자열로 평탄화된 오류에서 색인 잠금 경합 코드를 가린다(원본 `isTransientSessionIndexLockError`).
+pub fn is_transient_session_index_lock_error(message: &str) -> bool {
+    const CODES: [&str; 7] = [
+        "sharing_violation",
+        "access_denied",
+        "EBUSY",
+        "EPERM",
+        "EACCES",
+        "ENOTEMPTY",
+        "removal_record_busy",
+    ];
+    CODES.iter().any(|code| message.contains(code))
+        || message.contains("(os error 16)")
+        || message.contains("(os error 1)")
+        || message.contains("(os error 13)")
+        || message.contains("(os error 39)")
+}
 
 /// JS `JSON.stringify`가 정수로 찍는 값은 정수 JSON 수로 만든다(`1.0`이 아니라 `1`).
 pub fn js_integer(n: f64) -> Value {
@@ -717,6 +745,7 @@ pub struct IndexedSession {
     pub index_seq: f64,
     pub lifecycle_request_id: Option<Value>,
     pub abort_capability: Option<Value>,
+    pub close_capability: Option<Value>,
     pub host_unregistered_reason: Option<&'static str>,
     pub terminal_uncertain: bool,
     pub forced_stale_release: bool,
@@ -752,7 +781,7 @@ impl IndexedSession {
         m.insert("locator".into(), self.locator.clone());
         m.insert("endpointGeneration".into(), json!(self.endpoint_generation));
         m.insert("pid".into(), json!(self.pid));
-        for (k, v) in [("processIncarnation", &self.process_incarnation), ("endpointMtimeMs", &self.endpoint_mtime_ms), ("endpointFileId", &self.endpoint_file_id), ("lifecycleRequestId", &self.lifecycle_request_id), ("abortCapability", &self.abort_capability)] {
+        for (k, v) in [("processIncarnation", &self.process_incarnation), ("endpointMtimeMs", &self.endpoint_mtime_ms), ("endpointFileId", &self.endpoint_file_id), ("lifecycleRequestId", &self.lifecycle_request_id), ("abortCapability", &self.abort_capability), ("closeCapability", &self.close_capability)] {
             if let Some(v) = v {
                 m.insert(k.into(), v.clone());
             }
@@ -839,6 +868,7 @@ fn project_identity(state: &IdentityState<'_>, ambiguous: bool, now: f64, probed
         endpoint_file_id: non_null("endpointFileId"),
         lifecycle_request_id: non_null("lifecycleRequestId"),
         abort_capability: non_null("abortCapability"),
+        close_capability: non_null("closeCapability"),
         host_unregistered_reason: reason,
         terminal_uncertain,
         forced_stale_release: latest.get("forcedStaleRelease") == Some(&json!(true)),
@@ -866,6 +896,11 @@ pub struct Projection {
 
 /// 원본 `reduceEvents`(C5/C6): 현재 identity 행을 모두 모은 뒤 세션마다 공개 행 하나를 고른다. 권한을 가진 상태 루트가 둘 이상이면 모호(ambiguous)하다.
 pub fn reduce_events(events: &[Event], now: f64, agent_dir: &Path, probed: Option<&ProbedIncarnations>) -> Projection {
+    reduce_events_for(events, now, agent_dir, probed, None)
+}
+
+/// `session_ids`가 주어지면 그 세션들의 투영과 OS 생사 조사만 수행한다(원본 `reduceEvents(..., sessionIds)`).
+pub fn reduce_events_for(events: &[Event], now: f64, agent_dir: &Path, probed: Option<&ProbedIncarnations>, session_ids: Option<&HashSet<String>>) -> Projection {
     let agent_identity = resolve_equivalent_path(&agent_dir.to_string_lossy());
     let mut cache: HashMap<String, String> = HashMap::new();
     let mut root_identity = |root: &str| -> String { cache.entry(root.to_string()).or_insert_with(|| resolve_equivalent_path(root)).clone() };
@@ -875,6 +910,11 @@ pub fn reduce_events(events: &[Event], now: f64, agent_dir: &Path, probed: Optio
     let mut registration: HashMap<String, &Event> = HashMap::new();
     let mut ephemeral_launch: HashSet<String> = HashSet::new();
     for event in &admission.admitted {
+        if let Some(filter) = session_ids
+            && !filter.contains(&js_str(event.get("sessionId")))
+        {
+            continue;
+        }
         let identity = identity_key(event);
         if s_of(event, "type") == Some("lifecycle_terminal") && n_of(event, "endpointGeneration") == Some(0.0) && event.get("ephemeral") == Some(&json!(true)) {
             ephemeral_launch.insert(identity.clone());
@@ -1122,6 +1162,37 @@ impl SessionIndex {
         self.locked(|s| s.replay_under_lock())
     }
 
+    /// 원본 `refresh({ readStartDeadlineAt })`: 잠금을 얻어 읽기를 시작하기까지의 대기만 `deadline_at`으로 제한한다.
+    /// 마감 전에 읽기를 시작했으면 끝까지 완료한다.
+    pub fn refresh_started_by(&mut self, deadline_at: std::time::Instant) -> Result<()> {
+        let expired = "Session index read did not start before its deadline";
+        let now = std::time::Instant::now();
+        if now >= deadline_at {
+            return Err(expired.into());
+        }
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(index_dir(&self.agent_dir)).map_err(io)?;
+        let file = log_file(&self.agent_dir);
+        let mut options = self.lock_options.clone();
+        let remaining_ms = deadline_at.saturating_duration_since(std::time::Instant::now()).as_millis() as u64;
+        if remaining_ms == 0 {
+            return Err(expired.into());
+        }
+        let step_ms = options.retry_delay_ms.max(1);
+        options.retries = options.retries.min(remaining_ms.div_ceil(step_ms));
+        let guard = crate::file_lock::acquire(&file, &options).map_err(|_| expired.to_string())?;
+        let outcome = if std::time::Instant::now() >= deadline_at {
+            Err(expired.into())
+        } else {
+            self.replay_under_lock()
+        };
+        let released = guard.release().map_err(|e| e.to_string());
+        match (outcome, released) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+        }
+    }
+
     /// 원본 `#writeAuditUnderLock`: 새로 거절된 이벤트의 기록을 감사 파일에 덧붙인다(indexSeq로 중복 제거, 크면 `.1`로 회전).
     fn write_audit_under_lock(&mut self) -> Result<()> {
         let file = audit_file(&self.agent_dir);
@@ -1217,6 +1288,15 @@ impl SessionIndex {
                 && unsigned.get("hostIncarnation").is_none_or(Value::is_null)
             {
                 unsigned.insert("hostIncarnation".into(), json!(inc));
+            }
+            // 소유자 내장(in-process owner) 세션은 closeCapability를 게시하고 processIncarnation을 비운다.
+            // 어떤 버전의 브로커도 그 프로세스에 시그널을 보내 다른 세션을 함께 죽이지 못하도록 막기 위함이다.
+            if s_of(&unsigned, "type") == Some("host_registered")
+                && n_of(&unsigned, "endpointGeneration").is_some_and(|g| g > 0.0)
+                && unsigned.get("lifecycleRequestId").is_none_or(Value::is_null)
+                && unsigned.get("closeCapability").is_some_and(|v| !v.is_null())
+            {
+                unsigned.shift_remove("processIncarnation");
             }
             let event = s.append_signed_under_lock(unsigned)?;
             s.write_audit_under_lock()?;
@@ -1518,6 +1598,11 @@ impl SessionIndex {
     /// identity별 행(원본 `listSessionIdentities`).
     pub fn list_session_identities(&self, probed: Option<&ProbedIncarnations>) -> Vec<IndexedSession> {
         reduce_events(&self.events, (self.policy.clock)(), &self.agent_dir, probed).identities
+    }
+
+    /// 지정한 세션들만 대상으로 투영·조사하는 identity별 행(원본 `listSessionIdentities(probed, sessionIds)`).
+    pub fn list_session_identities_for(&self, probed: Option<&ProbedIncarnations>, session_ids: &HashSet<String>) -> Vec<IndexedSession> {
+        reduce_events_for(&self.events, (self.policy.clock)(), &self.agent_dir, probed, Some(session_ids)).identities
     }
 }
 
@@ -1878,5 +1963,58 @@ mod tests {
         assert_eq!(scanned.valid_log_events.len(), 60);
         let ids: HashSet<String> = scanned.valid_log_events.iter().map(|e| js_str(e.get("sessionId"))).collect();
         assert_eq!(ids.len(), 60);
+    }
+
+    #[test]
+    fn owner_routed_close_capability_omits_process_incarnation_and_keeps_liveness() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = index(dir.path());
+        let me = std::process::id() as u64;
+        let mut reg = registration("owner-sess", 100, me);
+        reg.insert("processIncarnation".into(), json!("linux:999"));
+        reg.insert("closeCapability".into(), json!("close-cap-token-1"));
+        let appended = idx.append(reg).unwrap();
+        assert!(appended.get("processIncarnation").is_none(), "owner-routed row must omit processIncarnation");
+        assert_eq!(appended.get("closeCapability"), Some(&json!("close-cap-token-1")));
+        assert!(appended.get("hostIncarnation").is_some(), "hostIncarnation remains set for liveness");
+
+        let rows = idx.list_sessions(None).sessions;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].close_capability, Some(json!("close-cap-token-1")));
+        assert!(rows[0].process_incarnation.is_none());
+        assert!(rows[0].host_incarnation.is_some());
+        assert_eq!(rows[0].to_value().get("closeCapability"), Some(&json!("close-cap-token-1")));
+
+        // Lifecycle-owned session keeps processIncarnation even if closeCapability was set.
+        let mut lc = registration("lc-sess", 100, me);
+        lc.insert("processIncarnation".into(), json!(process::own_incarnation().unwrap()));
+        lc.insert("lifecycleRequestId".into(), json!("req-1"));
+        lc.insert("closeCapability".into(), json!("ignored-cap"));
+        let lc_appended = idx.append(lc).unwrap();
+        assert!(lc_appended.get("processIncarnation").is_some());
+    }
+
+    #[test]
+    fn scoped_identities_and_refresh_started_by_and_transient_lock_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = index(dir.path());
+        let me = std::process::id() as u64;
+        idx.append(registration("s1", 100, me)).unwrap();
+        idx.append(registration("s2", 100, me)).unwrap();
+
+        let only_s1: HashSet<String> = ["s1".to_string()].into_iter().collect();
+        let scoped = idx.list_session_identities_for(None, &only_s1);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].session_id, "s1");
+
+        let expired = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1)).unwrap_or_else(std::time::Instant::now);
+        assert!(idx.refresh_started_by(expired).is_err());
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        idx.refresh_started_by(future).unwrap();
+
+        assert_eq!(DIRECT_SESSION_REGISTRATION_ATTEMPTS, 3);
+        assert!(is_transient_session_index_lock_error("EBUSY: busy"));
+        assert!(is_transient_session_index_lock_error("removal_record_busy"));
+        assert!(!is_transient_session_index_lock_error("refused_lock_release"));
     }
 }

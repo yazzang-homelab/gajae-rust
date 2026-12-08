@@ -51,7 +51,7 @@ fn resolve(cwd: &Path, read_path: &str) -> Option<Resolved> {
 }
 
 fn coerce_integer_key(key: &str, label: &str) -> Result<String, ToolError> {
-    let trimmed = crate::hashline::js_trim(key);
+    let trimmed = crate::js_trim(key);
     let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ToolError::new(format!("{label} must be an integer; got '{key}'")));
@@ -67,7 +67,7 @@ fn coerce_lookup(key: &str, ty: &str) -> Result<String, ToolError> {
         return coerce_integer_key(key, &format!("Primary key '{key}'"));
     }
     if t.contains("REAL") || t.contains("FLOA") || t.contains("DOUB") {
-        let trimmed = crate::hashline::js_trim(key);
+        let trimmed = crate::js_trim(key);
         let parsed = if trimmed.is_empty() { Some(0.0) } else { trimmed.parse::<f64>().ok() };
         if let Some(f) = parsed.filter(|f| f.is_finite() && !trimmed.contains(['_', 'i', 'n', 'I', 'N'])) {
             return Ok(format!("{f:e}"));
@@ -106,7 +106,7 @@ fn execute(r: &Resolved, direction: Direction) -> Result<ToolResult, ToolError> 
             let body = render_table_list(&limited);
             let lines: Vec<&str> = body.split('\n').collect();
             let window = select_read_window(&body, &lines, direction, usize::MAX, DEFAULT_MAX_BYTES);
-            let rendered = prepend_suffix_notice(super::render_read_window(&window, false, false, 0), r.suffix.as_ref());
+            let rendered = prepend_suffix_notice(super::render_read_window(&window, false, 0), r.suffix.as_ref());
             let mut details = base_details(r);
             let full = window.kind == WindowKind::Full;
             if !full {

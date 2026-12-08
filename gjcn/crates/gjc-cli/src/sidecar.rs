@@ -872,4 +872,28 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(root.join("runtime")).unwrap().permissions().mode() & 0o777, 0o700);
     }
+
+    #[test]
+    fn 망가진_활동_스냅숏은_도구_이벤트로_덮어쓰지_않는다() {
+        let dir = tempfile::tempdir().unwrap();
+        let sc = fresh(dir.path());
+        sc.observe(&AgentEvent::AgentStart);
+        let file = session_root(dir.path(), "11111111-2222-3333-4444-555555555555").join("runtime").join("runtime-state.json");
+        let mut raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        raw["activity"] = json!({
+            "seq": 1,
+            "last_activity_at": "2026-01-01T00:00:00.000Z",
+            "tool": "bash",
+            "phase": "started",
+            "outcome": null,
+            "elapsed_ms": null,
+            "active_tool_count": 99,
+            "active_tools": [],
+            "in_flight": []
+        });
+        fs::write(&file, format!("{raw}\n")).unwrap();
+        sc.observe(&AgentEvent::ToolExecutionStart { tool_call_id: "c1".into(), tool_name: "bash".into(), args: json!({}), intent: None, non_dispatched: false });
+        assert!(sc.last_error().as_deref().is_some_and(|e| e.contains("malformed")), "{:?}", sc.last_error());
+        assert_eq!(state(dir.path())["activity"]["active_tool_count"], 99);
+    }
 }

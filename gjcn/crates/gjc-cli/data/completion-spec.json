@@ -1,1 +1,2363 @@
-{"name":"gjc","description":"Red-claw AI coding assistant","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-v","--version"],"description":"Show version"},{"name":"--model","description":"Model to use (fuzzy match: \"opus\", \"gpt-5.2\", or \"openai/gpt-5.2\")","args":{"name":"value"}},{"name":"--plan","description":"Plan model for architectural planning (or GJC_PLAN_MODEL env)","args":{"name":"value"}},{"name":"--mpreset","description":"Model profile preset to activate for this session","args":{"name":"value"}},{"name":"--default","description":"Persist --mpreset as the default model profile"},{"name":"--provider","description":"Provider to use (legacy; prefer --model)","args":{"name":"value"}},{"name":"--api-key","description":"API key (defaults to env vars)","args":{"name":"value"}},{"name":"--credential","description":"Stored credential selector: email:<addr>, id:<n>, account:<id>, project:<id>, org:<id|name>, or provider/email:<addr>","args":{"name":"value"}},{"name":"--prefer-credential","description":"Preferred stored credential with quota fallback: email:<addr>, id:<n>, account:<id>, project:<id>, org:<id|name>, or provider/id:<n>","args":{"name":"value"}},{"name":"--system-prompt","description":"System prompt (default: coding assistant prompt)","args":{"name":"value"}},{"name":"--append-system-prompt","description":"Append text or file contents to the system prompt","args":{"name":"value"}},{"name":"--mcp-config","description":"Tools-only MCP config file (absolute path)","args":{"name":"value"}},{"name":"--no-mcp","description":"Disable conventional MCP autoload (native user ~/.gjc/agent/mcp.json and project .gjc/mcp.json registrations)"},{"name":"--clipboard-transport","description":"Clipboard transport: auto (default), native, osc52, or ssh","args":{"name":"clipboard-transport","suggestions":["auto","native","osc52","ssh"]}},{"name":"--clipboard-ssh-host","description":"SSH host alias for --clipboard-transport ssh (from ~/.ssh/config)","args":{"name":"value"}},{"name":"--allow-home","description":"Allow starting in ~ without auto-switching to a temp dir"},{"name":"--mode","description":"Output mode: text (default), json, or acp","args":{"name":"mode","suggestions":["text","json","acp"]}},{"name":["-p","--print"],"description":"Non-interactive mode: process prompt and exit"},{"name":["-c","--continue"],"description":"Continue previous session"},{"name":["-r","--resume"],"description":"Resume a session (by ID prefix, path, or picker if omitted)","args":{"name":"value","isOptional":true}},{"name":"--fork","description":"Fork a session (by ID prefix or path)","args":{"name":"value"}},{"name":["-w","--worktree"],"description":"Launch in a managed worktree (optional branch name)","args":{"name":"value","isOptional":true}},{"name":"--session-dir","description":"Explicit session storage directory and lookup override (default uses managed v2 workspace scope)","args":{"name":"value"}},{"name":"--no-session","description":"Don't save session (ephemeral)"},{"name":"--models","description":"Comma-separated model patterns for Alt+N cycling","args":{"name":"value"}},{"name":"--no-tools","description":"Disable all built-in tools"},{"name":"--no-lsp","description":"Disable LSP tools, formatting, and diagnostics"},{"name":"--no-pty","description":"Disable PTY-based interactive bash execution"},{"name":"--tmux","description":"Launch interactive startup inside tmux"},{"name":"--tools","description":"Comma-separated list of tools to enable (default: all)","args":{"name":"value"}},{"name":"--thinking","description":"Set thinking level: off, minimal, low, medium, high, xhigh, max","args":{"name":"thinking","suggestions":["off","minimal","low","medium","high","xhigh","max"]}},{"name":"--no-rules","description":"Disable rules discovery and loading"},{"name":"--export","description":"Export session file to HTML and exit","args":{"name":"value"}},{"name":"--list-models","description":"List available models (with optional fuzzy search)","args":{"name":"value","isOptional":true}},{"name":"--no-title","description":"Disable title auto-generation"},{"name":"--master","description":"Launch an interactive master session"},{"name":"--scope","description":"Master scope: repo (default), pwd, or global","args":{"name":"scope","suggestions":["repo","pwd","global"]}}],"args":{"name":"messages","description":"Messages to send (prefix files with @)","isOptional":true,"isVariadic":true},"subcommands":[{"name":"doctor","description":"Diagnose bootstrap, configuration, installation, plugins, and services","options":[{"name":["-h","--help"],"description":"Show help"}]},{"name":"codex-native-hook","description":"Run GJC native UserPromptSubmit/Stop skill-state hook","options":[{"name":["-h","--help"],"description":"Show help"}]},{"name":"state","description":"Read or update current-session GJC workflow state receipts under .gjc/_session-{sessionid}/state","options":[{"name":["-h","--help"],"description":"Show help"}]},{"name":"setup","description":"Install GJC defaults or optional feature dependencies","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-c","--check"],"description":"Check if dependencies are installed"},{"name":["-f","--force"],"description":"Overwrite existing default workflow skill files"},{"name":"--json","description":"Output status as JSON"},{"name":"--smoke","description":"Run Hermes MCP setup smoke checks"},{"name":"--install","description":"Install generated Hermes setup files"},{"name":"--root","description":"Allowed Hermes MCP workdir/artifact root (repeatable)","isRepeatable":true,"args":{"name":"value"}},{"name":"--repo","description":"Hermes MCP repo namespace","args":{"name":"value"}},{"name":"--profile","description":"Hermes MCP profile namespace","args":{"name":"value"}},{"name":"--session-command","description":"Typed GJC lifecycle selector: gjc | gjc --worktree [name]","args":{"name":"value"}},{"name":"--no-worktree","description":"Disable default GJC --worktree isolation for Hermes sessions"},{"name":"--worktree-name","description":"Named GJC --worktree branch for Hermes sessions","args":{"name":"value"}},{"name":"--require-worktree","description":"Refuse Hermes session creation that did not name its own worktree"},{"name":"--state-root","description":"Hermes MCP coordination state root","args":{"name":"value"}},{"name":"--coding-agent-dir","description":"GJC agent-directory override rendered as GJC_CODING_AGENT_DIR (distinct from --state-root)","args":{"name":"value"}},{"name":"--mutation","description":"Hermes MCP mutation classes: sessions,questions,reports,all","isRepeatable":true,"args":{"name":"value"}},{"name":"--artifact-byte-cap","description":"Hermes MCP artifact read byte cap","args":{"name":"value"}},{"name":"--server-key","description":"Hermes MCP server key in coordinator config","args":{"name":"value"}},{"name":"--gjc-command","description":"Full command the controller execs: one token = executable substitute for gjc (mcp-serve coordinator still appended); multiple tokens = complete server command rendered verbatim, nothing appended; quote-aware, never shell-evaluated","args":{"name":"value"}},{"name":"--target","description":"Hermes config file target for config-only install","args":{"name":"value"}},{"name":"--profile-dir","description":"Hermes profile directory for full setup install","args":{"name":"value"}},{"name":"--timeout","description":"Hermes MCP client call timeout in whole seconds 1-3600 (default 180); host client budget, not a GJC turn deadline","args":{"name":"value"}},{"name":"--connect-timeout","description":"Hermes MCP connect timeout in whole seconds 1-3600 (default 60); host client budget, not a GJC turn deadline","args":{"name":"value"}},{"name":"--preset","description":"Provider preset id (run setup provider --help to list available presets)","args":{"name":"value"}},{"name":"--compat","description":"Provider compatibility: openai or anthropic","args":{"name":"value"}},{"name":"--provider","description":"Provider id to add to models.yml","args":{"name":"value"}},{"name":"--base-url","description":"Provider API base URL (required for proxy presets: litellm, openai-compatible-proxy)","args":{"name":"value"}},{"name":"--api-key-env","description":"Read provider API key from this environment variable","args":{"name":"value"}},{"name":"--model","description":"Model id to add (repeat or comma-separate)","isRepeatable":true,"args":{"name":"value"}},{"name":"--discover","description":"Discover models from the provider OpenAI /v1/models endpoint"},{"name":"--models-path","description":"Override models config path","args":{"name":"value"}},{"name":"--remove","description":"Roll back the Paseo registration GJC created"},{"name":"--mpreset","description":"Register an additional gjc-<preset> Paseo provider","args":{"name":"value"}},{"name":["-y","--yes"],"description":"Import discovered credentials without an interactive prompt"},{"name":"--dry-run","description":"Preview discovered credentials without importing"}],"args":{"name":"component","description":"Component to install (defaults when omitted)","isOptional":true,"suggestions":["claude","codex","credentials","defaults","hermes","hooks","paseo","provider","python","stt"]}},{"name":"acp","description":"Run Gajae Code as an ACP (Agent Client Protocol) server over stdio","options":[{"name":["-h","--help"],"description":"Show help"}]},{"name":"auth-broker","description":"Manage the gjc auth-broker (credential vault)","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Output JSON"},{"name":["-b","--bind"],"description":"Bind address for `serve` (host:port)","args":{"name":"value"}},{"name":"--regenerate","description":"Regenerate the bearer token"},{"name":"--via","description":"SSH user@host for remote login (login --via=user@host)","args":{"name":"value"}},{"name":"--provider","description":"Override provider id for `import` (e.g. when JSON `type` is unrecognized)","args":{"name":"value"}},{"name":"--include-disabled","description":"Import credentials whose JSON has `disabled: true` (import)"},{"name":"--from-local","description":"migrate source: local SQLite + env vars (required for `migrate`)"},{"name":"--include-env","description":"Capture env-var API keys for providers not yet on broker (migrate)"},{"name":"--include-oauth","description":"Also upload OAuth from local SQLite during migrate (default skips them)"},{"name":"--dry-run","description":"Print actions without executing (import / login --via / migrate)"}],"args":[{"name":"action","description":"Sub-command","isOptional":true,"suggestions":["serve","token","login","logout","import","migrate","status"]},{"name":"source","description":"OAuth provider id (login/logout) or path (import)","isOptional":true}]},{"name":"auth-gateway","description":"Run an auth-gateway forward proxy backed by the configured broker","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Output JSON (token/status/check)"},{"name":["-b","--bind"],"description":"Bind address for `serve` (host:port)","args":{"name":"value"}},{"name":"--provider","description":"Required provider scope for `serve`; also filters `status` and `check`","args":{"name":"value"}},{"name":"--regenerate","description":"Regenerate the gateway bearer token (token)"},{"name":"--no-auth","description":"Disable inbound bearer-token auth (serve). Loopback non-browser clients without an Origin header are allowed."}],"args":{"name":"action","description":"Sub-command","isOptional":true,"suggestions":["serve","token","status","check"]}},{"name":"skills","description":"Inspect bundled GJC workflow skills and discover custom filesystem skills","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Output JSON"},{"name":"--source","description":"Scope for discover: all, project, or user","args":{"name":"source","suggestions":["all","project","user"]}},{"name":"--limit","description":"Max discover results, clamped to 1-50 (default 50)","args":{"name":"int"}},{"name":"--offset","description":"Zero-based offset into the discover results (default 0)","args":{"name":"int"}},{"name":"--query","description":"Filter discover results by name, description, source, or use conditions","args":{"name":"value"}}],"args":[{"name":"action","description":"Skills action","isOptional":true,"suggestions":["list","read","discover"]},{"name":"name","description":"Bundled skill name to read","isOptional":true}]},{"name":"session","description":"List, inspect, attach, and remove tagged GJC-managed tmux sessions","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-j","--json"],"description":"Emit machine-readable JSON"},{"name":"--session-id","description":"Expected @gjc-session-id tag for force-close (defense-in-depth match)","args":{"name":"value"}},{"name":"--state-file","description":"Expected @gjc-session-state-file tag for force-close (defense-in-depth match)","args":{"name":"value"}}],"args":[{"name":"action","description":"list (default), status, create, attach, or remove","isOptional":true},{"name":"session","description":"Session name for status, attach, or remove","isOptional":true}]},{"name":"accounts","description":"List, check, pin, prefer, and remove stored OAuth accounts","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Output safe machine-readable JSON"},{"name":"--persistent","description":"Required for persistent pin changes"},{"name":"--clear","description":"Clear the persistent pin or preferred accounts"},{"name":"--account","description":"Logout one account by row id, email, or org:<organization id or name>","args":{"name":"value"}},{"name":"--all","description":"Logout every OAuth account for the provider"}],"args":[{"name":"action","description":"Account action","isOptional":true,"suggestions":["list","check","pin","prefer","logout"]},{"name":"provider","description":"Provider id","isOptional":true},{"name":"selector","description":"Account selector (bare email, id:, email:, or account:); prefer takes several in order, each optionally =<max used percent>","isOptional":true,"isVariadic":true}]},{"name":"harness","description":"Operate coding harnesses (v1: gajae-code) as a session/evidence/recovery/PR control plane","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--input","description":"JSON object input for the verb","args":{"name":"value"}},{"name":"--prompt-file","description":"Read submit prompt text from a file (submit verb only)","args":{"name":"value"}},{"name":["-s","--session"],"description":"Session id (re-grab a session)","args":{"name":"value"}},{"name":"--cursor","description":"Event cursor for events --follow (exclusive)","args":{"name":"value"}},{"name":"--follow","description":"Tail the owner-written event log"},{"name":["-j","--json"],"description":"Emit machine-readable JSON"},{"name":"--receipt-spool-dir","description":"Append persisted ReceiptEnvelope records to spool.jsonl under this directory","args":{"name":"value"}}],"args":{"name":"verb","description":"start|preflight|submit|observe|classify|recover|validate|finalize|retire|events|monitor|operate"}},{"name":"coordinator","description":"Inspect GJC coordinator MCP bridge contracts","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-j","--json"],"description":"Emit machine-readable JSON"}],"args":{"name":"action","description":"Action to run (check or tools)","isOptional":true}},{"name":"ultragoal","description":"Run native GJC Ultragoal workflow commands","options":[{"name":["-h","--help"],"description":"Show help"}]},{"name":"gc","description":"Garbage-collect stale GJC session/PID records (dry-run by default)","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-j","--json"],"description":"Emit machine-readable JSON"},{"name":"--prune","description":"Remove stale records (default: report only)"},{"name":"--force","description":"Alias for --prune (eligible records only)"},{"name":"--dry-run","description":"Force report-only mode"},{"name":"--disk","description":"Also report on-disk retention (sessions, blobs, artifacts, natives, backups)"},{"name":"--repair-session-index","description":"Quarantine a corrupt session-index suffix and retain its valid prefix"},{"name":"--empty-delete-receipts","description":"Report (and with --prune, prune) empty .gjc-delete-* receipts under --root/--manifest"},{"name":"--root","description":"Operand root for --empty-delete-receipts (repeatable)","isRepeatable":true,"args":{"name":"value"}},{"name":"--manifest","description":"JSON {\"roots\":[...]} file for --empty-delete-receipts (repeatable)","isRepeatable":true,"args":{"name":"value"}}]},{"name":"crash","description":"Inspect crash signatures and file an assisted bug report","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-j","--json"],"description":"Emit machine-readable JSON (list only)"}],"args":{"name":"action","description":"list | report | relay","isOptional":true}},{"name":"autoresearch","description":"Run native GJC Autoresearch workflow commands","options":[{"name":["-h","--help"],"description":"Show help"}]},{"name":"ralplan","description":"Run native GJC RALPLAN consensus planning workflow","options":[{"name":["-h","--help"],"description":"Show help"}]},{"name":"config","description":"Manage configuration settings","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Output JSON"},{"name":"--show-secrets","description":"Show secret-like setting values without redaction (unsafe)"}],"args":[{"name":"action","description":"Config action","isOptional":true,"suggestions":["list","get","set","reset","path","init-xdg","doctor"]},{"name":"key","description":"Setting key","isOptional":true},{"name":"value","description":"Value (for set/reset)","isOptional":true,"isVariadic":true}]},{"name":"stats","description":"View usage statistics","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-p","--port"],"description":"Port for the dashboard server","args":{"name":"int"}},{"name":["-j","--json"],"description":"Output stats as JSON"},{"name":["-s","--summary"],"description":"Print summary to console"}]},{"name":"notify","description":"Configure Telegram, Discord, or Slack notifications","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--smoke","description":"Run hidden daemon smoke"},{"name":"--token","description":"Telegram bot token (non-interactive setup)","args":{"name":"value"}},{"name":"--chat-id","description":"Telegram chat id to pair (non-interactive setup)","args":{"name":"value"}},{"name":"--discord-bot-token","description":"Discord bot token (non-interactive Discord setup)","args":{"name":"value"}},{"name":"--discord-application-id","description":"Discord application id (non-interactive Discord setup)","args":{"name":"value"}},{"name":"--discord-guild-id","description":"Discord guild id (non-interactive Discord setup)","args":{"name":"value"}},{"name":"--discord-parent-channel-id","description":"Discord parent channel id (non-interactive Discord setup)","args":{"name":"value"}},{"name":"--slack-bot-token","description":"Slack bot token (non-interactive Slack setup)","args":{"name":"value"}},{"name":"--slack-app-token","description":"Slack app token (non-interactive Slack setup)","args":{"name":"value"}},{"name":"--slack-workspace-id","description":"Slack workspace id (non-interactive Slack setup)","args":{"name":"value"}},{"name":"--slack-channel-id","description":"Slack channel id (non-interactive Slack setup)","args":{"name":"value"}},{"name":"--slack-authorized-user-id","description":"Slack user id authorized for inbound replies and commands","args":{"name":"value"}},{"name":"--redact","description":"Enable redaction of remote notification content"},{"name":"--provider","description":"notify health/test: select telegram, discord, or slack","args":{"name":"provider","suggestions":["telegram","discord","slack"]}},{"name":"--probe","description":"notify health: run the selected provider's REST diagnostic"},{"name":"--message","description":"notify test: custom message body","args":{"name":"value"}},{"name":"--session-id","description":"Live GJC session to bind to an existing Slack thread","args":{"name":"value"}},{"name":"--thread-ts","description":"Existing Slack root thread timestamp","args":{"name":"value"}},{"name":"--owner-id","description":"Internal: daemon owner id","args":{"name":"value"}},{"name":"--agent-dir","description":"Internal: agent dir for the daemon","args":{"name":"value"}}],"args":[{"name":"action","description":"Notify action (setup|status|health|test|recovery|bind-thread|activate-thread|daemon-internal)","isOptional":true},{"name":"extra","description":"Provider or additional internal args","isOptional":true,"isVariadic":true}]},{"name":"sdk","description":"SDK command runtime; public grammar and help are registry-owned.","options":[{"name":["-h","--help"],"description":"Show help"}]},{"name":"daemon","description":"Manage Telegram, Discord and Slack background daemons, not the SDK broker.","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Use JSON for help and ordinary failures; existing successful output contracts are unchanged."},{"name":"--help-section","description":"Select a static help section.","args":{"name":"help-section","suggestions":["overview","usage","children","arguments","options","examples","recovery"]}},{"name":"--help-page","description":"Select a positive decimal help page.","args":{"name":"value"}},{"name":"--help-revision","description":"Pin help traversal to a descriptor SHA256 revision.","args":{"name":"value"}},{"name":"--error-ref","description":"Retrieve retained sanitized error evidence by 32-character lowercase hex ID; available only within its 24-hour retention lifetime.","args":{"name":"value"}},{"name":"--error-sha256","description":"Verify the retained record's 64-character lowercase SHA256 digest.","args":{"name":"value"}},{"name":"--error-page","description":"Retrieve a positive decimal evidence page without replaying the original operation.","args":{"name":"value"}},{"name":"--error-agent-dir","description":"Use only this evidence-store agent directory; never search alternative roots.","args":{"name":"value"}},{"name":"--all","description":"Target all registered daemon kinds."},{"name":["-v","--verbose"],"description":"Show runtime detail and the full roots list."}],"args":{"name":"kind","description":"Daemon kinds (default: telegram); these are not SDK broker kinds.","isOptional":true,"isVariadic":true,"suggestions":["telegram","discord","slack"]}},{"name":["web-search","q"],"description":"Test web search providers","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--provider","description":"Search provider","args":{"name":"provider","suggestions":["auto","duckduckgo","insane","tavily","perplexity","brave","jina","kimi","anthropic","gemini","codex","xai","zai","exa","parallel","kagi","synthetic","searxng"]}},{"name":"--recency","description":"Recency filter","args":{"name":"recency","suggestions":["day","week","month","year"]}},{"name":["-l","--limit"],"description":"Max results to return","args":{"name":"int"}},{"name":"--xai-mode","description":"xAI mode","args":{"name":"xai-mode","suggestions":["web","x","web_and_x"]}},{"name":"--allowed-domain","description":"xAI web_search allowed domains, comma-separated","isRepeatable":true,"args":{"name":"value"}},{"name":"--allowed-domains","description":"xAI web_search allowed domains, comma-separated","isRepeatable":true,"args":{"name":"value"}},{"name":"--excluded-domain","description":"xAI web_search excluded domains, comma-separated","isRepeatable":true,"args":{"name":"value"}},{"name":"--excluded-domains","description":"xAI web_search excluded domains, comma-separated","isRepeatable":true,"args":{"name":"value"}},{"name":"--allowed-x-handle","description":"xAI x_search allowed handles, comma-separated","isRepeatable":true,"args":{"name":"value"}},{"name":"--allowed-x-handles","description":"xAI x_search allowed handles, comma-separated","isRepeatable":true,"args":{"name":"value"}},{"name":"--excluded-x-handle","description":"xAI x_search excluded handles, comma-separated","isRepeatable":true,"args":{"name":"value"}},{"name":"--excluded-x-handles","description":"xAI x_search excluded handles, comma-separated","isRepeatable":true,"args":{"name":"value"}},{"name":"--from-date","description":"xAI x_search start date (ISO8601)","args":{"name":"value"}},{"name":"--to-date","description":"xAI x_search end date (ISO8601)","args":{"name":"value"}},{"name":"--image-understanding","description":"Enable xAI image understanding"},{"name":"--image-search","description":"Enable xAI web image search"},{"name":"--video-understanding","description":"Enable xAI X video understanding"},{"name":"--no-inline-citations","description":"Disable xAI inline citation markdown"},{"name":"--compact","description":"Render condensed output"}],"args":{"name":"query","description":"Search query text","isOptional":true,"isVariadic":true}},{"name":"local-provider","description":"Diagnose configured local OpenAI-compatible providers","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--model","description":"Model id to use for smoke (otherwise uses the first /models id)","args":{"name":"value"}},{"name":"--models-path","description":"Override models config path","args":{"name":"value"}},{"name":"--timeout-ms","description":"Request timeout in milliseconds","args":{"name":"int"}},{"name":"--smoke","description":"Run optional streaming chat smoke during status/diagnose"},{"name":"--json","description":"Output JSON"}],"args":{"name":"action","description":"Action","isOptional":true,"suggestions":["status","diagnose","discover","models","smoke"]}},{"name":"model-presets","description":"Manage the signed model preset registry","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Output JSON"}],"args":[{"name":"action","description":"Action","isOptional":true,"suggestions":["status","refresh","rollback","pin","unpin","disable","enable"]},{"name":"revision","description":"Accepted revision for pin or rollback","isOptional":true}]},{"name":"mcp-serve","description":"Serve GJC MCP compatibility bridges","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-j","--json"],"description":"Emit machine-readable JSON"},{"name":"--check","description":"Validate server configuration and print a smoke summary"},{"name":"--attach-only","description":"Attach only to a live SDK broker; never start one (same as GJC_SDK_BROKER_AUTOSTART=0)"}],"args":{"name":"server","description":"MCP server to run (sdk, coordinator, or hermes alias)","isOptional":true}},{"name":"mcp","description":"Register MCP servers that ordinary standalone sessions load at startup","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--project","description":"Write/read project scope (./.gjc/mcp.json) instead of user scope"},{"name":"--force","description":"Overwrite an existing server during add"},{"name":["-j","--json"],"description":"Emit machine-readable JSON with sensitive values redacted"},{"name":"--type","description":"Server transport type","args":{"name":"type","suggestions":["stdio","http","sse"]}},{"name":"--command","description":"Stdio server command for add","args":{"name":"value"}},{"name":"--url","description":"HTTP/SSE server URL for add","args":{"name":"value"}},{"name":"--arg","description":"Argument passed to a stdio server (repeatable)","isRepeatable":true,"args":{"name":"value"}},{"name":"--env","description":"Environment variable for stdio server as KEY=VALUE (repeatable)","isRepeatable":true,"args":{"name":"value"}},{"name":"--header","description":"HTTP/SSE header as KEY=VALUE (repeatable; redacted in output)","isRepeatable":true,"args":{"name":"value"}},{"name":"--cwd","description":"Working directory for stdio server","args":{"name":"value"}},{"name":"--timeout","description":"Connection timeout in milliseconds","args":{"name":"int"}},{"name":"--sharing","description":"MCP connection sharing mode","args":{"name":"sharing","suggestions":["per-session","shared"]}}],"args":[{"name":"action","description":"MCP action","isOptional":true,"suggestions":["add","list","remove"]},{"name":"name","description":"Server name","isOptional":true},{"name":"commandArgs","description":"Command/URL and trailing args for add","isOptional":true,"isVariadic":true}]},{"name":["contribute-pr","contribution-prep"],"description":"Dump redacted context and prepare a fresh contribute-pr worker prompt","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--source-session-id","description":"Source session id to record in the manifest","args":{"name":"value"}},{"name":"--artifact-root","description":"Directory where contribute-pr artifacts are written","args":{"name":"value"}}]},{"name":"deep-interview","description":"Run native GJC deep-interview workflow.\n\nAll deep-interview state operations go through this command — no gjc state needed:\n  read                Print the persisted envelope, revision, content sha, and any pending draft\n  write               One-shot incremental JSON merge into state; required --input '<json>'|@file\n                      must use the {\"state\":{...}} shape (--reset replaces; the locked intent\n                      contract survives a reset)\n  kickoff             Seed an interviewing session; --trace and --json are supported alongside\n                      --quick|--standard|--deep\n  write-spec          Persist a final spec through --write; --force only overwrites corrupt state\n  stage               Stage one JSON transition draft; required --for <transition> and --input\n                      '<json>'|@file use the {\"state\":{...}} shape\n  check               Dry-run the staged draft against current state (same merge apply performs)\n  apply               Commit the staged draft with runtime-owned revision+sha CAS\n  discard             Remove the pending draft\n  clear               Clear deep-interview state for the session (lifecycle passthrough)\n  approve-execution   Record the user's separate, explicit approval for a ready canonical Crystal\n  handoff             Hand off to the next workflow skill (lifecycle passthrough)\n  --crystallize       Promote a bounded authenticated conversation snapshot into a versioned\n                      Crystal; required --input '<crystallize JSON>'|@file and --slug <slug>\n\nCrystallize input must be a JSON object with these required fields (optional prior, removed_ids,\nresolved_open_gaps, resolved_conflicts, and their anchors may extend the object):\n  {\"snapshot\":{\"revision\":N,\"start\":N,\"end\":N,\"digest\":\"<sha256>\",\"messages\":[...]},\n   \"current_revision\":N,\"items\":[{\"id\":\"...\",\"kind\":\"goal|constraint|decision|acceptance_criterion|non_goal\",\n   \"classification\":\"confirmed|inferred|disputed\",\"statement\":\"...\",\"anchor\":{\"message_index\":N,\"quote\":\"...\"}}],\n   \"open_gaps\":[],\"conflicts\":[]}\nConfirmed items require a verbatim user anchor; inferred/disputed items must not be treated as\nconfirmed. The raw --input payload is bounded to 1 MiB; items are capped at 128 and each text\nfield at 10,000 characters, and snapshot messages must be contiguous, ordered, and cover\nstart..end (maximum 200 messages). The\ndigest/current_revision must match the live authenticated transcript. A ready Crystal persists as\ndeep-interview-<slug>-v<spec_version>.md;\nneeds-questions, stale, or superseded Crystal input does not publish a spec. Crystallize always\nleaves execution_approval as not-approved; approve-execution is a separate explicit transition.\n\nAmbiguity is runtime-owned: apply/write derive current_ambiguity from the latest valid scored\nround and clamp it to the deterministic floor. Sessions resolve from --session-id, payload\nsession_id, or GJC_SESSION_ID. A relative GJC_SESSION_FILE is resolved against the requested\nworkspace cwd, never the process launch directory.","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--quick","description":"Seed a quick deep-interview run"},{"name":"--standard","description":"Seed a standard deep-interview run"},{"name":"--deep","description":"Seed a deep deep-interview run"},{"name":"--crystallize","description":"Crystallize a bounded conversation snapshot into a versioned spec"},{"name":"--trace","description":"Run a bounded trace evidence pre-step before interview questions"},{"name":"--threshold","description":"Override ambiguity threshold for kickoff","args":{"name":"value"}},{"name":"--threshold-source","description":"Describe the threshold override source","args":{"name":"value"}},{"name":"--session-id","description":"Route state/spec handoff through a session-scoped .gjc/_session-{sessionid} directory","args":{"name":"value"}},{"name":"--input","description":"Required JSON object (or @file): generic api uses --input; write/stage use {\"state\":{...}}; crystallize uses snapshot/current_revision/items; payload <=1 MiB","args":{"name":"value"}},{"name":"--for","description":"Transition for stage: initialize-context | record-round | update-facts | merge-state","args":{"name":"value"}},{"name":"--reset","description":"With write: replace state instead of incremental merge"},{"name":"--write","description":"Persist a final deep-interview spec through the sanctioned GJC CLI/API (requires --spec; positional write requires --input)"},{"name":"--stage","description":"Spec stage for --write (currently \"final\")","args":{"name":"value"}},{"name":"--slug","description":"Required with --crystallize; safe slug for .gjc/_session-{sessionid}/specs/deep-interview-<slug>.md","args":{"name":"value"}},{"name":"--spec","description":"Final spec markdown or a path to the final spec markdown","args":{"name":"value"}},{"name":"--handoff","description":"After --write, hand off to a workflow target (currently \"ralplan\")","args":{"name":"value"}},{"name":"--deliberate","description":"Shortcut for --write handoff to ralplan in deliberate consensus mode"},{"name":"--force","description":"Overwrite corrupt existing deep-interview state during --write"},{"name":"--json","description":"Output JSON"}]},{"name":"migrate","description":"Import MCP servers, skills, slash commands, and instructions from other coding agents","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--from","description":"Source agent to import from (repeatable): claude-code | codex | opencode | all","isRepeatable":true,"args":{"name":"value"}},{"name":"--project","description":"Write to the project scope (./.gjc) instead of the user scope (~/.gjc)"},{"name":"--force","description":"Overwrite existing skills, commands, MCP servers, or instruction files instead of skipping them"},{"name":"--dry-run","description":"Preview the migration without writing anything"},{"name":["-j","--json"],"description":"Emit a machine-readable JSON report"}]},{"name":"update","description":"Check for and install updates","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-f","--force"],"description":"Force update"},{"name":["-c","--check"],"description":"Check for updates without installing"},{"name":"--channel","description":"Release channel to update from (stable or nightly); defaults to the startup.updateChannel setting","args":{"name":"value"}}],"args":{"name":"action","description":"Internal post-update recovery action (update-recovery)","isOptional":true,"suggestions":["update-recovery"]}},{"name":"read","description":"Show what the read tool will return for a path or URL","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--truncation","description":"Which end of an over-budget result to keep","args":{"name":"truncation","suggestions":["head","last","both"]}}],"args":{"name":"path","description":"Path or URL to read (append :sel for line ranges or raw mode, e.g. src/foo.ts:50-100)"}},{"name":"customize","description":"Inspect discovered customizations (MCP, skills, hooks, tools, extensions, commands, plugins)","options":[{"name":["-h","--help"],"description":"Show help"},{"name":["-j","--json"],"description":"Emit machine-readable JSON with secrets redacted"}],"args":{"name":"action","description":"Customize action","isOptional":true,"suggestions":["doctor"]}},{"name":"plugin","description":"Manage plugins (install, uninstall, list, etc.)","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Output JSON"},{"name":"--fix","description":"Attempt to fix issues (doctor)"},{"name":"--migrate-plugins","description":"Run GJC plugin v1-to-v2 migration pre-flight"},{"name":"--force","description":"Force install"},{"name":"--dry-run","description":"Show actions without applying changes"},{"name":["-l","--local"],"description":"Operate on local plugin directory"},{"name":"--enable","description":"Enable a feature","args":{"name":"value"}},{"name":"--disable","description":"Disable a feature","args":{"name":"value"}},{"name":"--set","description":"Set plugin config (key=value)","args":{"name":"value"}},{"name":"--scope","description":"Install scope: \"user\" (default) or \"project\"","args":{"name":"scope","suggestions":["user","project"]}},{"name":"--user","description":"Install GJC plugin bundle into the user root"},{"name":"--project","description":"Install GJC plugin bundle into the project root"}],"args":[{"name":"action","description":"Plugin action","isOptional":true,"suggestions":["install","uninstall","list","link","doctor","features","config","enable","disable","marketplace","discover","upgrade"]},{"name":"targets","description":"Packages, paths, or plugin names","isOptional":true,"isVariadic":true}]},{"name":"completion","description":"Generate shell completion specs","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--install","description":"Install the generated spec for inshellisense"},{"name":"--dir","description":"Install directory (defaults to ~/.fig/autocomplete/build)","args":{"name":"value"}},{"name":"--force","description":"Overwrite an existing non-GJC inshellisense index.js"},{"name":"--json","description":"Output JSON instead of JavaScript or status text"}],"args":{"name":"target","description":"Completion format","isOptional":true,"suggestions":["inshellisense","fig"]}},{"name":"quick-lane","description":"Classify a task into the quick lane (bounded, direct execution) or the deep path (planning/interview)","options":[{"name":["-h","--help"],"description":"Show help"},{"name":"--json","description":"Output the decision as JSON"}],"args":[{"name":"action","description":"Action","suggestions":["classify"]},{"name":"text","description":"Task text","isVariadic":true}]}]}
+{
+  "name": "gjc",
+  "description": "Red-claw AI coding assistant",
+  "options": [
+    {
+      "name": [
+        "-h",
+        "--help"
+      ],
+      "description": "Show help"
+    },
+    {
+      "name": [
+        "-v",
+        "--version"
+      ],
+      "description": "Show version"
+    },
+    {
+      "name": "--model",
+      "description": "Model to use (fuzzy match: \"opus\", \"gpt-5.2\", or \"openai/gpt-5.2\")",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--plan",
+      "description": "Plan model for architectural planning (or GJC_PLAN_MODEL env)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--mpreset",
+      "description": "Model profile preset to activate for this session",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--default",
+      "description": "Persist --mpreset as the default model profile"
+    },
+    {
+      "name": "--provider",
+      "description": "Provider to use (legacy; prefer --model)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--api-key",
+      "description": "API key (defaults to env vars)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--credential",
+      "description": "Stored credential selector: email:<addr>, id:<n>, account:<id>, project:<id>, org:<id|name>, or provider/email:<addr>",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--prefer-credential",
+      "description": "Preferred stored credential with quota fallback: email:<addr>, id:<n>, account:<id>, project:<id>, org:<id|name>, or provider/id:<n>",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--system-prompt",
+      "description": "System prompt (default: coding assistant prompt)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--append-system-prompt",
+      "description": "Append text or file contents to the system prompt",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--mcp-config",
+      "description": "Tools-only MCP config file (absolute path)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--no-mcp",
+      "description": "Disable conventional MCP autoload (native user ~/.gjc/agent/mcp.json and project .gjc/mcp.json registrations)"
+    },
+    {
+      "name": "--clipboard-transport",
+      "description": "Clipboard transport: auto (default), native, osc52, or ssh",
+      "args": {
+        "name": "clipboard-transport",
+        "suggestions": [
+          "auto",
+          "native",
+          "osc52",
+          "ssh"
+        ]
+      }
+    },
+    {
+      "name": "--clipboard-ssh-host",
+      "description": "SSH host alias for --clipboard-transport ssh (from ~/.ssh/config)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--allow-home",
+      "description": "Allow starting in ~ without auto-switching to a temp dir"
+    },
+    {
+      "name": "--mode",
+      "description": "Output mode: text (default), json, or acp",
+      "args": {
+        "name": "mode",
+        "suggestions": [
+          "text",
+          "json",
+          "acp"
+        ]
+      }
+    },
+    {
+      "name": [
+        "-p",
+        "--print"
+      ],
+      "description": "Non-interactive mode: process prompt and exit"
+    },
+    {
+      "name": [
+        "-c",
+        "--continue"
+      ],
+      "description": "Continue previous session"
+    },
+    {
+      "name": [
+        "-r",
+        "--resume"
+      ],
+      "description": "Resume a session (by ID prefix, path, or picker if omitted)",
+      "args": {
+        "name": "value",
+        "isOptional": true
+      }
+    },
+    {
+      "name": "--fork",
+      "description": "Fork a session (by ID prefix or path)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": [
+        "-w",
+        "--worktree"
+      ],
+      "description": "Launch in a managed worktree (optional branch name)",
+      "args": {
+        "name": "value",
+        "isOptional": true
+      }
+    },
+    {
+      "name": "--session-dir",
+      "description": "Explicit session storage directory and lookup override (default uses managed v2 workspace scope)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--no-session",
+      "description": "Don't save session (ephemeral)"
+    },
+    {
+      "name": "--models",
+      "description": "Comma-separated model patterns for Alt+N cycling",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--no-tools",
+      "description": "Disable all built-in tools"
+    },
+    {
+      "name": "--no-lsp",
+      "description": "Disable LSP tools, formatting, and diagnostics"
+    },
+    {
+      "name": "--no-pty",
+      "description": "Disable PTY-based interactive bash execution"
+    },
+    {
+      "name": "--tmux",
+      "description": "Launch interactive startup inside tmux"
+    },
+    {
+      "name": "--tools",
+      "description": "Comma-separated list of tools to enable (default: all)",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--thinking",
+      "description": "Set thinking level: off, minimal, low, medium, high, xhigh, max",
+      "args": {
+        "name": "thinking",
+        "suggestions": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    {
+      "name": "--no-rules",
+      "description": "Disable rules discovery and loading"
+    },
+    {
+      "name": "--export",
+      "description": "Export session file to HTML and exit",
+      "args": {
+        "name": "value"
+      }
+    },
+    {
+      "name": "--list-models",
+      "description": "List available models (with optional fuzzy search)",
+      "args": {
+        "name": "value",
+        "isOptional": true
+      }
+    },
+    {
+      "name": "--no-title",
+      "description": "Disable title auto-generation"
+    },
+    {
+      "name": "--master",
+      "description": "Launch an interactive master session"
+    },
+    {
+      "name": "--scope",
+      "description": "Master scope: repo (default), pwd, or global",
+      "args": {
+        "name": "scope",
+        "suggestions": [
+          "repo",
+          "pwd",
+          "global"
+        ]
+      }
+    }
+  ],
+  "args": {
+    "name": "messages",
+    "description": "Messages to send (prefix files with @)",
+    "isOptional": true,
+    "isVariadic": true
+  },
+  "subcommands": [
+    {
+      "name": "doctor",
+      "description": "Diagnose bootstrap, configuration, installation, plugins, and services",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        }
+      ]
+    },
+    {
+      "name": "codex-native-hook",
+      "description": "Run GJC native UserPromptSubmit/Stop skill-state hook",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        }
+      ]
+    },
+    {
+      "name": "state",
+      "description": "Read or update current-session GJC workflow state receipts under .gjc/_session-{sessionid}/state",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        }
+      ]
+    },
+    {
+      "name": "setup",
+      "description": "Install GJC defaults or optional feature dependencies",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-c",
+            "--check"
+          ],
+          "description": "Check if dependencies are installed"
+        },
+        {
+          "name": [
+            "-f",
+            "--force"
+          ],
+          "description": "Overwrite existing default workflow skill files"
+        },
+        {
+          "name": "--json",
+          "description": "Output status as JSON"
+        },
+        {
+          "name": "--smoke",
+          "description": "Run Hermes MCP setup smoke checks"
+        },
+        {
+          "name": "--install",
+          "description": "Install generated Hermes setup files"
+        },
+        {
+          "name": "--root",
+          "description": "Allowed Hermes MCP workdir/artifact root (repeatable)",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--repo",
+          "description": "Hermes MCP repo namespace",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--profile",
+          "description": "Hermes MCP profile namespace",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--session-command",
+          "description": "Typed GJC lifecycle selector: gjc | gjc --worktree [name]",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--no-worktree",
+          "description": "Disable default GJC --worktree isolation for Hermes sessions"
+        },
+        {
+          "name": "--worktree-name",
+          "description": "Named GJC --worktree branch for Hermes sessions",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--require-worktree",
+          "description": "Refuse Hermes session creation that did not name its own worktree"
+        },
+        {
+          "name": "--state-root",
+          "description": "Hermes MCP coordination state root",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--coding-agent-dir",
+          "description": "GJC agent-directory override rendered as GJC_CODING_AGENT_DIR (distinct from --state-root)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--mutation",
+          "description": "Hermes MCP mutation classes: sessions,questions,reports,all",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--artifact-byte-cap",
+          "description": "Hermes MCP artifact read byte cap",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--server-key",
+          "description": "Hermes MCP server key in coordinator config",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--gjc-command",
+          "description": "Full command the controller execs: one token = executable substitute for gjc (mcp-serve coordinator still appended); multiple tokens = complete server command rendered verbatim, nothing appended; quote-aware, never shell-evaluated",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--target",
+          "description": "Hermes config file target for config-only install",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--profile-dir",
+          "description": "Hermes profile directory for full setup install",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--timeout",
+          "description": "Hermes MCP client call timeout in whole seconds 1-3600 (default 180); host client budget, not a GJC turn deadline",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--connect-timeout",
+          "description": "Hermes MCP connect timeout in whole seconds 1-3600 (default 60); host client budget, not a GJC turn deadline",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--preset",
+          "description": "Provider preset id (run setup provider --help to list available presets)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--compat",
+          "description": "Provider compatibility: openai or anthropic",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--provider",
+          "description": "Provider id to add to models.yml",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--base-url",
+          "description": "Provider API base URL (required for proxy presets: litellm, openai-compatible-proxy)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--api-key-env",
+          "description": "Read provider API key from this environment variable",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--model",
+          "description": "Model id to add (repeat or comma-separate)",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--discover",
+          "description": "Discover models from the provider OpenAI /v1/models endpoint"
+        },
+        {
+          "name": "--models-path",
+          "description": "Override models config path",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--remove",
+          "description": "Roll back the Paseo registration GJC created"
+        },
+        {
+          "name": "--mpreset",
+          "description": "Register an additional gjc-<preset> Paseo provider",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": [
+            "-y",
+            "--yes"
+          ],
+          "description": "Import discovered credentials without an interactive prompt"
+        },
+        {
+          "name": "--dry-run",
+          "description": "Preview discovered credentials without importing"
+        }
+      ],
+      "args": {
+        "name": "component",
+        "description": "Component to install (defaults when omitted)",
+        "isOptional": true,
+        "suggestions": [
+          "claude",
+          "codex",
+          "credentials",
+          "defaults",
+          "hermes",
+          "hooks",
+          "paseo",
+          "provider",
+          "python",
+          "stt"
+        ]
+      }
+    },
+    {
+      "name": "acp",
+      "description": "Run Gajae Code as an ACP (Agent Client Protocol) server over stdio",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        }
+      ]
+    },
+    {
+      "name": "auth-broker",
+      "description": "Manage the gjc auth-broker (credential vault)",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON"
+        },
+        {
+          "name": [
+            "-b",
+            "--bind"
+          ],
+          "description": "Bind address for `serve` (host:port)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--regenerate",
+          "description": "Regenerate the bearer token"
+        },
+        {
+          "name": "--via",
+          "description": "SSH user@host for remote login (login --via=user@host)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--provider",
+          "description": "Override provider id for `import` (e.g. when JSON `type` is unrecognized)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--include-disabled",
+          "description": "Import credentials whose JSON has `disabled: true` (import)"
+        },
+        {
+          "name": "--from-local",
+          "description": "migrate source: local SQLite + env vars (required for `migrate`)"
+        },
+        {
+          "name": "--include-env",
+          "description": "Capture env-var API keys for providers not yet on broker (migrate)"
+        },
+        {
+          "name": "--include-oauth",
+          "description": "Also upload OAuth from local SQLite during migrate (default skips them)"
+        },
+        {
+          "name": "--dry-run",
+          "description": "Print actions without executing (import / login --via / migrate)"
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "Sub-command",
+          "isOptional": true,
+          "suggestions": [
+            "serve",
+            "token",
+            "login",
+            "logout",
+            "import",
+            "migrate",
+            "status"
+          ]
+        },
+        {
+          "name": "source",
+          "description": "OAuth provider id (login/logout) or path (import)",
+          "isOptional": true
+        }
+      ]
+    },
+    {
+      "name": "auth-gateway",
+      "description": "Run an auth-gateway forward proxy backed by the configured broker",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON (token/status/check)"
+        },
+        {
+          "name": [
+            "-b",
+            "--bind"
+          ],
+          "description": "Bind address for `serve` (host:port)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--provider",
+          "description": "Required provider scope for `serve`; also filters `status` and `check`",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--regenerate",
+          "description": "Regenerate the gateway bearer token (token)"
+        },
+        {
+          "name": "--no-auth",
+          "description": "Disable inbound bearer-token auth (serve). Loopback non-browser clients without an Origin header are allowed."
+        }
+      ],
+      "args": {
+        "name": "action",
+        "description": "Sub-command",
+        "isOptional": true,
+        "suggestions": [
+          "serve",
+          "token",
+          "status",
+          "check"
+        ]
+      }
+    },
+    {
+      "name": "skills",
+      "description": "Inspect bundled GJC workflow skills and discover custom filesystem skills",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON"
+        },
+        {
+          "name": "--source",
+          "description": "Scope for discover: all, project, or user",
+          "args": {
+            "name": "source",
+            "suggestions": [
+              "all",
+              "project",
+              "user"
+            ]
+          }
+        },
+        {
+          "name": "--limit",
+          "description": "Max discover results, clamped to 1-50 (default 50)",
+          "args": {
+            "name": "int"
+          }
+        },
+        {
+          "name": "--offset",
+          "description": "Zero-based offset into the discover results (default 0)",
+          "args": {
+            "name": "int"
+          }
+        },
+        {
+          "name": "--query",
+          "description": "Filter discover results by name, description, source, or use conditions",
+          "args": {
+            "name": "value"
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "Skills action",
+          "isOptional": true,
+          "suggestions": [
+            "list",
+            "read",
+            "discover"
+          ]
+        },
+        {
+          "name": "name",
+          "description": "Bundled skill name to read",
+          "isOptional": true
+        }
+      ]
+    },
+    {
+      "name": "session",
+      "description": "List, inspect, attach, and remove tagged GJC-managed tmux sessions, or list session owners (`owners`)",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit machine-readable JSON"
+        },
+        {
+          "name": "--session-id",
+          "description": "Expected @gjc-session-id tag for force-close (defense-in-depth match)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--state-file",
+          "description": "Expected @gjc-session-state-file tag for force-close (defense-in-depth match)",
+          "args": {
+            "name": "value"
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "list (default), status, create, attach, remove, or owners",
+          "isOptional": true
+        },
+        {
+          "name": "session",
+          "description": "Session name for status, attach, or remove",
+          "isOptional": true
+        }
+      ]
+    },
+    {
+      "name": "accounts",
+      "description": "List, check, pin, prefer, and remove stored OAuth accounts",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Output safe machine-readable JSON"
+        },
+        {
+          "name": "--persistent",
+          "description": "Required for persistent pin changes"
+        },
+        {
+          "name": "--clear",
+          "description": "Clear the persistent pin or preferred accounts"
+        },
+        {
+          "name": "--account",
+          "description": "Logout one account by row id, email, or org:<organization id or name>",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--all",
+          "description": "Logout every OAuth account for the provider"
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "Account action",
+          "isOptional": true,
+          "suggestions": [
+            "list",
+            "check",
+            "pin",
+            "prefer",
+            "logout"
+          ]
+        },
+        {
+          "name": "provider",
+          "description": "Provider id",
+          "isOptional": true
+        },
+        {
+          "name": "selector",
+          "description": "Account selector (bare email, id:, email:, or account:); prefer takes several in order, each optionally =<max used percent>",
+          "isOptional": true,
+          "isVariadic": true
+        }
+      ]
+    },
+    {
+      "name": "harness",
+      "description": "Operate coding harnesses (v1: gajae-code) as a session/evidence/recovery/PR control plane",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--input",
+          "description": "JSON object input for the verb",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--prompt-file",
+          "description": "Read submit prompt text from a file (submit verb only)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": [
+            "-s",
+            "--session"
+          ],
+          "description": "Session id (re-grab a session)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--cursor",
+          "description": "Event cursor for events --follow (exclusive)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--follow",
+          "description": "Tail the owner-written event log"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit machine-readable JSON"
+        },
+        {
+          "name": "--receipt-spool-dir",
+          "description": "Append persisted ReceiptEnvelope records to spool.jsonl under this directory",
+          "args": {
+            "name": "value"
+          }
+        }
+      ],
+      "args": {
+        "name": "verb",
+        "description": "start|preflight|submit|observe|classify|recover|validate|finalize|retire|events|monitor|operate"
+      }
+    },
+    {
+      "name": "coordinator",
+      "description": "Inspect GJC coordinator MCP bridge contracts",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit machine-readable JSON"
+        }
+      ],
+      "args": {
+        "name": "action",
+        "description": "Action to run (check or tools)",
+        "isOptional": true
+      }
+    },
+    {
+      "name": "ultragoal",
+      "description": "Run native GJC Ultragoal workflow commands",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        }
+      ]
+    },
+    {
+      "name": "gc",
+      "description": "Garbage-collect stale GJC session/PID records (dry-run by default)",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit machine-readable JSON"
+        },
+        {
+          "name": "--prune",
+          "description": "Remove stale records (default: report only)"
+        },
+        {
+          "name": "--force",
+          "description": "Alias for --prune (eligible records only)"
+        },
+        {
+          "name": "--dry-run",
+          "description": "Force report-only mode"
+        },
+        {
+          "name": "--disk",
+          "description": "Also report on-disk retention (sessions, blobs, artifacts, natives, backups)"
+        },
+        {
+          "name": "--repair-session-index",
+          "description": "Quarantine a corrupt session-index suffix and retain its valid prefix"
+        },
+        {
+          "name": "--empty-delete-receipts",
+          "description": "Report (and with --prune, prune) empty .gjc-delete-* receipts under --root/--manifest"
+        },
+        {
+          "name": "--root",
+          "description": "Operand root for --empty-delete-receipts (repeatable)",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--manifest",
+          "description": "JSON {\"roots\":[...]} file for --empty-delete-receipts (repeatable)",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        }
+      ]
+    },
+    {
+      "name": "crash",
+      "description": "Inspect crash signatures and file an assisted bug report",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit machine-readable JSON (list only)"
+        }
+      ],
+      "args": {
+        "name": "action",
+        "description": "list | report | relay",
+        "isOptional": true
+      }
+    },
+    {
+      "name": "autoresearch",
+      "description": "Run native GJC Autoresearch workflow commands",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        }
+      ]
+    },
+    {
+      "name": "ralplan",
+      "description": "Run native GJC RALPLAN consensus planning workflow",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        }
+      ]
+    },
+    {
+      "name": "config",
+      "description": "Manage configuration settings",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON"
+        },
+        {
+          "name": "--show-secrets",
+          "description": "Show secret-like setting values without redaction (unsafe)"
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "Config action",
+          "isOptional": true,
+          "suggestions": [
+            "list",
+            "get",
+            "set",
+            "reset",
+            "path",
+            "init-xdg",
+            "doctor"
+          ]
+        },
+        {
+          "name": "key",
+          "description": "Setting key",
+          "isOptional": true
+        },
+        {
+          "name": "value",
+          "description": "Value (for set/reset)",
+          "isOptional": true,
+          "isVariadic": true
+        }
+      ]
+    },
+    {
+      "name": "stats",
+      "description": "View usage statistics",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-p",
+            "--port"
+          ],
+          "description": "Port for the dashboard server",
+          "args": {
+            "name": "int"
+          }
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Output stats as JSON"
+        },
+        {
+          "name": [
+            "-s",
+            "--summary"
+          ],
+          "description": "Print summary to console"
+        }
+      ]
+    },
+    {
+      "name": "notify",
+      "description": "Configure Telegram, Discord, or Slack notifications",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--smoke",
+          "description": "Run hidden daemon smoke"
+        },
+        {
+          "name": "--token",
+          "description": "Telegram bot token (non-interactive setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--chat-id",
+          "description": "Telegram chat id to pair (non-interactive setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--discord-bot-token",
+          "description": "Discord bot token (non-interactive Discord setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--discord-application-id",
+          "description": "Discord application id (non-interactive Discord setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--discord-guild-id",
+          "description": "Discord guild id (non-interactive Discord setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--discord-parent-channel-id",
+          "description": "Discord parent channel id (non-interactive Discord setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--slack-bot-token",
+          "description": "Slack bot token (non-interactive Slack setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--slack-app-token",
+          "description": "Slack app token (non-interactive Slack setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--slack-workspace-id",
+          "description": "Slack workspace id (non-interactive Slack setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--slack-channel-id",
+          "description": "Slack channel id (non-interactive Slack setup)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--slack-authorized-user-id",
+          "description": "Slack user id authorized for inbound replies and commands",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--redact",
+          "description": "Enable redaction of remote notification content"
+        },
+        {
+          "name": "--provider",
+          "description": "notify health/test: select telegram, discord, or slack",
+          "args": {
+            "name": "provider",
+            "suggestions": [
+              "telegram",
+              "discord",
+              "slack"
+            ]
+          }
+        },
+        {
+          "name": "--probe",
+          "description": "notify health: run the selected provider's REST diagnostic"
+        },
+        {
+          "name": "--message",
+          "description": "notify test: custom message body",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--session-id",
+          "description": "Live GJC session to bind to an existing Slack thread",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--thread-ts",
+          "description": "Existing Slack root thread timestamp",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--owner-id",
+          "description": "Internal: daemon owner id",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--agent-dir",
+          "description": "Internal: agent dir for the daemon",
+          "args": {
+            "name": "value"
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "Notify action (setup|status|health|test|recovery|bind-thread|activate-thread|daemon-internal)",
+          "isOptional": true
+        },
+        {
+          "name": "extra",
+          "description": "Provider or additional internal args",
+          "isOptional": true,
+          "isVariadic": true
+        }
+      ]
+    },
+    {
+      "name": "sdk",
+      "description": "SDK command runtime; public grammar and help are registry-owned.",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        }
+      ]
+    },
+    {
+      "name": "daemon",
+      "description": "Manage Telegram, Discord and Slack background daemons, not the SDK broker.",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Use JSON for help and ordinary failures; existing successful output contracts are unchanged."
+        },
+        {
+          "name": "--help-section",
+          "description": "Select a static help section.",
+          "args": {
+            "name": "help-section",
+            "suggestions": [
+              "overview",
+              "usage",
+              "children",
+              "arguments",
+              "options",
+              "examples",
+              "recovery"
+            ]
+          }
+        },
+        {
+          "name": "--help-page",
+          "description": "Select a positive decimal help page.",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--help-revision",
+          "description": "Pin help traversal to a descriptor SHA256 revision.",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--error-ref",
+          "description": "Retrieve retained sanitized error evidence by 32-character lowercase hex ID; available only within its 24-hour retention lifetime.",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--error-sha256",
+          "description": "Verify the retained record's 64-character lowercase SHA256 digest.",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--error-page",
+          "description": "Retrieve a positive decimal evidence page without replaying the original operation.",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--error-agent-dir",
+          "description": "Use only this evidence-store agent directory; never search alternative roots.",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--all",
+          "description": "Target all registered daemon kinds."
+        },
+        {
+          "name": [
+            "-v",
+            "--verbose"
+          ],
+          "description": "Show runtime detail and the full roots list."
+        }
+      ],
+      "args": {
+        "name": "kind",
+        "description": "Daemon kinds (default: telegram); these are not SDK broker kinds.",
+        "isOptional": true,
+        "isVariadic": true,
+        "suggestions": [
+          "telegram",
+          "discord",
+          "slack"
+        ]
+      }
+    },
+    {
+      "name": [
+        "web-search",
+        "q"
+      ],
+      "description": "Test web search providers",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--provider",
+          "description": "Search provider",
+          "args": {
+            "name": "provider",
+            "suggestions": [
+              "auto",
+              "duckduckgo",
+              "insane",
+              "tavily",
+              "perplexity",
+              "brave",
+              "jina",
+              "kimi",
+              "anthropic",
+              "gemini",
+              "codex",
+              "xai",
+              "zai",
+              "exa",
+              "parallel",
+              "kagi",
+              "synthetic",
+              "searxng",
+              "keenable"
+            ]
+          }
+        },
+        {
+          "name": "--recency",
+          "description": "Recency filter",
+          "args": {
+            "name": "recency",
+            "suggestions": [
+              "day",
+              "week",
+              "month",
+              "year"
+            ]
+          }
+        },
+        {
+          "name": [
+            "-l",
+            "--limit"
+          ],
+          "description": "Max results to return",
+          "args": {
+            "name": "int"
+          }
+        },
+        {
+          "name": "--xai-mode",
+          "description": "xAI mode",
+          "args": {
+            "name": "xai-mode",
+            "suggestions": [
+              "web",
+              "x",
+              "web_and_x"
+            ]
+          }
+        },
+        {
+          "name": "--allowed-domain",
+          "description": "xAI web_search allowed domains, comma-separated",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--allowed-domains",
+          "description": "xAI web_search allowed domains, comma-separated",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--excluded-domain",
+          "description": "xAI web_search excluded domains, comma-separated",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--excluded-domains",
+          "description": "xAI web_search excluded domains, comma-separated",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--allowed-x-handle",
+          "description": "xAI x_search allowed handles, comma-separated",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--allowed-x-handles",
+          "description": "xAI x_search allowed handles, comma-separated",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--excluded-x-handle",
+          "description": "xAI x_search excluded handles, comma-separated",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--excluded-x-handles",
+          "description": "xAI x_search excluded handles, comma-separated",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--from-date",
+          "description": "xAI x_search start date (ISO8601)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--to-date",
+          "description": "xAI x_search end date (ISO8601)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--image-understanding",
+          "description": "Enable xAI image understanding"
+        },
+        {
+          "name": "--image-search",
+          "description": "Enable xAI web image search"
+        },
+        {
+          "name": "--video-understanding",
+          "description": "Enable xAI X video understanding"
+        },
+        {
+          "name": "--no-inline-citations",
+          "description": "Disable xAI inline citation markdown"
+        },
+        {
+          "name": "--compact",
+          "description": "Render condensed output"
+        }
+      ],
+      "args": {
+        "name": "query",
+        "description": "Search query text",
+        "isOptional": true,
+        "isVariadic": true
+      }
+    },
+    {
+      "name": "local-provider",
+      "description": "Diagnose configured local OpenAI-compatible providers",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--model",
+          "description": "Model id to use for smoke (otherwise uses the first /models id)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--models-path",
+          "description": "Override models config path",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--timeout-ms",
+          "description": "Request timeout in milliseconds",
+          "args": {
+            "name": "int"
+          }
+        },
+        {
+          "name": "--smoke",
+          "description": "Run optional streaming chat smoke during status/diagnose"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON"
+        }
+      ],
+      "args": {
+        "name": "action",
+        "description": "Action",
+        "isOptional": true,
+        "suggestions": [
+          "status",
+          "diagnose",
+          "discover",
+          "models",
+          "smoke"
+        ]
+      }
+    },
+    {
+      "name": "model-presets",
+      "description": "Manage the signed model preset registry",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON"
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "Action",
+          "isOptional": true,
+          "suggestions": [
+            "status",
+            "refresh",
+            "rollback",
+            "pin",
+            "unpin",
+            "disable",
+            "enable"
+          ]
+        },
+        {
+          "name": "revision",
+          "description": "Accepted revision for pin or rollback",
+          "isOptional": true
+        }
+      ]
+    },
+    {
+      "name": "mcp-serve",
+      "description": "Serve GJC MCP compatibility bridges",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit machine-readable JSON"
+        },
+        {
+          "name": "--check",
+          "description": "Validate server configuration and print a smoke summary"
+        },
+        {
+          "name": "--attach-only",
+          "description": "Attach only to a live SDK broker; never start one (same as GJC_SDK_BROKER_AUTOSTART=0)"
+        }
+      ],
+      "args": {
+        "name": "server",
+        "description": "MCP server to run (sdk, coordinator, or hermes alias)",
+        "isOptional": true
+      }
+    },
+    {
+      "name": "mcp",
+      "description": "Register MCP servers that ordinary standalone sessions load at startup",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--project",
+          "description": "Write/read project scope (./.gjc/mcp.json) instead of user scope"
+        },
+        {
+          "name": "--force",
+          "description": "Overwrite an existing server during add"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit machine-readable JSON with sensitive values redacted"
+        },
+        {
+          "name": "--type",
+          "description": "Server transport type",
+          "args": {
+            "name": "type",
+            "suggestions": [
+              "stdio",
+              "http",
+              "sse"
+            ]
+          }
+        },
+        {
+          "name": "--command",
+          "description": "Stdio server command for add",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--url",
+          "description": "HTTP/SSE server URL for add",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--arg",
+          "description": "Argument passed to a stdio server (repeatable)",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--env",
+          "description": "Environment variable for stdio server as KEY=VALUE (repeatable)",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--header",
+          "description": "HTTP/SSE header as KEY=VALUE (repeatable; redacted in output)",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--cwd",
+          "description": "Working directory for stdio server",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--timeout",
+          "description": "Connection timeout in milliseconds",
+          "args": {
+            "name": "int"
+          }
+        },
+        {
+          "name": "--sharing",
+          "description": "MCP connection sharing mode",
+          "args": {
+            "name": "sharing",
+            "suggestions": [
+              "per-session",
+              "shared"
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "MCP action",
+          "isOptional": true,
+          "suggestions": [
+            "add",
+            "list",
+            "remove"
+          ]
+        },
+        {
+          "name": "name",
+          "description": "Server name",
+          "isOptional": true
+        },
+        {
+          "name": "commandArgs",
+          "description": "Command/URL and trailing args for add",
+          "isOptional": true,
+          "isVariadic": true
+        }
+      ]
+    },
+    {
+      "name": [
+        "contribute-pr",
+        "contribution-prep"
+      ],
+      "description": "Dump redacted context and prepare a fresh contribute-pr worker prompt",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--source-session-id",
+          "description": "Source session id to record in the manifest",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--artifact-root",
+          "description": "Directory where contribute-pr artifacts are written",
+          "args": {
+            "name": "value"
+          }
+        }
+      ]
+    },
+    {
+      "name": "deep-interview",
+      "description": "Run native GJC deep-interview workflow.\n\nAll deep-interview state operations go through this command — no gjc state needed:\n  read                Print the persisted envelope, revision, content sha, and any pending draft\n  write               One-shot incremental JSON merge into state; required --input '<json>'|@file\n                      must use the {\"state\":{...}} shape (--reset replaces; the locked intent\n                      contract survives a reset)\n  kickoff             Seed an interviewing session; --trace and --json are supported alongside\n                      --quick|--standard|--deep\n  write-spec          Persist a final spec through --write; --force only overwrites corrupt state\n  stage               Stage one JSON transition draft; required --for <transition> and --input\n                      '<json>'|@file use the {\"state\":{...}} shape\n  check               Dry-run the staged draft against current state (same merge apply performs)\n  apply               Commit the staged draft with runtime-owned revision+sha CAS\n  discard             Remove the pending draft\n  clear               Clear deep-interview state for the session (lifecycle passthrough)\n  approve-execution   Record the user's separate, explicit approval for a ready canonical Crystal\n  handoff             Hand off to the next workflow skill (lifecycle passthrough)\n  --crystallize       Promote a bounded authenticated conversation snapshot into a versioned\n                      Crystal; required --input '<crystallize JSON>'|@file and --slug <slug>\n\nCrystallize input must be a JSON object with these required fields (optional prior, removed_ids,\nresolved_open_gaps, resolved_conflicts, and their anchors may extend the object):\n  {\"snapshot\":{\"revision\":N,\"start\":N,\"end\":N,\"digest\":\"<sha256>\",\"messages\":[...]},\n   \"current_revision\":N,\"items\":[{\"id\":\"...\",\"kind\":\"goal|constraint|decision|acceptance_criterion|non_goal\",\n   \"classification\":\"confirmed|inferred|disputed\",\"statement\":\"...\",\"anchor\":{\"message_index\":N,\"quote\":\"...\"}}],\n   \"open_gaps\":[],\"conflicts\":[]}\nConfirmed items require a verbatim user anchor; inferred/disputed items must not be treated as\nconfirmed. The raw --input payload is bounded to 1 MiB; items are capped at 128 and each text\nfield at 10,000 characters, and snapshot messages must be contiguous, ordered, and cover\nstart..end (maximum 200 messages). The\ndigest/current_revision must match the live authenticated transcript. A ready Crystal persists as\ndeep-interview-<slug>-v<spec_version>.md;\nneeds-questions, stale, or superseded Crystal input does not publish a spec. Crystallize always\nleaves execution_approval as not-approved; approve-execution is a separate explicit transition.\n\nAmbiguity is runtime-owned: apply/write derive current_ambiguity from the latest valid scored\nround and clamp it to the deterministic floor. Sessions resolve from --session-id, payload\nsession_id, or GJC_SESSION_ID. A relative GJC_SESSION_FILE is resolved against the requested\nworkspace cwd, never the process launch directory.",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--quick",
+          "description": "Seed a quick deep-interview run"
+        },
+        {
+          "name": "--standard",
+          "description": "Seed a standard deep-interview run"
+        },
+        {
+          "name": "--deep",
+          "description": "Seed a deep deep-interview run"
+        },
+        {
+          "name": "--crystallize",
+          "description": "Crystallize a bounded conversation snapshot into a versioned spec"
+        },
+        {
+          "name": "--trace",
+          "description": "Run a bounded trace evidence pre-step before interview questions"
+        },
+        {
+          "name": "--threshold",
+          "description": "Override ambiguity threshold for kickoff",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--threshold-source",
+          "description": "Describe the threshold override source",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--session-id",
+          "description": "Route state/spec handoff through a session-scoped .gjc/_session-{sessionid} directory",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--input",
+          "description": "Required JSON object (or @file): generic api uses --input; write/stage use {\"state\":{...}}; crystallize uses snapshot/current_revision/items; payload <=1 MiB",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--for",
+          "description": "Transition for stage: initialize-context | record-round | update-facts | merge-state",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--reset",
+          "description": "With write: replace state instead of incremental merge"
+        },
+        {
+          "name": "--write",
+          "description": "Persist a final deep-interview spec through the sanctioned GJC CLI/API (requires --spec; positional write requires --input)"
+        },
+        {
+          "name": "--stage",
+          "description": "Spec stage for --write (currently \"final\")",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--slug",
+          "description": "Required with --crystallize; safe slug for .gjc/_session-{sessionid}/specs/deep-interview-<slug>.md",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--spec",
+          "description": "Final spec markdown or a path to the final spec markdown",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--handoff",
+          "description": "After --write, hand off to a workflow target (currently \"ralplan\")",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--deliberate",
+          "description": "Shortcut for --write handoff to ralplan in deliberate consensus mode"
+        },
+        {
+          "name": "--force",
+          "description": "Overwrite corrupt existing deep-interview state during --write"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON"
+        }
+      ]
+    },
+    {
+      "name": "migrate",
+      "description": "Import MCP servers, skills, slash commands, and instructions from other coding agents",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--from",
+          "description": "Source agent to import from (repeatable): claude-code | codex | opencode | all",
+          "isRepeatable": true,
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--project",
+          "description": "Write to the project scope (./.gjc) instead of the user scope (~/.gjc)"
+        },
+        {
+          "name": "--force",
+          "description": "Overwrite existing skills, commands, MCP servers, or instruction files instead of skipping them"
+        },
+        {
+          "name": "--dry-run",
+          "description": "Preview the migration without writing anything"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit a machine-readable JSON report"
+        }
+      ]
+    },
+    {
+      "name": "update",
+      "description": "Check for and install updates",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-f",
+            "--force"
+          ],
+          "description": "Force update"
+        },
+        {
+          "name": [
+            "-c",
+            "--check"
+          ],
+          "description": "Check for updates without installing"
+        },
+        {
+          "name": "--channel",
+          "description": "Release channel to update from (stable or nightly); defaults to the startup.updateChannel setting",
+          "args": {
+            "name": "value"
+          }
+        }
+      ],
+      "args": {
+        "name": "action",
+        "description": "Internal post-update recovery action (update-recovery)",
+        "isOptional": true,
+        "suggestions": [
+          "update-recovery"
+        ]
+      }
+    },
+    {
+      "name": "read",
+      "description": "Show what the read tool will return for a path or URL",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--truncation",
+          "description": "Which end of an over-budget result to keep",
+          "args": {
+            "name": "truncation",
+            "suggestions": [
+              "head",
+              "last",
+              "both"
+            ]
+          }
+        }
+      ],
+      "args": {
+        "name": "path",
+        "description": "Path or URL to read (append :sel for line ranges or raw mode, e.g. src/foo.ts:50-100)"
+      }
+    },
+    {
+      "name": "customize",
+      "description": "Inspect discovered customizations (MCP, skills, hooks, tools, extensions, commands, plugins)",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": [
+            "-j",
+            "--json"
+          ],
+          "description": "Emit machine-readable JSON with secrets redacted"
+        }
+      ],
+      "args": {
+        "name": "action",
+        "description": "Customize action",
+        "isOptional": true,
+        "suggestions": [
+          "doctor"
+        ]
+      }
+    },
+    {
+      "name": "plugin",
+      "description": "Manage plugins (install, uninstall, list, etc.)",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON"
+        },
+        {
+          "name": "--fix",
+          "description": "Attempt to fix issues (doctor)"
+        },
+        {
+          "name": "--migrate-plugins",
+          "description": "Run GJC plugin v1-to-v2 migration pre-flight"
+        },
+        {
+          "name": "--force",
+          "description": "Force install"
+        },
+        {
+          "name": "--dry-run",
+          "description": "Show actions without applying changes"
+        },
+        {
+          "name": [
+            "-l",
+            "--local"
+          ],
+          "description": "Operate on local plugin directory"
+        },
+        {
+          "name": "--enable",
+          "description": "Enable a feature",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--disable",
+          "description": "Disable a feature",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--set",
+          "description": "Set plugin config (key=value)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--scope",
+          "description": "Install scope: \"user\" (default) or \"project\"",
+          "args": {
+            "name": "scope",
+            "suggestions": [
+              "user",
+              "project"
+            ]
+          }
+        },
+        {
+          "name": "--user",
+          "description": "Install GJC plugin bundle into the user root"
+        },
+        {
+          "name": "--project",
+          "description": "Install GJC plugin bundle into the project root"
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "Plugin action",
+          "isOptional": true,
+          "suggestions": [
+            "install",
+            "uninstall",
+            "list",
+            "link",
+            "doctor",
+            "features",
+            "config",
+            "enable",
+            "disable",
+            "marketplace",
+            "discover",
+            "upgrade"
+          ]
+        },
+        {
+          "name": "targets",
+          "description": "Packages, paths, or plugin names",
+          "isOptional": true,
+          "isVariadic": true
+        }
+      ]
+    },
+    {
+      "name": "completion",
+      "description": "Generate shell completion specs",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--install",
+          "description": "Install the generated spec for inshellisense"
+        },
+        {
+          "name": "--dir",
+          "description": "Install directory (defaults to ~/.fig/autocomplete/build)",
+          "args": {
+            "name": "value"
+          }
+        },
+        {
+          "name": "--force",
+          "description": "Overwrite an existing non-GJC inshellisense index.js"
+        },
+        {
+          "name": "--json",
+          "description": "Output JSON instead of JavaScript or status text"
+        }
+      ],
+      "args": {
+        "name": "target",
+        "description": "Completion format",
+        "isOptional": true,
+        "suggestions": [
+          "inshellisense",
+          "fig"
+        ]
+      }
+    },
+    {
+      "name": "quick-lane",
+      "description": "Classify a task into the quick lane (bounded, direct execution) or the deep path (planning/interview)",
+      "options": [
+        {
+          "name": [
+            "-h",
+            "--help"
+          ],
+          "description": "Show help"
+        },
+        {
+          "name": "--json",
+          "description": "Output the decision as JSON"
+        }
+      ],
+      "args": [
+        {
+          "name": "action",
+          "description": "Action",
+          "suggestions": [
+            "classify"
+          ]
+        },
+        {
+          "name": "text",
+          "description": "Task text",
+          "isVariadic": true
+        }
+      ]
+    }
+  ]
+}

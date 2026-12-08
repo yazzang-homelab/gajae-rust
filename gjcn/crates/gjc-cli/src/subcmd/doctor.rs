@@ -28,7 +28,7 @@ pub fn def() -> CommandDef {
 }
 
 /// 수집기 이름(원본 `COLLECTORS` 순서).
-const COLLECTORS: &[&str] = &["runtime", "config", "permissions", "installation", "link", "credentials", "mcp", "service", "plugin", "native", "projection"];
+const COLLECTORS: &[&str] = &["runtime", "config", "permissions", "installation", "link", "credentials", "mcp", "service", "plugin", "native", "projection", "session"];
 
 fn depends_on(id: &str) -> &'static [&'static str] {
     if id == "projection" { &["config"] } else { &[] }
@@ -49,7 +49,7 @@ fn selected_collectors(options: &Options) -> Result<Vec<&'static str>, &'static 
     }
     if options.checks.is_empty() {
         for c in COLLECTORS {
-            if options.mode != doctor_args::Mode::DryRun || (*c != "native" && *c != "projection") {
+            if options.mode != doctor_args::Mode::DryRun || (*c != "native" && *c != "projection" && *c != "session") {
                 add(c, &mut wanted);
             }
         }
@@ -165,6 +165,102 @@ fn collect_projection(ctx: &Context) -> Vec<Value> {
     out
 }
 
+fn owner_check_to_value(c: gjc_session::doctor_owners::DoctorOwnerCheck) -> Value {
+    check(
+        &c.id,
+        &c.target_id,
+        vec![
+            ("execution", s(&c.execution)),
+            ("health", s(&c.health)),
+            ("evidenceLevel", s(&c.evidence_level)),
+            ("reasonCode", s(&c.reason_code)),
+            ("evidence", c.evidence),
+        ],
+    )
+}
+
+fn block_on_doctor_future<F: std::future::Future>(fut: F) -> Result<F::Output, String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => Ok(tokio::task::block_in_place(|| handle.block_on(fut))),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("Failed to create tokio runtime: {e}"))?;
+            Ok(rt.block_on(fut))
+        }
+    }
+}
+
+/// Session ownership collector (upstream `cli/doctor/session-owners.ts`).
+fn collect_session_owners(ctx: &Context) -> Vec<Value> {
+    let owners_dir = ctx.paths.home().join(gjc_session::ownership::SESSION_OWNERS_RELATIVE_DIR);
+    let owners_str = owners_dir.to_string_lossy().into_owned();
+    let target_id = gjc_session::doctor_owners::session_owners_target_id(&owners_str);
+
+    let absent = match std::fs::symlink_metadata(&owners_dir) {
+        Ok(_) => false,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if absent {
+        return ["session.owners.holders", "session.owners.sidecars"]
+            .into_iter()
+            .map(|id| {
+                check(
+                    id,
+                    &target_id,
+                    vec![
+                        ("execution", s("completed")),
+                        ("health", s("not_applicable")),
+                        ("evidenceLevel", s("observed")),
+                        ("reasonCode", s("session_owners_absent")),
+                    ],
+                )
+            })
+            .collect();
+    }
+
+    if ctx.options.mode == doctor_args::Mode::DryRun {
+        let counts = gjc_session::ownership::count_session_owner_entries(&owners_dir)
+            .map_err(|e| Some(super::doctor_core::io_errno(&e).to_string()));
+        let holders = check(
+            "session.owners.holders",
+            &target_id,
+            vec![
+                ("execution", s("blocked")),
+                ("health", s("unknown")),
+                ("evidenceLevel", s("observed")),
+                ("reasonCode", s("probe_not_permitted_in_preview")),
+            ],
+        );
+        let sidecars = owner_check_to_value(gjc_session::doctor_owners::sidecar_count_check(&target_id, counts));
+        return vec![holders, sidecars];
+    }
+
+    match block_on_doctor_future(gjc_session::doctor_owners::collect_session_owners_doctor_checks(
+        Some(ctx.paths.home()),
+        gjc_session::doctor_owners::SESSION_OWNER_RECHECK_MS,
+    )) {
+        Ok(checks) => checks.into_iter().map(owner_check_to_value).collect(),
+        Err(_) => {
+            let counts = gjc_session::ownership::count_session_owner_entries(&owners_dir)
+                .map_err(|e| Some(super::doctor_core::io_errno(&e).to_string()));
+            let holders = check(
+                "session.owners.holders",
+                &target_id,
+                vec![
+                    ("execution", s("blocked")),
+                    ("health", s("unknown")),
+                    ("evidenceLevel", s("observed")),
+                    ("reasonCode", s("probe_launch_failed")),
+                ],
+            );
+            let sidecars = owner_check_to_value(gjc_session::doctor_owners::sidecar_count_check(&target_id, counts));
+            vec![holders, sidecars]
+        }
+    }
+}
+
 fn run_collector(ctx: &mut Context, id: &str) -> Vec<Value> {
     match id {
         "runtime" => checks::collect_runtime(ctx),
@@ -177,6 +273,7 @@ fn run_collector(ctx: &mut Context, id: &str) -> Vec<Value> {
         "service" => checks::collect_services(ctx),
         "plugin" => checks::collect_plugins(ctx),
         "native" => collect_native(ctx),
+        "session" => collect_session_owners(ctx),
         _ => collect_projection(ctx),
     }
 }
@@ -365,4 +462,106 @@ fn run_broker_restart(options: &doctor_args::Options, io: &mut Io) {
         io.println(&format!("service.restart-owned: {kind}"));
     }
     io.code = if ok { 0 } else { EXIT_INCOMPLETE };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_options(mode: doctor_args::Mode, checks: Vec<&str>) -> Options {
+        Options {
+            mode,
+            json: true,
+            checks: checks.into_iter().map(str::to_string).collect(),
+            repair: None,
+            target_id: None,
+            scope: None,
+            timeout_ms: None,
+            drain_seconds: None,
+        }
+    }
+
+    #[test]
+    fn selected_collectors_includes_session_except_default_dry_run() {
+        let normal = selected_collectors(&test_options(doctor_args::Mode::Diagnose, vec![])).unwrap();
+        assert!(normal.contains(&"session"));
+        assert_eq!(normal.last(), Some(&"session"));
+
+        let dry_default = selected_collectors(&test_options(doctor_args::Mode::DryRun, vec![])).unwrap();
+        assert!(!dry_default.contains(&"session"));
+
+        let dry_explicit = selected_collectors(&test_options(doctor_args::Mode::DryRun, vec!["session"])).unwrap();
+        assert_eq!(dry_explicit, vec!["session"]);
+    }
+
+    #[test]
+    fn session_owners_collector_handles_absent_dry_run_and_live_claims() {
+        let _guard = crate::export_html::ownership_test_guard();
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let _ = gjc_session::ownership::reset_session_ownership_for_tests();
+        gjc_session::ownership::mode::with_test_hooks(|h| {
+            h.home_override = Some(home.path().to_path_buf());
+        });
+
+        let home_str = home.path().to_string_lossy().into_owned();
+        let paths = Paths::from_lookup(|k| if k == "HOME" { Some(home_str.clone()) } else { None }).unwrap();
+
+        // 1) Missing owners directory -> both checks are not_applicable (session_owners_absent).
+        let ctx_absent = checks::create_context(test_options(doctor_args::Mode::Diagnose, vec!["session"]), paths.clone(), cwd.path());
+        let absent = collect_session_owners(&ctx_absent);
+        assert_eq!(absent.len(), 2);
+        assert_eq!(absent[0]["id"], json!("session.owners.holders"));
+        assert_eq!(absent[0]["health"], json!("not_applicable"));
+        assert_eq!(absent[0]["reasonCode"], json!("session_owners_absent"));
+        assert_eq!(absent[1]["id"], json!("session.owners.sidecars"));
+        assert_eq!(absent[1]["health"], json!("not_applicable"));
+        assert_eq!(absent[1]["reasonCode"], json!("session_owners_absent"));
+
+        // 2) Acquire a live claim so owners dir exists with 1 sidecar.
+        let claim = block_on_doctor_future(gjc_session::claim_session_owner(
+            "sess-doctor-owners-test",
+            gjc_session::ClaimRequest::new(gjc_session::SessionOwnerBaseSurface::Terminal),
+        ))
+        .unwrap()
+        .unwrap();
+        let held = match claim {
+            gjc_session::SessionOwnerClaimResult::Claimed(c) => c,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+
+        // 3) Dry-run blocks holders probe with probe_not_permitted_in_preview, still counts sidecars.
+        let ctx_dry = checks::create_context(test_options(doctor_args::Mode::DryRun, vec!["session"]), paths.clone(), cwd.path());
+        let dry = collect_session_owners(&ctx_dry);
+        assert_eq!(dry.len(), 2);
+        assert_eq!(dry[0]["id"], json!("session.owners.holders"));
+        assert_eq!(dry[0]["execution"], json!("blocked"));
+        assert_eq!(dry[0]["health"], json!("unknown"));
+        assert_eq!(dry[0]["reasonCode"], json!("probe_not_permitted_in_preview"));
+        assert_eq!(dry[1]["id"], json!("session.owners.sidecars"));
+        assert_eq!(dry[1]["execution"], json!("completed"));
+        assert_eq!(dry[1]["health"], json!("ok"));
+        assert_eq!(dry[1]["reasonCode"], json!("session_owner_sidecars_within_limit"));
+        assert_eq!(dry[1]["evidence"]["count"], json!(1));
+
+        // 4) Normal run reports consistent holders (count=1, holderGone=0) and sidecars within limit.
+        let ctx_live = checks::create_context(test_options(doctor_args::Mode::Diagnose, vec!["session"]), paths, cwd.path());
+        let live = collect_session_owners(&ctx_live);
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0]["id"], json!("session.owners.holders"));
+        assert_eq!(live[0]["execution"], json!("completed"));
+        assert_eq!(live[0]["health"], json!("ok"));
+        assert_eq!(live[0]["reasonCode"], json!("session_owner_holders_consistent"));
+        assert_eq!(live[0]["evidence"]["count"], json!(1));
+        assert_eq!(live[0]["evidence"]["counts"]["holderGone"], json!(0));
+        assert_eq!(live[1]["id"], json!("session.owners.sidecars"));
+        assert_eq!(live[1]["health"], json!("ok"));
+        assert_eq!(live[1]["evidence"]["count"], json!(1));
+
+        held.release();
+        gjc_session::ownership::mode::with_test_hooks(|h| {
+            h.home_override = None;
+        });
+        let _ = gjc_session::ownership::reset_session_ownership_for_tests();
+    }
 }

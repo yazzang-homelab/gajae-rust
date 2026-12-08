@@ -29,6 +29,8 @@ pub fn openai_tiered_pricing(id: &str) -> Option<([f64; 4], [f64; 4])> {
         "gpt-6-sol" => ([2.0, 10.0, 0.2, 2.5], [4.0, 15.0, 0.4, 5.0]),
         "gpt-6.1-sol" => ([2.0, 10.0, 0.1, 2.5], [4.0, 15.0, 0.2, 5.0]),
         "gpt-6.1-terra" => ([1.0, 5.0, 0.05, 1.25], [2.0, 7.5, 0.1, 2.5]),
+        "gpt-6.2-astra" => ([8.0, 40.0, 0.4, 10.0], [16.0, 60.0, 0.8, 20.0]),
+        "gpt-6.2-sol" => ([2.0, 10.0, 0.1, 2.5], [4.0, 15.0, 0.2, 5.0]),
         "gpt-6-luna" => ([0.1, 0.5, 0.01, 0.125], [0.2, 0.75, 0.02, 0.25]),
         "gpt-5.6" | "gpt-5.6-sol" => sol,
         "gpt-5.6-terra" => ([2.0, 12.0, 0.2, 2.5], [4.0, 18.0, 0.4, 5.0]),
@@ -120,12 +122,25 @@ fn discovered_long_context_cost(model: &Model, input_tokens: f64) -> Option<Mode
     (input_tokens > p.threshold).then_some(p.cost)
 }
 
+/// 원본 `ANTHROPIC_FABLE_ID`: 직접 Messages API의 Claude Fable 5.x는 1시간 캐시 쓰기를 기본 입력 단가의 2배로 계산한다.
+fn is_direct_fable_5(provider: &str, api: &str, id: &str) -> bool {
+    if provider != "anthropic" || api != "anthropic-messages" {
+        return false;
+    }
+    static RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"^claude-fable-5(?:-\d)?(?:-\d{8})?$").expect("정규식"));
+    RE.is_match(id)
+}
+
 /// 원본 `getAnthropicCacheWriteOneHourRate`: 1시간 캐시 쓰기 단가($/1M). 단가가 하나뿐인 모델은 `None`.
 pub fn anthropic_cache_write_one_hour_rate(model: &Model, input_tokens: f64) -> Option<f64> {
     let above = input_tokens > HAIKU_5_5_LONG_CONTEXT_THRESHOLD;
     let api = model.api.as_str();
     if is_direct_haiku_5_5(&model.provider, api, &model.id) {
         return Some(if above { HAIKU_5_5_CACHE_WRITE_1H_LONG } else { HAIKU_5_5_CACHE_WRITE_1H_STANDARD });
+    }
+    if is_direct_fable_5(&model.provider, api, &model.id) {
+        return Some(round9(2.0 * model.cost.input));
     }
     if is_bedrock_haiku(&model.provider, api, &model.id) {
         let m = if above { BEDROCK_HAIKU_5_5_LONG_CONTEXT_MULTIPLIER } else { 1.0 };
@@ -236,5 +251,28 @@ mod tests {
         let mut u = usage(200_001, 1_000_000, 0, 0);
         calculate_cost(&m, &mut u);
         assert!((u.cost.output - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fable_5_2_one_hour_cache_and_gpt_6_2_pricing() {
+        let fable = model("anthropic", Api::AnthropicMessages, "claude-fable-5-2", [8.0, 40.0, 0.8, 10.0]);
+        assert_eq!(anthropic_cache_write_one_hour_rate(&fable, 10_000.0), Some(16.0));
+        let fable5 = model("anthropic", Api::AnthropicMessages, "claude-fable-5", [10.0, 50.0, 1.0, 12.5]);
+        assert_eq!(anthropic_cache_write_one_hour_rate(&fable5, 0.0), Some(20.0));
+        let bedrock_fable = model("amazon-bedrock", Api::BedrockConverseStream, "us.anthropic.claude-fable-5-2", [8.0, 40.0, 0.8, 10.0]);
+        assert_eq!(anthropic_cache_write_one_hour_rate(&bedrock_fable, 0.0), None);
+
+        let astra = model("openai", Api::OpenAiResponses, "gpt-6.2-astra", [0.0; 4]);
+        let mut u = usage(272_000, 1_000_000, 0, 0);
+        calculate_cost(&astra, &mut u);
+        assert!((u.cost.output - 40.0).abs() < 1e-9);
+        let mut u_long = usage(272_001, 1_000_000, 0, 0);
+        calculate_cost(&astra, &mut u_long);
+        assert!((u_long.cost.output - 60.0).abs() < 1e-9);
+
+        let sol = model("openai-codex", Api::OpenAiCodexResponses, "gpt-6.2-sol", [0.0; 4]);
+        let mut u_sol = usage(300_000, 1_000_000, 0, 0);
+        calculate_cost(&sol, &mut u_sol);
+        assert!((u_sol.cost.output - 15.0).abs() < 1e-9);
     }
 }

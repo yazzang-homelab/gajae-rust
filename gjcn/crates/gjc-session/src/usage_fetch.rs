@@ -90,11 +90,7 @@ fn client() -> &'static reqwest::Client {
 
 // ── 공급자 구현 공용 ─────────────────────────────────────────────────────────────
 
-mod antigravity;
-pub(crate) use antigravity::user_agent as antigravity_user_agent;
-pub(crate) use gemini::user_agent as gemini_cli_user_agent;
 mod copilot;
-mod gemini;
 mod grok;
 mod kimi;
 mod zai;
@@ -209,8 +205,8 @@ impl UsageRequest {
     }
 }
 
-/// 원본 `DEFAULT_USAGE_PROVIDER_DESCRIPTORS`의 공급자(차례 그대로).
-pub const PROVIDERS: [&str; 8] = ["openai-codex", "kimi-code", "google-antigravity", "google-gemini-cli", "anthropic", "zai", "github-copilot", "grok-build"];
+/// 원본 `DEFAULT_USAGE_PROVIDER_DESCRIPTORS`의 공급자(차례 그대로, #8197).
+pub const PROVIDERS: [&str; 6] = ["openai-codex", "kimi-code", "anthropic", "zai", "github-copilot", "grok-build"];
 
 /// 사용량 구현이 있는 공급자인가(원본 `#usageProviderResolver`).
 pub fn has_impl(provider: &str) -> bool {
@@ -222,8 +218,7 @@ pub fn supports(provider: &str, kind: &str, data: &Map<String, Value>) -> bool {
     let truthy = |k: &str| data_str(data, k).is_some_and(|s| !s.is_empty());
     match provider {
         "openai-codex" | "kimi-code" | "anthropic" => kind == "oauth",
-        "google-gemini-cli" => kind == "oauth" && truthy("access"),
-        "google-antigravity" | "grok-build" => true,
+        "grok-build" => true,
         "zai" => kind == "api_key",
         "github-copilot" => if kind == "oauth" { truthy("refresh") || truthy("access") } else { truthy("key") },
         _ => false,
@@ -393,14 +388,12 @@ async fn fetch_uncached(agent_db: &Path, request: &UsageRequest) -> Option<Value
     fetch_provider_timed(fetch_with_auth_recovery(agent_db, &mut request), &provider).await.ok().flatten()
 }
 
-/// 공급자 구현(원본 `provider.fetchUsage`).
+/// 공급자 구현(원본 `provider.fetchUsage`, #8197).
 async fn fetch_provider(request: &UsageRequest) -> ProviderResult {
     match request.provider.as_str() {
         "anthropic" => Ok(claude::fetch(request).await),
         "openai-codex" => codex::fetch(request).await,
         "kimi-code" => kimi::fetch(request).await,
-        "google-antigravity" => antigravity::fetch(request).await,
-        "google-gemini-cli" => gemini::fetch(request).await,
         "zai" => zai::fetch(request).await,
         "github-copilot" => copilot::fetch(request).await,
         "grok-build" => grok::fetch(request).await,
@@ -412,7 +405,7 @@ async fn fetch_provider(request: &UsageRequest) -> ProviderResult {
 async fn fetch_provider_timed(fut: impl std::future::Future<Output = Result<Option<Value>, ProviderError>>, provider: &str) -> Result<Option<Value>, ProviderError> {
     match tokio::time::timeout(Duration::from_millis(REQUEST_TIMEOUT_MS), fut).await {
         Ok(r) => r,
-        Err(_) if matches!(provider, "google-gemini-cli" | "google-antigravity" | "grok-build") => Err(ProviderError::Failed("The operation timed out.".into())),
+        Err(_) if provider == "grok-build" => Err(ProviderError::Failed("The operation timed out.".into())),
         Err(_) => Ok(None),
     }
 }
@@ -666,7 +659,8 @@ fn identifiers(report: &Value) -> Vec<String> {
         ids.push(format!("email:{}", email.to_lowercase()));
     }
     if provider == "openai-codex" || provider == "anthropic" {
-        let org = if provider == "anthropic" { meta_str(report, "orgId").filter(|s| !s.is_empty()) } else { None };
+        // #8007: 하나의 계정이 여러 Anthropic 조직 또는 ChatGPT 워크스페이스에 로그인할 수 있으며 각각 독립 한도를 가진다.
+        let org = meta_str(report, "orgId").filter(|s| !s.is_empty());
         return match org {
             Some(org) => ids.iter().map(|i| format!("{provider}:{i}|org:{org}").to_lowercase()).collect(),
             None => ids.iter().map(|i| format!("{provider}:{}", i.to_lowercase())).collect(),
@@ -1022,6 +1016,8 @@ mod codex {
         }
         if let Some(a) = &account {
             metadata.insert("accountId".into(), json!(a));
+            // #8007: ChatGPT workspace id를 orgId로 실어 워크스페이스별 사용량 보고서가 합쳐지지 않게 한다.
+            metadata.insert("orgId".into(), json!(a));
         }
         Ok(Some(json!({"provider": "openai-codex", "fetchedAt": js_num(now), "limits": limits, "metadata": metadata, "raw": payload})))
     }
@@ -1332,6 +1328,10 @@ mod tests {
         assert_eq!(out[0]["fetchedAt"], json!(2));
         assert_eq!(out[0]["metadata"]["accountId"], json!("acc"));
         assert_eq!(out[0]["metadata"]["user"], json!("u"));
+        // #8007: OpenAI Codex reports with same email and different workspace orgIds stay separate.
+        let ws1 = json!({"provider": "openai-codex", "fetchedAt": 1, "limits": [{"id": "openai-codex:primary"}], "metadata": {"email": "u@x.io", "accountId": "ws-1", "orgId": "ws-1"}});
+        let ws2 = json!({"provider": "openai-codex", "fetchedAt": 2, "limits": [{"id": "openai-codex:primary"}], "metadata": {"email": "u@x.io", "accountId": "ws-2", "orgId": "ws-2"}});
+        assert_eq!(dedupe(vec![ws1, ws2]).len(), 2);
     }
 
     #[test]

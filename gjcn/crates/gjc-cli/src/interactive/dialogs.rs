@@ -157,7 +157,9 @@ impl Component for HookEditor {
         }
         if matches_key(data, "escape") || matches_app_interrupt(data) || matches_app_clear(data) {
             (self.on_cancel)();
-        } else if matches_key(data, "enter") || matches_key(data, "return") || matches_key(data, "ctrl+enter") {
+        } else if !gjc_tui::keys::is_bare_line_feed(data)
+            && (matches_key(data, "enter") || matches_key(data, "return") || matches_key(data, "ctrl+enter"))
+        {
             (self.on_submit)(self.editor.get_text());
         } else {
             self.editor.handle_input(data);
@@ -198,5 +200,32 @@ impl App {
         let result = self.wait_slot(&slot).await.flatten();
         self.close_selector();
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_editor_prompt_style_bare_lf_inserts_newline_instead_of_submitting() {
+        gjc_ui::theme_state::init_theme(false, None, None, None, None, false);
+        let submitted: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let sub_clone = submitted.clone();
+        let mut editor = HookEditor::new(
+            "Goal",
+            true,
+            Box::new(move |text| *sub_clone.borrow_mut() = Some(text)),
+            Box::new(|| {}),
+        );
+        editor.handle_input("line1");
+        // #7812: bare LF (\n / Ctrl+J) must insert a newline, NOT submit.
+        editor.handle_input("\n");
+        assert!(submitted.borrow().is_none(), "bare LF must not submit");
+        editor.handle_input("line2");
+        assert_eq!(editor.editor.get_text(), "line1\nline2");
+        // Carriage return (\r / Enter) still submits.
+        editor.handle_input("\r");
+        assert_eq!(submitted.borrow().as_deref(), Some("line1\nline2"));
     }
 }

@@ -34,11 +34,27 @@ struct Active {
     handler: Option<SelectorHandler>,
 }
 
+/// Background session-list load payload: rows + optional held-session probe map.
+pub type SessionListPayload = (
+    Vec<gjc_ui::components::session_selector::SessionRow>,
+    Option<std::collections::HashMap<String, gjc_session::ownership::SessionHeldError>>,
+);
+
 /// 다른 스레드가 읽는 중인 세션 목록(원본 `showSessionSelector`의 `await listForResumePickerReadOnly()`): 다 읽으면 선택기를 연다.
 pub struct PendingSessions {
-    pub rx: std::sync::mpsc::Receiver<Vec<gjc_ui::components::session_selector::SessionRow>>,
+    pub rx: std::sync::mpsc::Receiver<SessionListPayload>,
     /// 요청 시점의 열린 세션 파일(삭제·별 표시가 활성 세션을 가려내는 데 쓴다).
     pub current: Option<String>,
+}
+
+/// 세션 선택기 안에서 진행 중인 비동기 `Continue here` 인계(원본 `SessionSelectorComponent` `HandingOver`).
+pub struct PendingHandover {
+    pub selector: Rc<RefCell<gjc_ui::components::session_selector::SessionSelectorComponent>>,
+    pub rx: std::sync::mpsc::Receiver<(
+        gjc_ui::components::session_selector::HandoverOutcome,
+        Option<gjc_session::ownership::SessionOwnerClaim>,
+    )>,
+    pub generation: u64,
 }
 
 pub struct SelectorState {
@@ -48,27 +64,54 @@ pub struct SelectorState {
     active: Option<Active>,
     next_id: u64,
     pub pending_sessions: Option<PendingSessions>,
+    pub pending_handover: Option<PendingHandover>,
+    /// `Continue here` 인계로 먼저 획득해 둔 입장 클레임(실제 `resume` 전환이 끝날 때까지 유지).
+    pub handover_claim: Option<(String, gjc_session::ownership::SessionOwnerClaim)>,
 }
 
 impl SelectorState {
     pub fn new(editor_container: Rc<RefCell<Container>>) -> Self {
-        Self { editor_container, events: Rc::new(RefCell::new(VecDeque::new())), active: None, next_id: 0, pending_sessions: None }
+        Self {
+            editor_container,
+            events: Rc::new(RefCell::new(VecDeque::new())),
+            active: None,
+            next_id: 0,
+            pending_sessions: None,
+            pending_handover: None,
+            handover_claim: None,
+        }
     }
 }
 
 impl App {
     /// 원본 `showSelector`: `component`를 입력창 자리에 끼우고 `focus`에 키 입력을 준다.
-    pub fn open_selector(&mut self, component: ComponentRef, focus: ComponentRef, handler: SelectorHandler) {
+    /// 열린 선택기의 세대 번호(`#selectorGeneration`)를 돌려준다.
+    pub fn open_selector(&mut self, component: ComponentRef, focus: ComponentRef, handler: SelectorHandler) -> u64 {
         {
             let mut c = self.sel.editor_container.borrow_mut();
             c.detach_all();
             c.add_child(component);
         }
-        self.sel.next_id += 1;
-        self.sel.active = Some(Active { id: self.sel.next_id, handler: Some(handler) });
+        self.sel.next_id = self.sel.next_id.saturating_add(1);
+        let id = self.sel.next_id;
+        self.sel.active = Some(Active { id, handler: Some(handler) });
         self.sel.events.borrow_mut().clear();
         self.tui.set_focus(Some(focus));
         self.dirty.set(true);
+        id
+    }
+
+    /// 현재 열려 있는 선택기의 세대 번호(닫혀 있으면 `None`).
+    pub fn active_selector_generation(&self) -> Option<u64> {
+        self.sel.active.as_ref().map(|a| a.id)
+    }
+
+    /// `generation`이 현재 열려 있는 선택기와 일치할 때만 닫는다(원본 `#selectorGeneration` 가드).
+    /// 이미 다른 선택기로 바뀐 뒤에 도착한 낡은 `done()` 호출은 무시한다.
+    pub fn close_selector_if_generation(&mut self, generation: u64) {
+        if self.sel.active.as_ref().is_some_and(|a| a.id == generation) {
+            self.close_selector();
+        }
     }
 
     /// 원본 `done()`(`restoreComposer`): 선택기를 걷어 내고 입력창과 포커스를 되돌린다.
@@ -76,6 +119,8 @@ impl App {
         if self.sel.active.take().is_none() {
             return;
         }
+        self.sel.next_id = self.sel.next_id.saturating_add(1);
+        self.sel.pending_handover = None;
         // 원본 `restoreComposer`: 펫이 켜져 있으면 프레임 에디터를, 아니면 컴포저를 되돌린다(포커스는 언제나 안쪽 편집기).
         let mounted: ComponentRef = self.pet.borrow().composer_component();
         {
@@ -103,11 +148,43 @@ impl App {
         // 세션 목록 읽기가 끝났으면 선택기를 연다(읽는 동안 입력·렌더는 멈추지 않는다).
         if let Some(pending) = self.sel.pending_sessions.as_ref() {
             match pending.rx.try_recv() {
-                Ok(rows) => {
+                Ok((rows, held)) => {
                     let current = self.sel.pending_sessions.take().and_then(|p| p.current);
-                    self.open_session_selector(rows, current);
+                    self.open_session_selector(rows, current, held);
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.sel.pending_sessions = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        // 진행 중인 `Continue here` 비동기 인계 결과를 선택기에 반영한다.
+        if let Some(pending) = self.sel.pending_handover.as_ref() {
+            match pending.rx.try_recv() {
+                Ok((outcome, claim)) => {
+                    let pending = self.sel.pending_handover.take();
+                    if let Some(pending) = pending
+                        && self.sel.active.as_ref().is_some_and(|a| a.id == pending.generation)
+                    {
+                        if let Some(claim) = claim {
+                            let sid = claim.session_id().to_string();
+                            self.sel.handover_claim = Some((sid, claim));
+                        }
+                        pending.selector.borrow_mut().finish_handover(outcome);
+                        self.dirty.set(true);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let pending = self.sel.pending_handover.take();
+                    if let Some(pending) = pending
+                        && self.sel.active.as_ref().is_some_and(|a| a.id == pending.generation)
+                    {
+                        pending.selector.borrow_mut().finish_handover(
+                            gjc_ui::components::session_selector::HandoverOutcome::Failed(
+                                "The session handover task ended unexpectedly.".into(),
+                            ),
+                        );
+                        self.dirty.set(true);
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }

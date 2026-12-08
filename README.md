@@ -1,29 +1,33 @@
 # gajae-rust (gjcn)
 
-[gajae-code](https://github.com/Yeachan-Heo/gajae-code)(gjc 0.20.0, TypeScript/Bun)를 Rust로 다시 구현한 코딩 에이전트다. 실행 파일 이름은 `gjcn`이다.
-일부 핫패스(유니코드 폭 계산 등)는 Zig로 짜서 정적 라이브러리로 링크한다.
+[gajae-code](https://github.com/Yeachan-Heo/gajae-code)(gjc 0.22.5-dev, TypeScript/Bun)를 Rust로 다시 구현한 코딩 에이전트다. 실행 파일 이름은 `gjcn`이다.
+기본 빌드는 순수 Rust이며, 일부 핫패스(`gjc-hot`)는 선택 기능(`--features zig`)으로 Zig 정적 라이브러리를 링크할 수 있다.
 
-A Rust (+ Zig hot paths) reimplementation of the gajae-code coding agent (gjc 0.20.0). The binary is `gjcn`.
-It reads and writes gjc's data as-is (session JSONL, `config.yml`, `models.yml`, SDK protocol), and every ported behaviour was checked against the original binary with differential probes.
+A Rust (pure Rust by default, optional Zig hot paths) reimplementation of the gajae-code coding agent (synced to upstream `dev` gjc 0.22.5). The binary is `gjcn`.
+It reads and writes gjc's data as-is (session JSONL, `config.yml`, `models.yml`, session ownership sidecars, SDK protocol), and every ported behaviour was checked against the original binary with differential probes.
 
 ## 상태
 
-- 동작 기준은 gjc 0.20.0(원본 커밋 `b4127889c4a849133f868cbf8f4d5a65126baec4`)이다. 원본과 다르게 한 곳은 속도·자원·안정성처럼 사용자에게 이득인 쪽뿐이고, 모두 `appclone/`에 적었다.
-- 기능별 이식 현황: [`appclone/features.csv`](appclone/features.csv). 수용 기준과 실측: [`appclone/mvp.md`](appclone/mvp.md).
-- 원본 대비 실측(모의 공급자, 같은 호스트):
+- 동작 기준은 upstream `Yeachan-Heo/gajae-code` `dev` (`gjc 0.22.5`, 커밋 `253a42a8593c3b126661ab70f760f98f7d3a91c7`, v0.20.0 `b4127889c4` 대비 +1,472커밋 반영)이다. 원본과 다르게 한 곳은 속도·자원·안정성처럼 사용자에게 이득이 되는 쪽뿐이고, 모두 `appclone/`에 적었다.
+- 기능별 이식 현황: [`appclone/features.csv`](appclone/features.csv). 수용 기준과 실측: [`appclone/mvp.md`](appclone/mvp.md). 대조 결과: [`appclone/parity.md`](appclone/parity.md).
+- 원본 `gjc-dev` (0.22.5) 대비 실측 (모의 공급자, 유휴 호스트, `appclone/bench/after-dev-*` · `appclone/bench/tui/after-dev/`):
 
-  |항목|gjc 0.20.0|gjcn|
-  |---|---|---|
-  |시작→첫 모델 요청|4436 ms|93 ms|
-  |도구 왕복(8회 시나리오)|29.6 ms|2.1 ms|
-  |최대 RSS(도구 8회)|449 MB|44 MB|
-  |3시간 TUI soak RSS(처음/최대/끝)|376/784/597 MB|99/122/115 MB|
+  |항목|gjc-dev 0.22.5|gjcn 0.22.5|비율|
+  |---|---:|---:|---:|
+  |헤드리스 S1 벽시계 / 시작→첫 모델 요청|7,224.8 / 6,406.2 ms|606.9 / 563.2 ms|**11.9× / 11.4×**|
+  |헤드리스 S2 도구 왕복 (1회)|246.7 ms|7.0 ms|**35.2×**|
+  |헤드리스 S3 도구 왕복 (8회) / 최대 RSS|84.3 ms / 580.8 MB|6.0 ms / 76.1 MB|**14.1× / 7.6×**|
+  |헤드리스 S4 8도구·2만 줄 벽시계|8,127.3 ms|754.9 ms|**10.8×**|
+  |TUI 첫 프레임 (`20ps-x200` ~ `1000ps-x6000`)|4,280.3 ~ 7,087.6 ms|269.6 ~ 291.6 ms|**15.9× ~ 24.3×**|
+  |TUI 스트리밍 중 키 p95 (`1000ps-x6000-sdk2`)|987.4 ms (8 miss)|17.6 ms (0 miss)|**56.1×**|
+  |TUI 델타→표시 p95 / 최대 RSS (`1000ps-x6000-sdk2`)|7,435.1 ms / 1,348 MB|83.7 ms / 108 MB|**88.8× / 12.5×**|
+  |3시간 TUI soak RSS(처음/최대/끝, v0.20.0 기준)|376/784/597 MB|99/122/115 MB|**~5×**|
 
-  측정 방법과 조건은 `appclone/mvp.md`에 있다.
+  측정 방법과 전 시나리오 표는 `appclone/mvp.md`와 `appclone/bench/MEASUREMENT.md`에 있다.
 
 ## 빌드
 
-필요한 것: Rust 1.99 이상(edition 2024), Zig 0.17.x(`PATH`의 `zig` 또는 `ZIG` 환경변수), x86-64-v3 CPU, Linux.
+필요한 것: Rust 1.99 이상(edition 2024), x86-64-v3 CPU, Linux (`gjc-hot`은 기본 순수 Rust 빌드; Zig 0.17.x는 `--features zig` 사용 시에만 필요).
 
 ```sh
 cd gjcn

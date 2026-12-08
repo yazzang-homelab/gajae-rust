@@ -13,12 +13,7 @@ use std::sync::OnceLock;
 const BUNDLED: &str = include_str!("../data/models.json");
 const MAX_MODEL_ID_LENGTH: usize = 200;
 const THINKING_ORDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
-const RETIRED: [&str; 4] = [
-    "google-antigravity/gemini-3.1-pro-high",
-    "google-antigravity/gemini-3.7-flash-high",
-    "google-antigravity/gemini-3.7-flash-low",
-    "google-antigravity/gemini-3.7-flash-medium",
-];
+const RETIRED: &[&str] = gjc_ai::model_family::RETIRED_MODEL_KEYS;
 
 /// `--list-models`와 선택자 해석이 함께 쓰는 모델. api가 3종 밖이면 `model`은 `None`.
 #[derive(Debug, Clone)]
@@ -189,7 +184,7 @@ pub fn supports_reasoning_control(m: &Model) -> bool {
         }
         Api::OpenAiResponses | Api::OpenAiCodexResponses | Api::AzureOpenAiResponses => explicit.unwrap_or_else(|| is_audited_reasoning_transport(m)),
         // 원본은 위 분기에 안 걸린 전송은 모두 `true`.
-        Api::AnthropicMessages | Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::GrokCliResponses => true,
+        Api::AnthropicMessages | Api::BedrockConverseStream | Api::GoogleGenerativeAi | Api::GoogleVertex | Api::OllamaChat | Api::GrokCliResponses | Api::AntigravityAcp => true,
     }
 }
 
@@ -471,5 +466,29 @@ mod tests {
         assert!(!is_safe_model_id("a\u{7}b"));
         assert!(!is_safe_model_id(&"x".repeat(201)));
         assert!(is_safe_model_id("gpt-5"));
+    }
+
+    #[test]
+    fn 최신_번들_모델과_제거된_공급자를_반영한다() {
+        let all = bundled();
+        let has = |p: &str, id: &str| all.iter().any(|m| m.provider == p && m.id == id);
+        // #7778: Claude Fable 5.2 (Bedrock us./global. profile-only; no bare Fable 5.2, no retired EU Fable 5.1)
+        assert!(has("anthropic", "claude-fable-5-2"));
+        assert!(has("amazon-bedrock", "us.anthropic.claude-fable-5-2"));
+        assert!(has("amazon-bedrock", "global.anthropic.claude-fable-5-2"));
+        assert!(!has("amazon-bedrock", "anthropic.claude-fable-5-2"));
+        assert!(!has("amazon-bedrock", "eu.anthropic.claude-fable-5-2"));
+        assert!(!has("amazon-bedrock", "eu.anthropic.claude-fable-5-1"));
+        assert!(is_retired("amazon-bedrock", "eu.anthropic.claude-fable-5-1"));
+        // #7862: GPT-6.2 Astra & Sol
+        assert!(has("openai", "gpt-6.2-astra"));
+        assert!(has("openai", "gpt-6.2-sol"));
+        assert!(has("openai-codex", "gpt-6.2-astra"));
+        assert!(has("openai-codex", "gpt-6.2-sol"));
+        // #7755: Gemini 4 Carbon
+        assert!(has("google", "gemini-4-carbon"));
+        assert!(has("google-vertex", "gemini-4-carbon"));
+        // #8197: google-antigravity & google-gemini-cli removed
+        assert!(!bundled_providers().any(|p| p == "google-antigravity" || p == "google-gemini-cli"));
     }
 }

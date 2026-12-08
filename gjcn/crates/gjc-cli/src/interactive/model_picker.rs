@@ -17,7 +17,10 @@ use gjc_tui::component::ComponentRef;
 use gjc_tui::text::Ellipsis;
 use gjc_tui::utils::truncate_to_width;
 use gjc_ui::components::model_preset_landing::{PresetAction, PresetLanding};
-use gjc_ui::components::model_selector::{ModelItem, ModelSelection, ModelSelector, ModelSelectorData, ROLES, RoleAssign};
+use gjc_ui::components::model_selector::{
+    ModelItem, ModelSelection, ModelSelector, ModelSelectorData, ROLES, RoleAssign,
+    ScopedCatalogReader, model_supports_thinking_off, selectable_thinking_levels,
+};
 use serde_json::{Value, json};
 
 use super::driver::App;
@@ -96,22 +99,17 @@ fn fallback_efforts(m: &gjc_core::Model) -> Vec<&'static str> {
     }
 }
 
-/// 원본 `getSelectableThinkingLevels`: `off` + 모델이 받는 단계.
+/// 원본 `getSelectableThinkingLevels`: `off`(Fable 5.2+ 등 항상 켜짐 모델은 생략, #7778) + 모델이 받는 단계.
 fn selectable_levels(lm: &ListedModel) -> Vec<String> {
-    let mut levels = vec!["off".to_string()];
-    if let Some(m) = &lm.model {
-        let efforts = match crate::host::meta::supported_efforts(m) {
+    let efforts: Vec<&str> = match &lm.model {
+        Some(m) => match crate::host::meta::supported_efforts(m) {
             Ok(v) => v,
             Err(_) if m.thinking.is_none() && supports_reasoning_control(m) => fallback_efforts(m),
             Err(_) => Vec::new(),
-        };
-        for e in efforts {
-            if !levels.iter().any(|l| l == e) {
-                levels.push(e.to_string());
-            }
-        }
-    }
-    levels
+        },
+        None => Vec::new(),
+    };
+    selectable_thinking_levels(&lm.id, &efforts, None)
 }
 
 /// 모델이 추론 단계를 가지는가: 카탈로그의 `thinking`이 있거나, 없어도 추론 제어가 있으면 원본이 단계를 추정해 채운다(`inferModelThinking`).
@@ -138,6 +136,7 @@ fn item_of(registry: &ModelRegistry, lm: &ListedModel) -> ModelItem {
         reasoning_control: m.is_some_and(supports_reasoning_control),
         always_explicit: matches!(lm.provider.as_str(), "openai" | "openai-codex") || m.is_some_and(is_direct_xai_effort_model),
         levels: selectable_levels(lm),
+        supports_thinking_off: Some(model_supports_thinking_off(&lm.id)),
         billing: billing_label(registry, lm),
         ..Default::default()
     }
@@ -274,11 +273,19 @@ fn role_bindings(registry: &ModelRegistry, settings: &Settings, rt: &Runtime, ro
         .collect()
 }
 
-fn selector_data(app: &App, rt: &Runtime, registry: &ModelRegistry, settings: &Settings, lazy_canonical: bool) -> ModelSelectorData {
-    let listing = registry.listing();
+/// 한 번의 선택기 구성 패스 안에서 `registry.listing()`을 한 번만 읽는다(`#7971`, `ScopedCatalogReader`).
+fn selector_data<F: FnOnce() -> Vec<ListedModel>>(
+    app: &App,
+    rt: &Runtime,
+    registry: &ModelRegistry,
+    catalog: &mut ScopedCatalogReader<ListedModel, F>,
+    settings: &Settings,
+    lazy_canonical: bool,
+) -> ModelSelectorData {
+    let listing = catalog.get();
     let items: Vec<ModelItem> = listing.iter().map(|lm| item_of(registry, lm)).collect();
     // 프리셋 첫 화면으로 열면 canonical 탭 자료는 모델 보기로 넘어갈 때 만든다(원본 `#initializeCatalogView`의 늦은 적재).
-    let canonical = if lazy_canonical { Vec::new() } else { canonical_items(registry, &listing) };
+    let canonical = if lazy_canonical { Vec::new() } else { canonical_items(registry, listing) };
     let mut providers: Vec<String> = items.iter().map(|i| i.provider.clone()).collect();
     providers.extend(LOCAL_PROVIDERS.iter().map(|p| (*p).to_string()));
     providers.sort();
@@ -305,6 +312,19 @@ fn selector_data(app: &App, rt: &Runtime, registry: &ModelRegistry, settings: &S
     }
 }
 
+/// 선택이 DEFAULT 대상을 포함하는가(`#8162/#8163`).
+pub(super) fn selection_includes_default(selection: &ModelSelection) -> bool {
+    selection.role == Some("default")
+        || selection
+            .roles
+            .as_ref()
+            .is_some_and(|roles| roles.contains(&"default"))
+}
+
+const DEFAULT_MODEL_QUEUED_STATUS: &str = "Default model change queued until the agent is idle.";
+const DEFAULT_MODEL_ALREADY_PENDING_STATUS: &str =
+    "A default model change is already queued until the agent is idle; pick again after it applies.";
+
 /// 원본 `showModelSelector`(`/model`·Ctrl+L·Alt+P). `temporary`면 임시 전용(`temporaryOnly`)이다.
 pub fn open(app: &mut App, rt: &Runtime, temporary: bool) {
     open_with(app, rt, temporary, false);
@@ -324,10 +344,11 @@ fn open_with(app: &mut App, rt: &Runtime, temporary: bool, focus_smart_routing: 
         }
     };
     let settings = Settings::load(&app.paths, &app.cwd);
+    let mut scoped_catalog = ScopedCatalogReader::new(|| registry.listing());
     // 원본 첫 보기: 임시 전용·검색 씨앗·`--models` 범위가 없으면 프리셋 첫 화면(`presets`), 프리셋이 하나도 없으면 모델 보기.
     let roles = load_roles(app, rt, &registry, &settings);
     let landing = if temporary { None } else { super::model_presets::landing_data(app, rt, &registry, &settings, &roles) };
-    let data = selector_data(app, rt, &registry, &settings, landing.is_some());
+    let data = selector_data(app, rt, &registry, &mut scoped_catalog, &settings, landing.is_some());
     let events = app.selector_events();
     let (e_sel, e_cancel) = (events.clone(), events.clone());
     let e_preset = events.clone();
@@ -343,7 +364,10 @@ fn open_with(app: &mut App, rt: &Runtime, temporary: bool, focus_smart_routing: 
     );
     if let Some(landing) = landing {
         let lazy_registry = registry.clone();
-        selector = selector.with_lazy_canonical(Box::new(move || canonical_items(&lazy_registry, &lazy_registry.listing())));
+        selector = selector.with_lazy_canonical(Box::new(move || {
+            let mut lazy_catalog = ScopedCatalogReader::new(|| lazy_registry.listing());
+            canonical_items(&lazy_registry, lazy_catalog.get())
+        }));
         let mut landing = PresetLanding::new(landing);
         if focus_smart_routing {
             landing.focus_smart_routing();
@@ -359,30 +383,63 @@ fn open_with(app: &mut App, rt: &Runtime, temporary: bool, focus_smart_routing: 
     let typed = Rc::new(RefCell::new(selector));
     OPEN.with(|o| *o.borrow_mut() = Some(typed.clone()));
     let component: ComponentRef = typed;
-    app.open_selector(
+    let gen_cell = Rc::new(std::cell::Cell::new(0u64));
+    let gen_for_handler = gen_cell.clone();
+    let generation = app.open_selector(
         component.clone(),
         component,
-        Box::new(|app, ev| match ev {
-            SelectorEvent::Select(_) => {
-                while let Some(selection) = PICKED.with(|q| q.borrow_mut().pop_front()) {
-                    app.cmds.push_back(super::commands::Cmd::ModelApply(selection));
+        Box::new(move |app, ev| {
+            let selector_gen = gen_for_handler.get();
+            match ev {
+                SelectorEvent::Select(_) => {
+                    while let Some(selection) = PICKED.with(|q| q.borrow_mut().pop_front()) {
+                        // `#8162/#8163`: DEFAULT 변경이 이미 대기 중이면 중복 선택을 동기적으로 거절하고 선택기를 닫는다.
+                        // 턴이 도는 중에 DEFAULT를 고르면 선택기를 먼저 닫고 상태 줄에 알린 뒤 유휴 시 적용되도록 큐에 넣는다.
+                        if selection_includes_default(&selection) {
+                            if app.default_model_change_pending {
+                                close_generation(app, selector_gen);
+                                app.shared
+                                    .chat
+                                    .borrow_mut()
+                                    .show_status(DEFAULT_MODEL_ALREADY_PENDING_STATUS);
+                                app.dirty.set(true);
+                                continue;
+                            }
+                            if app.shared.busy.get() {
+                                app.default_model_change_pending = true;
+                                close_generation(app, selector_gen);
+                                app.shared.chat.borrow_mut().show_status(DEFAULT_MODEL_QUEUED_STATUS);
+                                app.dirty.set(true);
+                                app.cmds.push_back(super::commands::Cmd::ModelApply(selection));
+                                continue;
+                            }
+                        }
+                        app.cmds.push_back(super::commands::Cmd::ModelApply(selection));
+                    }
+                    while let Some(action) = PRESET_ACTIONS.with(|q| q.borrow_mut().pop_front()) {
+                        app.cmds.push_back(super::commands::Cmd::ModelPreset(action));
+                    }
                 }
-                while let Some(action) = PRESET_ACTIONS.with(|q| q.borrow_mut().pop_front()) {
-                    app.cmds.push_back(super::commands::Cmd::ModelPreset(action));
+                _ => {
+                    close_generation(app, selector_gen);
+                    PRESET_ACTIONS.with(|q| q.borrow_mut().clear());
                 }
-            }
-            _ => {
-                OPEN.with(|o| o.borrow_mut().take());
-                PRESET_ACTIONS.with(|q| q.borrow_mut().clear());
-                app.close_selector();
             }
         }),
     );
+    gen_cell.set(generation);
 }
 
 pub(super) fn close(app: &mut App) {
     OPEN.with(|o| o.borrow_mut().take());
     app.close_selector();
+}
+
+fn close_generation(app: &mut App, generation: u64) {
+    if app.active_selector_generation() == Some(generation) {
+        OPEN.with(|o| o.borrow_mut().take());
+    }
+    app.close_selector_if_generation(generation);
 }
 
 /// 고른 모델을 실행기에 반영한다(요청의 모델·키·추론 수준·도구 설명, 세션 엔트리).
@@ -395,20 +452,37 @@ fn switch_runtime(app: &App, rt: &mut Runtime, registry: &ModelRegistry, selecti
         return Err(format!("No API key for {}/{}", model.provider, model.id));
     }
     let model_ref = format!("{}/{}", model.provider, model.id);
-    // 기본 모델 체인 항목: 명시한 수준이 있으면 `선택자:수준`(원본 `#canonicalSelector`).
-    let chain_entry = match selection.thinking_level.as_deref() {
-        Some(l) if l != "inherit" => format!("{}:{l}", selection.selector),
-        _ => selection.selector.clone(),
-    };
-    let level = selection.thinking_level.as_deref().filter(|l| *l != "inherit").unwrap_or(&app.thinking_level).to_string();
-    let resolved = if levels.contains(&level) { Some(level.clone()) } else { crate::host::meta::resolve_thinking(Some(&model), &level) };
+    // 기본 모델 체인 항목: 명시한 수준이 있으면 `선택자:수준` (`f721ce735e`: `inherit` 수용).
+    let chain_entry = gjc_session::default_models::format_default_selector(
+        &model.provider,
+        &model.id,
+        Some(&selection.selector),
+        selection.thinking_level.as_deref(),
+    );
+    let level = gjc_session::default_models::resolve_default_thinking_level(
+        selection.thinking_level.as_deref(),
+        None,
+        &app.thinking_level,
+    )
+    .to_string();
+    let mut resolved = if levels.contains(&level) { Some(level.clone()) } else { crate::host::meta::resolve_thinking(Some(&model), &level) };
+    if !model_supports_thinking_off(&model.id) && resolved.as_deref().is_none_or(|l| l == "off") {
+        resolved = model
+            .thinking
+            .as_ref()
+            .and_then(|t| t.default_level.clone())
+            .filter(|l| l != "off")
+            .or_else(|| levels.iter().find(|l| l.as_str() != "off").cloned());
+    }
     let changed = resolved.as_deref().unwrap_or("off") != app.thinking_level;
     rt.cfg.options.api_key = api_key;
     rt.cfg.options.reasoning = resolved.as_deref().and_then(gjc_core::Effort::parse);
     rt.cfg.model = model;
     rt.sync_edit_mode_after_model_change();
     let Some(s) = rt.session.as_mut() else { return Ok(()) };
-    let write = |r: gjc_session::session::Result<String>| r.map(|_| ()).map_err(|e| format!("Failed to persist session entry: {e}"));
+    let write = |r: gjc_session::session::Result<String>| {
+        r.map(|_| ()).map_err(|e| super::ownership_ui::session_error_message(&e))
+    };
     for entry in entries {
         match *entry {
             "temporary" => write(s.append_model_change(&model_ref, Some("temporary")))?,
@@ -500,14 +574,21 @@ fn apply_selection(app: &mut App, rt: &mut Runtime, registry: &ModelRegistry, se
 
 /// 선택기가 낸 선택을 반영하고 배지를 갱신한다(원본 `showModelSelector`의 `onSelect`).
 pub fn apply(app: &mut App, rt: &mut Runtime, selection: ModelSelection) {
+    let includes_default = selection_includes_default(&selection);
     let registry = match load_registry(app) {
         Ok(r) => r,
         Err(e) => {
+            if includes_default {
+                app.default_model_change_pending = false;
+            }
             app.shared.chat.borrow_mut().show_error(&e);
             return;
         }
     };
     let outcome = apply_selection(app, rt, &registry, &selection);
+    if includes_default {
+        app.default_model_change_pending = false;
+    }
     let settings = Settings::load(&app.paths, &app.cwd);
     let roles = load_roles(app, rt, &registry, &settings);
     let bindings = role_bindings(&registry, &settings, rt, &roles);
@@ -556,4 +637,54 @@ pub async fn preset_action(app: &mut App, rt: &mut Runtime, action: PresetAction
         PresetAction::Stay | PresetAction::Cancel | PresetAction::Models { .. } => {}
     }
     app.dirty.set(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fable_5_2_omits_off_thinking_level_while_standard_thinking_model_keeps_it() {
+        let mut fable = crate::runtime::unselected_model();
+        fable.provider = "anthropic".into();
+        fable.id = "claude-fable-5-2".into();
+        fable.reasoning = true;
+        fable.thinking = Some(gjc_core::ThinkingConfig {
+            levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
+            default_level: Some("high".into()),
+            mode: Some("adaptive".into()),
+        });
+        assert!(!model_supports_thinking_off(&fable.id));
+        let fable_levels = selectable_thinking_levels(
+            &fable.id,
+            &["low", "medium", "high", "xhigh", "max"],
+            None,
+        );
+        assert!(!fable_levels.iter().any(|l| l == "off"), "Fable 5.2 must omit off: {fable_levels:?}");
+        assert!(fable_levels.iter().any(|l| l == "high"));
+
+        let std_levels = selectable_thinking_levels(
+            "claude-sonnet-4",
+            &["low", "medium", "high"],
+            None,
+        );
+        assert!(std_levels.iter().any(|l| l == "off"), "standard model keeps off: {std_levels:?}");
+    }
+
+    #[test]
+    fn selection_includes_default_detects_single_and_multi_role_default() {
+        let base = ModelSelection {
+            provider: "anthropic".into(),
+            model_id: "claude-sonnet-4".into(),
+            selector: "anthropic/claude-sonnet-4".into(),
+            role: Some("default"),
+            roles: None,
+            thinking_level: None,
+        };
+        assert!(selection_includes_default(&base));
+        let worker = ModelSelection { role: Some("executor"), ..base.clone() };
+        assert!(!selection_includes_default(&worker));
+        let multi = ModelSelection { role: Some("executor"), roles: Some(vec!["executor", "default"]), ..base };
+        assert!(selection_includes_default(&multi));
+    }
 }

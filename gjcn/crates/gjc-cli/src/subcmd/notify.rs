@@ -110,11 +110,10 @@ fn rejected_inputs(parsed: &Parsed, with_thread_ts: bool) -> Vec<&'static str> {
 /// 원본 `isBoundedSlackRootTs`.
 fn is_bounded_slack_root_ts(value: &str) -> bool {
     const MAX_SEGMENT: usize = 12;
-    let Some(sep) = value.find('.') else { return false };
-    if sep == 0 || Some(sep) != value.rfind('.') {
+    let Some((seconds, fraction)) = value.split_once('.') else { return false };
+    if fraction.contains('.') {
         return false;
     }
-    let (seconds, fraction) = (&value[..sep], &value[sep + 1..]);
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     seconds.len() <= MAX_SEGMENT && fraction.len() <= MAX_SEGMENT && digits(seconds) && digits(fraction)
 }
@@ -310,14 +309,39 @@ fn activate_thread(parsed: &Parsed, raw_args: &[String], io: &mut Io) {
     if !stray.is_empty() {
         return uncaught(io, "Error", &format!("notify activate-thread does not accept additional arguments (rejected: {}).", stray.join(", ")));
     }
+    // 브로커 시작 잠금 거절 기록이 남아 있으면 경로 비노출 운영자 문구로 보고한다(`66e0ee3111`).
+    if let Ok((_, _, agent_dir)) = load_config()
+        && let Some(refusal) = notify::read_broker_startup_lock_refusal(&agent_dir)
+    {
+        return report_broker_lock_refusal(io, &refusal, false);
+    }
     // 원본 `SessionRouter.activatePreparedSession`: 준비된 라이브 세션 끝점이 있어야 한다.
     uncaught(io, "SessionActivationError", "Session activation requires an exact live session endpoint.")
+}
+
+/// 브로커 잠금 거절(`66e0ee3111` / `96d5ccc0dd`)을 경로 비노출 운영자 오류로 출력한다.
+pub fn report_broker_lock_refusal(io: &mut Io, refusal: &notify::BrokerLockRefusalRecord, cleanup_unverified: bool) {
+    let message = notify::format_broker_lock_refusal_operator_error(refusal.refusal_code, cleanup_unverified);
+    uncaught(io, "BrokerLockRefusedError", &message);
+}
+
+/// 보유 중 세션 거절(`live_session`)을 `⏳ <msg>` 형식으로 출력한다.
+#[allow(dead_code)]
+pub fn report_live_session_error(io: &mut Io, message: &str) {
+    io.eprintln(&notify::format_live_session_error(message));
+    io.code = 1;
+}
+
+/// unhandled rejection 사유를 로그에 남기기 전에 자격증명 URL·토큰을 가린다(#7890, `telegram-daemon-cli.ts:591`).
+#[allow(dead_code)]
+pub fn format_unhandled_rejection_warning(reason: &str) -> String {
+    format!("notifications: unhandled rejection: {}", notify::redact_crash_secrets(reason))
 }
 
 /// 원본 `cli-main.ts`의 `runNotifyDaemonInternalFastPath`: `notify daemon-internal …`은 명령 파서(도움말 포함)를
 /// 거치지 않고 `parseNotifyArgs`의 원시 인자(`argv[2..]`)로 바로 간다.
 pub fn daemon_internal_fast_path(argv: &[String]) -> u8 {
-    let raw_args = &argv[2..];
+    let raw_args = argv.get(2..).unwrap_or(&[]);
     let mut io = Io::default();
     daemon_internal(raw_args.iter().any(|a| a == "--smoke"), raw_args, &mut io);
     eprint!("{}", io.err);
@@ -341,4 +365,84 @@ fn daemon_internal(smoke: bool, raw_args: &[String], io: &mut Io) {
         }
     }
     not_supported(io, "daemon-internal")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gjc_broker::lock_refusal::BrokerLockRefusalCode;
+
+    #[test]
+    fn slack_root_ts_and_owner_id_validation() {
+        assert!(is_bounded_slack_root_ts("1785573662.132329"));
+        assert!(!is_bounded_slack_root_ts("1785573662"));
+        assert!(!is_bounded_slack_root_ts(".123"));
+        assert!(!is_bounded_slack_root_ts("123."));
+        assert!(!is_bounded_slack_root_ts("1.2.3"));
+        assert!(!is_bounded_slack_root_ts("1234567890123.1"));
+
+        assert!(is_valid_owner_id("owner-1"));
+        assert!(!is_valid_owner_id(""));
+        assert!(!is_valid_owner_id("-leading-dash"));
+        assert!(!is_valid_owner_id("bad\nline"));
+        assert!(!is_valid_owner_id("bad\u{2028}sep"));
+    }
+
+    #[test]
+    fn daemon_internal_fast_path_handles_short_argv_and_missing_owner_id() {
+        let mut io = Io::default();
+        daemon_internal(false, &[], &mut io);
+        assert_eq!(io.code, 2);
+        assert!(io.err.contains("Missing required flag: --owner-id"), "{}", io.err);
+
+        let mut io_smoke = Io::default();
+        daemon_internal(true, &["--smoke".into()], &mut io_smoke);
+        assert_eq!(io_smoke.code, 2);
+        assert!(io_smoke.err.contains("notify daemon-internal is not supported yet"), "{}", io_smoke.err);
+
+        // Short argv (< 2 items) must not panic.
+        assert_eq!(daemon_internal_fast_path(&[]), 2);
+    }
+
+    #[test]
+    fn operator_error_formatters_cover_lock_refusal_live_session_and_unhandled_rejection() {
+        let mut io = Io::default();
+        let refusal = notify::BrokerLockRefusalRecord {
+            refusal_code: Some(BrokerLockRefusalCode::LiveOwner),
+            spawn_attempt_nonce: Some("n1".into()),
+            owner_pid: Some(123),
+            recorded_at: Some(1),
+        };
+        report_broker_lock_refusal(&mut io, &refusal, true);
+        assert_eq!(io.code, 1);
+        assert!(
+            io.err.contains("BrokerLockRefusedError: SDK broker startup refused existing lock, held by a live owner. Spawned broker cleanup was not verified."),
+            "{}",
+            io.err
+        );
+
+        let mut io_live = Io::default();
+        report_live_session_error(&mut io_live, "Session is held by tui (pid 42).");
+        assert_eq!(io_live.code, 1);
+        assert_eq!(io_live.err.trim(), "⏳ Session is held by tui (pid 42).");
+
+        let warn = format_unhandled_rejection_warning("failed https://alice:secret@host.example/api");
+        assert!(warn.starts_with("notifications: unhandled rejection: "), "{warn}");
+        assert!(!warn.contains("alice:secret"), "{warn}");
+        assert!(warn.contains("«redacted-url-credential»@host.example/api"), "{warn}");
+    }
+
+    #[test]
+    fn cli_grammar_rejects_unknown_action_and_misplaced_provider() {
+        let d = def();
+        let mut io = Io::default();
+        run(&d, &["bogus".into()], &mut io).unwrap();
+        assert_eq!(io.code, 1);
+        assert!(io.err.contains("Unknown notify action: bogus"), "{}", io.err);
+
+        let mut io2 = Io::default();
+        run(&d, &["status".into(), "--provider".into(), "telegram".into()], &mut io2).unwrap();
+        assert_eq!(io2.code, 1);
+        assert!(io2.err.contains("--provider is valid only for notify health and notify test."), "{}", io2.err);
+    }
 }

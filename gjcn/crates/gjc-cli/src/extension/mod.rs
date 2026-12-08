@@ -641,6 +641,42 @@ impl Extensions {
             host.shutdown();
         }
     }
+
+    /// 원본 `emitSessionContextClear` (`9620b4c499`, `9c44f0bce7`, `bce1994f4b`):
+    /// `/clear`·SDK/원격 `context.clear`·확장 `ctx.clearContext()`로 컨텍스트가 비워진 직후
+    /// `session_context_clear` 사건을 비동기(관찰)로 보낸다. 세션 ID는 그대로 유지된다.
+    #[allow(dead_code)] // Wired from `runtime.rs::clear_context` in Wave 3 integration glue.
+    pub fn emit_session_context_clear(&self, session_id: &str) {
+        if self.has_handlers("session_context_clear") {
+            self.emit_detached("session_context_clear", json!({"type": "session_context_clear", "sessionId": session_id}));
+        }
+    }
+
+    /// 왕복 `session_context_clear` 사건(비동기 호출자용).
+    #[allow(dead_code)] // Wired from async context-clear callers in Wave 3 integration glue.
+    pub async fn emit_session_context_clear_async(&self, session_id: &str) {
+        if self.has_handlers("session_context_clear") {
+            let _ = self.emit("session_context_clear", json!({"type": "session_context_clear", "sessionId": session_id})).await;
+        }
+    }
+}
+
+/// 원본 `isSessionResetSlashCommand` (`393f8573e9`, `#8164`):
+/// 내장 슬래시 파서(공백 또는 `:` 구분자)와 별칭(`quit`→`exit`)·인자 정책에 따라
+/// 세션 컨텍스트를 끝내거나 교체하는 내장 명령(`/clear`, `/new`, `/drop`, `/exit`, `/quit`)인지 판정한다.
+/// `/clear:`(빈 인자)는 참, `/clear note`(비어 있지 않은 인자)는 거짓이다.
+#[allow(dead_code)] // Extension / ooo-bridge parity helper (`#8164`).
+pub fn is_session_reset_slash_input(text: &str) -> bool {
+    let Some(body) = text.strip_prefix('/') else { return false };
+    if body.is_empty() {
+        return false;
+    }
+    let sep = body.char_indices().find_map(|(i, c)| (c.is_whitespace() || c == ':').then_some(i));
+    let (name, args) = match sep {
+        Some(idx) => (&body[..idx], body[idx + 1..].trim()),
+        None => (body, ""),
+    };
+    matches!(name, "clear" | "new" | "drop" | "exit" | "quit") && args.is_empty()
 }
 
 /// 실행의 이벤트를 확장 사건으로도 내는 포트 감싸기. 확장은 포트가 내는 것(세션이 공개하는 이벤트)과 같은 차례를 본다.
@@ -758,4 +794,19 @@ fn input_images(value: Option<&Value>) -> Option<Vec<gjc_core::message::ImageCon
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_reset_slash_input_matches_builtin_registry_rules() {
+        for yes in ["/clear", "/clear:", "/clear:   ", "/new", "/drop", "/exit", "/quit", "/quit:"] {
+            assert!(is_session_reset_slash_input(yes), "expected reset: {yes:?}");
+        }
+        for no in ["", "clear", "/clear note", "/clear:note", "/new extra", "/exit now", "/CLEAR", "/help", "/compact", " /clear"] {
+            assert!(!is_session_reset_slash_input(no), "expected non-reset: {no:?}");
+        }
+    }
 }

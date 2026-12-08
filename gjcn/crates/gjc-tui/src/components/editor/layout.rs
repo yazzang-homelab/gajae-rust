@@ -20,6 +20,30 @@ pub(super) struct WrappedLine {
     pub width: usize,
 }
 
+/// Struct-field layout cache (direct field comparison without `options_key` string allocation, `#8241`).
+pub(super) struct LayoutCache {
+    doc_version: u64,
+    content_width: usize,
+    border_visible: bool,
+    border_style: EditorBorderStyle,
+    closed_border_box: bool,
+    input_prefix: Option<String>,
+    input_prefix_width: usize,
+    placeholder: Option<String>,
+    prompt_gutter: Option<String>,
+    use_terminal_cursor: bool,
+    cursor_override: Option<String>,
+    cursor_override_width: Option<usize>,
+    autocomplete_state: Option<AutocompleteMode>,
+    autocomplete_prefix: String,
+    autocomplete_hint: Option<String>,
+    cursor_line: usize,
+    cursor_col: usize,
+    lines: Vec<LayoutLine>,
+    line_starts: Vec<usize>,
+    line_counts: Vec<usize>,
+}
+
 fn layout_line(text: &str, logical_line: usize, has_cursor: bool, cursor_pos: Option<usize>) -> LayoutLine {
     LayoutLine { text: text.to_string(), visible_width: visible_width(text), logical_line, has_cursor, cursor_pos }
 }
@@ -119,12 +143,102 @@ impl Editor {
         out
     }
 
-    /// 글 전체를 시각 줄로 배치한다.
-    pub fn layout_text(&self, content_width: usize) -> Vec<LayoutLine> {
-        if self.state.lines.is_empty() || (self.state.lines.len() == 1 && self.state.lines[0].is_empty()) {
-            return vec![layout_line("", 0, true, Some(0))];
+    fn matches_layout_cache(&self, cache: &LayoutCache, content_width: usize, autocomplete_hint: Option<&str>) -> bool {
+        cache.doc_version == self.doc_version
+            && cache.content_width == content_width
+            && cache.border_visible == self.border_visible
+            && cache.border_style == self.border_style
+            && cache.closed_border_box == self.closed_border_box
+            && cache.input_prefix == self.input_prefix
+            && cache.input_prefix_width == self.input_prefix_width
+            && cache.placeholder == self.placeholder
+            && cache.prompt_gutter == self.prompt_gutter
+            && cache.use_terminal_cursor == self.use_terminal_cursor
+            && cache.cursor_override == self.cursor_override
+            && cache.cursor_override_width == self.cursor_override_width
+            && cache.autocomplete_state == self.autocomplete_state
+            && cache.autocomplete_prefix == self.autocomplete_prefix
+            && cache.autocomplete_hint.as_deref() == autocomplete_hint
+    }
+
+    fn replace_cached_logical_line(&self, cache: &mut LayoutCache, line_index: usize, content_width: usize) {
+        if line_index >= self.state.lines.len() || line_index >= cache.line_starts.len() {
+            return;
         }
-        (0..self.state.lines.len()).flat_map(|i| self.build_logical_line(i, content_width)).collect()
+        let start = cache.line_starts[line_index];
+        let old_count = cache.line_counts[line_index];
+        let replacement = self.build_logical_line(line_index, content_width);
+        let new_count = replacement.len();
+        cache.lines.splice(start..start + old_count, replacement);
+        cache.line_counts[line_index] = new_count;
+        if new_count != old_count {
+            let delta = new_count as isize - old_count as isize;
+            for next_start in &mut cache.line_starts[line_index + 1..] {
+                *next_start = (*next_start as isize + delta) as usize;
+            }
+        }
+    }
+
+    /// 글 전체를 시각 줄로 배치한다(구조체 필드 비교 기반 레이아웃 캐시 #8241).
+    pub fn layout_text(&self, content_width: usize) -> Vec<LayoutLine> {
+        let autocomplete_hint = self.autocomplete_list.as_ref().and_then(|l| l.selected_item()).and_then(|i| i.hint.as_deref());
+        {
+            let mut slot = self.layout_cache.borrow_mut();
+            if let Some(cache) = slot.as_mut()
+                && self.matches_layout_cache(cache, content_width, autocomplete_hint)
+            {
+                if cache.cursor_line == self.state.cursor_line && cache.cursor_col == self.state.cursor_col {
+                    return cache.lines.clone();
+                }
+                let prev_line = cache.cursor_line;
+                self.replace_cached_logical_line(cache, prev_line, content_width);
+                if self.state.cursor_line != prev_line {
+                    self.replace_cached_logical_line(cache, self.state.cursor_line, content_width);
+                }
+                cache.cursor_line = self.state.cursor_line;
+                cache.cursor_col = self.state.cursor_col;
+                return cache.lines.clone();
+            }
+        }
+
+        let mut lines = Vec::new();
+        let mut line_starts = Vec::with_capacity(self.state.lines.len().max(1));
+        let mut line_counts = Vec::with_capacity(self.state.lines.len().max(1));
+        if self.state.lines.is_empty() || (self.state.lines.len() == 1 && self.state.lines[0].is_empty()) {
+            line_starts.push(0);
+            line_counts.push(1);
+            lines.push(layout_line("", 0, true, Some(0)));
+        } else {
+            for i in 0..self.state.lines.len() {
+                line_starts.push(lines.len());
+                let built = self.build_logical_line(i, content_width);
+                line_counts.push(built.len());
+                lines.extend(built);
+            }
+        }
+        *self.layout_cache.borrow_mut() = Some(LayoutCache {
+            doc_version: self.doc_version,
+            content_width,
+            border_visible: self.border_visible,
+            border_style: self.border_style,
+            closed_border_box: self.closed_border_box,
+            input_prefix: self.input_prefix.clone(),
+            input_prefix_width: self.input_prefix_width,
+            placeholder: self.placeholder.clone(),
+            prompt_gutter: self.prompt_gutter.clone(),
+            use_terminal_cursor: self.use_terminal_cursor,
+            cursor_override: self.cursor_override.clone(),
+            cursor_override_width: self.cursor_override_width,
+            autocomplete_state: self.autocomplete_state,
+            autocomplete_prefix: self.autocomplete_prefix.clone(),
+            autocomplete_hint: autocomplete_hint.map(str::to_string),
+            cursor_line: self.state.cursor_line,
+            cursor_col: self.state.cursor_col,
+            lines: lines.clone(),
+            line_starts,
+            line_counts,
+        });
+        lines
     }
 
     // ───────── 폭 계산 ─────────

@@ -24,6 +24,45 @@ use crate::transform::transform_messages;
 /// 원본 `OPENAI_REMOTE_COMPACTION_PRESERVE_KEY`.
 pub const PRESERVE_KEY: &str = "openaiRemoteCompaction";
 
+/// OpenAI Responses 프로토콜을 쓰는 API 목록(#8253).
+pub const RESPONSES_PROTOCOL_APIS: &[&str] = &[
+    "openai-responses",
+    "openai-codex-responses",
+    "azure-openai-responses",
+];
+
+/// #8204 이전에 직렬화기가 보조 사고 블록 앞에 붙이던 라벨.
+pub const LEGACY_THINKING_PART_LABEL: &str = "[Assistant thinking]:";
+
+/// 원본 `packages/agent/src/compaction/prompts/compaction-summary-context.md` 서두(#8205).
+pub const COMPACTION_SUMMARY_CONTEXT_INTRO: &str = "This conversation continues from an earlier part that was compacted into the summary below. You also have access to the current state of the tools and files from that work. You MUST use this to build on the work that has already been done and NEVER duplicate work. Here is the summary; you MUST use the information in this summary to assist with your own analysis:";
+
+/// 원본 `providerReasoningSummary`(#8253):
+/// Responses 프로토콜 API가 공개한 추론 요약(`provenance`가 `"summary"` 또는 `"mixed"`이고 비지 않은 `summary_text`)만
+/// 허용한다. Anthropic 사고 블록과 원문(`raw_text`)·무표식·redacted 블록은 절대 포함하지 않는다.
+pub fn provider_reasoning_summary<'a>(block: &'a gjc_core::ThinkingContent, api: &str) -> Option<&'a str> {
+    if !RESPONSES_PROTOCOL_APIS.contains(&api) {
+        return None;
+    }
+    if !matches!(block.provenance.as_deref(), Some("summary" | "mixed")) {
+        return None;
+    }
+    block.summary_text.as_deref().filter(|s| !s.trim().is_empty())
+}
+
+/// 원본 `stripLegacyThinkingParts`(#8253):
+/// `#8204` 이전에 저장된 요약에서 `[Assistant thinking]:` 줄과 그 뒤의 복사된 추론 본문을 나가는 복사본에서 제거한다.
+pub fn strip_legacy_thinking_parts(summary: &str) -> String {
+    if !summary.contains(LEGACY_THINKING_PART_LABEL) {
+        return summary.to_string();
+    }
+    let lines: Vec<&str> = summary.split('\n').collect();
+    let Some(idx) = lines.iter().position(|line| line.starts_with(LEGACY_THINKING_PART_LABEL)) else {
+        return summary.to_string();
+    };
+    lines[..idx].join("\n")
+}
+
 /// 원본 `shouldUseOpenAiRemoteCompaction`.
 pub fn should_use(model: &Model) -> bool {
     model.provider == "openai" || model.provider == "openai-codex"
@@ -512,7 +551,15 @@ pub async fn request(model: &Model, api_key: &str, compact_input: Vec<Value>, in
             i
         })
         .collect();
-    let body = json!({"model": model.id, "input": input, "instructions": instructions});
+    let mut body_map = Map::new();
+    body_map.insert("model".into(), json!(model.id));
+    body_map.insert("input".into(), Value::Array(input));
+    body_map.insert("instructions".into(), json!(instructions));
+    // 원본 #7909/#7910: Codex 백엔드 `/responses/compact`는 instructions를 선두 developer 메시지로 옮긴다.
+    if model.provider == "openai-codex" {
+        crate::codex::move_codex_instructions_to_input(&mut body_map);
+    }
+    let body = Value::Object(body_map);
 
     let mut headers: Vec<(String, String)> = Vec::new();
     headers.push(("content-type".into(), "application/json".into()));
@@ -761,5 +808,27 @@ mod tests {
         assert!(!keep(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<system-reminder>x</system-reminder>"}]})));
         assert!(!keep(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "# AGENTS.md instructions for x</INSTRUCTIONS>"}]})));
         assert!(!keep(json!({"type": "reasoning"})));
+    }
+
+    #[test]
+    fn provider_reasoning_summary_and_legacy_thinking_scrub() {
+        let mut block = gjc_core::ThinkingContent {
+            provenance: Some("summary".into()),
+            summary_text: Some("Checked auth store.".into()),
+            raw_text: Some("secret raw chain".into()),
+            ..Default::default()
+        };
+        assert_eq!(provider_reasoning_summary(&block, "openai-responses"), Some("Checked auth store."));
+        assert_eq!(provider_reasoning_summary(&block, "openai-codex-responses"), Some("Checked auth store."));
+        assert_eq!(provider_reasoning_summary(&block, "azure-openai-responses"), Some("Checked auth store."));
+        // Anthropic thinking must never qualify even if provenance == "summary".
+        assert_eq!(provider_reasoning_summary(&block, "anthropic-messages"), None);
+        block.provenance = Some("raw".into());
+        assert_eq!(provider_reasoning_summary(&block, "openai-responses"), None);
+
+        let legacy = "## Goal\nFix bug\n[Assistant thinking]: secret chain\nmore lines\n## Tail";
+        assert_eq!(strip_legacy_thinking_parts(legacy), "## Goal\nFix bug");
+        let mid_line = "Mentioned [Assistant thinking]: inline in prose";
+        assert_eq!(strip_legacy_thinking_parts(mid_line), mid_line);
     }
 }

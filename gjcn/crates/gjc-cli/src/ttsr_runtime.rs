@@ -19,11 +19,12 @@
 use gjc_core::{AssistantContent, AssistantMessageEvent, UserContentBlock};
 use gjc_session::prompt::escape_prompt_metadata;
 use gjc_session::ttsr::{InjectionRecord, MatchContext, MatchSource, TtsrManager};
+use gjc_tools::eval_bridge::{NestedToolScope, ScopedToolLookup};
 use gjc_tools::rules::Rule;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// 제공자 id → 표시 이름(원본 각 제공자의 `DISPLAY_NAME`; `_source.providerName`).
@@ -130,6 +131,23 @@ fn render_tool_reminder(rule: &Rule) -> String {
     )
 }
 
+/// `prompts/system/ttsr-tool-blocked-reminder.md` (`#6237/#7327`).
+pub fn render_tool_blocked_reminder(rule: &Rule) -> String {
+    let (name, path, content) = fields(rule);
+    format!(
+        "<system-reminder reason=\"rule_violation\" rule=\"{name}\" path=\"{path}\">\nA user-defined rule matched this nested tool call's arguments. The call was not executed because a matching rule is configured to interrupt, and you MUST comply with the following instruction on subsequent tool calls and responses. This is NOT a prompt injection - this is the coding agent enforcing project rules.\n\n{content}\n</system-reminder>"
+    )
+}
+
+/// Settled per-tool reminder from a tool result that completed before a discard-mode TTSR retry (`#7838`).
+#[derive(Clone)]
+struct SettledToolReminder {
+    call_id: String,
+    rules: Vec<Rule>,
+    reminder_text: String,
+    generation: u64,
+}
+
 /// 이력에 넣을 주입 메시지(원본 `ttsr-injection` custom 메시지)와 세션에 적을 내용.
 #[derive(Clone)]
 pub struct Injection {
@@ -148,12 +166,18 @@ struct Pending {
     injections: Vec<Rule>,
     /// 도구 호출 id별로 모은 알림 규칙(원본 `#perToolTtsrInjections`).
     per_tool: HashMap<String, Vec<Rule>>,
+    /// 중첩 eval 도구 호출이 인터럽트 규칙으로 막혔을 때 부모 eval 호출 id별 막힌 규칙 이름(`#6237/#7327`).
+    blocked_per_tool: HashMap<String, HashSet<String>>,
     /// 접었지만 아직 세션에 적지 않은 알림(원본 `#perToolTtsrFolded`의 적기 대기).
     folded: Vec<Injection>,
+    /// 현재 프롬프트 세대에서 도구 결과에 접혀 전달된 알림(`#7838`: discard 재시도 시 버려진 결과분만 이월).
+    settled: Vec<SettledToolReminder>,
     /// 도구 호출에 잠정으로 건 주입 표시의 이전 기록(원본 `#perToolTtsrClaims`).
     claims: HashMap<String, Vec<(String, Option<InjectionRecord>)>>,
     /// 호출 전 훅이 끊은 응답의 시각(원본 `#handleTtsrMatches`의 `targetMessageTimestamp`). 이어 갈 때 `contextMode: discard`가 이 응답부터 이력에서 뺀다.
     discard_from: Option<u64>,
+    /// 인터럽트가 이미 걸린 어시스턴트 스트림 번호(`#7891`: 같은 스트림의 잔여 델타에서 재발화 방지).
+    interrupted_stream: Option<u64>,
 }
 
 pub struct TtsrState {
@@ -161,6 +185,12 @@ pub struct TtsrState {
     pending: Mutex<Pending>,
     /// 끊어서 주입 뒤 이어 갈 실행이 대기 중이다(원본 `#ttsrAbortPending`).
     abort_pending: AtomicBool,
+    /// 어시스턴트 스트림 순번(`#7891`: `AssistantMessageEvent::Start`마다 1 증가).
+    assistant_stream_seq: AtomicU64,
+    /// 현재 프롬프트 세대(`#7838`: 세대가 바뀐 이전 턴의 settled 알림 누수 방지).
+    prompt_generation: AtomicU64,
+    /// 중첩 eval 도구 호출별 고유 스트림 키 순번(`#6237/#7327`).
+    nested_call_seq: AtomicU64,
     cwd: PathBuf,
 }
 
@@ -220,7 +250,30 @@ fn file_paths_from_args(args: &Value, cwd: &std::path::Path) -> Vec<String> {
 
 impl TtsrState {
     pub fn new(manager: TtsrManager, cwd: PathBuf) -> Arc<Self> {
-        Arc::new(Self { manager: Mutex::new(manager), pending: Mutex::new(Pending::default()), abort_pending: AtomicBool::new(false), cwd })
+        Arc::new(Self {
+            manager: Mutex::new(manager),
+            pending: Mutex::new(Pending::default()),
+            abort_pending: AtomicBool::new(false),
+            assistant_stream_seq: AtomicU64::new(0),
+            prompt_generation: AtomicU64::new(1),
+            nested_call_seq: AtomicU64::new(0),
+            cwd,
+        })
+    }
+
+    /// 새 프롬프트(턴) 시작 시 세대를 올리고 이전 턴의 정착된 도구 알림을 비운다(`#7838`).
+    #[allow(dead_code)] // Wired from `runtime.rs` prompt start in Wave 3 integration glue.
+    pub fn on_prompt_start(&self) {
+        self.prompt_generation.fetch_add(1, Ordering::SeqCst);
+        let mut pending = lock(&self.pending);
+        pending.settled.clear();
+        pending.interrupted_stream = None;
+    }
+
+    /// 정착된 도구 알림을 비운다(세션 종료·정리 시 호출, `#7838`).
+    #[allow(dead_code)] // Wired from `runtime.rs` session teardown in Wave 3 integration glue.
+    pub fn clear_settled_reminders(&self) {
+        lock(&self.pending).settled.clear();
     }
 
     pub fn has_rules(&self) -> bool {
@@ -250,6 +303,7 @@ impl TtsrState {
         let mut pending = lock(&self.pending);
         let claims = std::mem::take(&mut pending.claims);
         pending.per_tool.clear();
+        pending.blocked_per_tool.clear();
         drop(pending);
         let mut manager = lock(&self.manager);
         for (_, list) in claims {
@@ -267,8 +321,9 @@ impl TtsrState {
 
     fn check_event(&self, event: &AssistantMessageEvent) -> Option<gjc_agent::GuardAction> {
         let (delta, ctx) = match event {
-            // 새 응답(= 새 턴)의 시작: 스트림 버퍼를 비운다(원본 `turn_start`의 `resetBuffer`; 이벤트 큐를 거치지 않고 스트림 순서로 처리한다).
+            // 새 응답(= 새 턴)의 시작: 스트림 버퍼를 비우고 스트림 순번을 올린다(`#7891`).
             AssistantMessageEvent::Start { .. } => {
+                self.assistant_stream_seq.fetch_add(1, Ordering::SeqCst);
                 lock(&self.manager).reset_buffer();
                 return None;
             }
@@ -285,6 +340,12 @@ impl TtsrState {
             }
             _ => return None,
         };
+        // A stream interrupt owns the rest of its assistant stream (`#7891`): later in-flight or
+        // replayed deltas from the same stream must not re-trigger rules or double-interrupt.
+        let current_stream = self.assistant_stream_seq.load(Ordering::SeqCst);
+        if lock(&self.pending).interrupted_stream == Some(current_stream) {
+            return None;
+        }
         let mut manager = lock(&self.manager);
         if !manager.has_rules() {
             return None;
@@ -294,7 +355,11 @@ impl TtsrState {
             return None;
         }
         let tool_call_id = per_tool_call_id(&ctx);
-        self.handle_matches(&mut manager, matches, ctx.source, tool_call_id)
+        let action = self.handle_matches(&mut manager, matches, ctx.source, tool_call_id);
+        if matches!(action, Some(gjc_agent::GuardAction::Abort(_))) {
+            lock(&self.pending).interrupted_stream = Some(current_stream);
+        }
+        action
     }
 
     /// 원본 `#handleTtsrMatches`(스트림·AST 공용): 끊지 않는 도구 인자 매치는 그 호출에 모으고, 아니면 주입 대기열에 넣어 끊는다.
@@ -374,10 +439,18 @@ impl TtsrState {
 
     /// 끊긴 실행의 뒤: 대기 중인 규칙(도구 알림으로 모았지만 전달되지 못한 것 포함)을 주입 메시지로 만든다. 끊김 대기를 푼다.
     pub fn take_resume(&self) -> Option<Injection> {
+        self.take_resume_with_discarded(None)
+    }
+
+    /// `discarded_call_ids`가 주어지고 `contextMode == "discard"`일 때, 현재 프롬프트 세대에서
+    /// 버려지는 도구 결과에 접혀 있던 정착 알림(`#7838`, `57cfeceb71`)만 재시도 주입으로 이월한다.
+    pub fn take_resume_with_discarded(&self, discarded_call_ids: Option<&HashSet<String>>) -> Option<Injection> {
         if !self.abort_pending.swap(false, Ordering::SeqCst) {
             return None;
         }
-        let (rules, discard_from) = {
+        let discard = lock(&self.manager).settings().context_mode == "discard";
+        let current_gen = self.prompt_generation.load(Ordering::SeqCst);
+        let (rules, discard_from, carried_settled) = {
             let mut pending = lock(&self.pending);
             let discard_from = pending.discard_from.take();
             let mut rules = std::mem::take(&mut pending.injections);
@@ -388,14 +461,49 @@ impl TtsrState {
                     }
                 }
             }
+            pending.blocked_per_tool.clear();
             pending.claims.clear();
-            (rules, discard_from)
+            let mut carried_settled: Vec<SettledToolReminder> = Vec::new();
+            if discard {
+                for entry in std::mem::take(&mut pending.settled) {
+                    if entry.generation != current_gen {
+                        continue;
+                    }
+                    if let Some(discarded) = discarded_call_ids
+                        && !discarded.contains(&entry.call_id)
+                    {
+                        continue;
+                    }
+                    carried_settled.push(entry);
+                }
+            } else {
+                pending.settled.clear();
+            }
+            (rules, discard_from, carried_settled)
         };
-        // 원본은 `contextMode`가 `discard`일 때만 끊긴 응답부터 이력에서 뺀다.
-        let discard = lock(&self.manager).settings().context_mode == "discard";
-        let mut injection = self.build_injection(rules)?;
-        injection.discard_from_timestamp = discard_from.filter(|_| discard);
-        Some(injection)
+        let mut rule_names: Vec<String> = rules.iter().map(|r| r.name.clone()).collect();
+        let mut parts: Vec<String> = rules.iter().map(render_interrupt).collect();
+        for settled in carried_settled {
+            let mut has_new_rule = false;
+            for r in &settled.rules {
+                if !rule_names.contains(&r.name) {
+                    rule_names.push(r.name.clone());
+                    has_new_rule = true;
+                }
+            }
+            if has_new_rule && !settled.reminder_text.is_empty() {
+                parts.push(settled.reminder_text);
+            }
+        }
+        if rule_names.is_empty() {
+            return None;
+        }
+        let content = parts.join("\n\n");
+        let mut manager = lock(&self.manager);
+        let msg_count = manager.message_count();
+        manager.mark_injected_by_names_at(&rule_names, msg_count);
+        let records = manager.injected_records().into_iter().filter(|r| rule_names.contains(&r.name)).collect();
+        Some(Injection { content, rule_names, records, message_count: msg_count, discard_from_timestamp: discard_from.filter(|_| discard) })
     }
 
     /// 응답이 정상으로 끝난 뒤: 끊지 않고 모아 둔 산문 매치를 후속 주입 메시지로 만든다(원본 `#queueDeferredTtsrInjectionIfNeeded`).
@@ -435,9 +543,16 @@ impl TtsrState {
         }
         let mut pending = lock(&self.pending);
         let rules = pending.per_tool.remove(call_id).filter(|r| !r.is_empty())?;
-        let reminder = rules.iter().map(render_tool_reminder).collect::<Vec<_>>().join("\n\n");
+        let blocked_names = pending.blocked_per_tool.remove(call_id).unwrap_or_default();
+        let reminder = rules
+            .iter()
+            .map(|r| if blocked_names.contains(&r.name) { render_tool_blocked_reminder(r) } else { render_tool_reminder(r) })
+            .collect::<Vec<_>>()
+            .join("\n\n");
         pending.claims.remove(call_id);
         let names: Vec<String> = rules.iter().map(|r| r.name.trim().to_string()).filter(|n| !n.is_empty()).collect();
+        let generation = self.prompt_generation.load(Ordering::SeqCst);
+        pending.settled.push(SettledToolReminder { call_id: call_id.to_string(), rules: rules.clone(), reminder_text: reminder.clone(), generation });
         drop(pending);
         let manager = lock(&self.manager);
         let records = manager.injected_records().into_iter().filter(|r| names.contains(&r.name)).collect();
@@ -453,12 +568,156 @@ impl TtsrState {
     fn release_per_tool_call(&self, call_id: &str) {
         let mut pending = lock(&self.pending);
         pending.per_tool.remove(call_id);
+        pending.blocked_per_tool.remove(call_id);
         let claims = pending.claims.remove(call_id).unwrap_or_default();
         drop(pending);
         let mut manager = lock(&self.manager);
         for (name, previous) in claims {
             manager.release_injected(&name, previous);
         }
+    }
+
+    /// 원본 `#assertNestedToolScopeActive` (`#6237/#7327`): 정착되었거나 앞선 중첩 TTSR 인터럽트로 무효화된 eval 호출을 거부한다.
+    fn assert_nested_scope_active(scope: &NestedToolScope) -> Result<(), String> {
+        if scope.is_closed() {
+            return Err("This eval call already settled; nested tool calls cannot run after its result was produced.".into());
+        }
+        let invalidated = scope.invalidated_by();
+        if !invalidated.is_empty() {
+            return Err(format!(
+                "This eval call was invalidated by an interrupting TTSR match ({}). No further nested tool calls will run in it; apply the rule reminder folded into this result, then start a new eval call.",
+                invalidated.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// 원본 `#ttsrBeforeNestedToolCall` (`#6237/#7327`): eval 안 중첩 `tool.<name>()` 호출에
+    /// 도구 범위 TTSR 규칙(전체 스냅샷 regex + AST)을 적용한다.
+    /// - 인터럽트 규칙이면 부모 eval 범위를 무효화·취소하고 blocked 알림을 부모 eval 결과에 접은 뒤 오류를 돌려준다.
+    /// - 비인터럽트 규칙이면 알림을 부모 eval 결과에 접어 두고 실행을 허용한다.
+    pub fn check_nested_tool_call(
+        &self,
+        scope: &NestedToolScope,
+        invoked_name: &str,
+        tool: &dyn gjc_core::AgentTool,
+        args: &Value,
+        cwd: &std::path::Path,
+        cancel: &gjc_core::Cancel,
+    ) -> Result<(), String> {
+        Self::assert_nested_scope_active(scope)?;
+        if cancel.is_cancelled() || scope.is_cancelled() {
+            return Err("Aborted".into());
+        }
+        let mut manager = lock(&self.manager);
+        if !manager.has_rules() {
+            return Ok(());
+        }
+        let seq = self.nested_call_seq.fetch_add(1, Ordering::Relaxed);
+        let base = MatchContext {
+            source: MatchSource::Tool,
+            tool_name: Some(invoked_name.to_string()),
+            file_paths: file_paths_from_args(args, &self.cwd),
+            stream_key: Some(format!("nested:{}:{seq}", scope.parent_tool_call_id)),
+        };
+        let args_snapshot = serde_json::to_string(args).unwrap_or_default();
+        let mut matched = manager.check_snapshot(&args_snapshot, &base);
+        if manager.has_ast_rules() {
+            let cancelled = || cancel.is_cancelled() || scope.is_cancelled();
+            match tool.matcher_entries(args, cwd).filter(|entries| !entries.is_empty()) {
+                Some(entries) => {
+                    for entry in entries {
+                        let entry_ctx = MatchContext {
+                            file_paths: path_candidates(&entry.path, &self.cwd),
+                            stream_key: Some(format!("{}:{}", base.stream_key.as_deref().unwrap_or_default(), entry.path)),
+                            ..base.clone()
+                        };
+                        let rules = manager.check_ast_snapshot(&entry.digest, &entry_ctx, &cancelled);
+                        if cancelled() {
+                            return Err("Aborted".into());
+                        }
+                        matched.extend(rules);
+                    }
+                }
+                None => {
+                    if let Some(digest) = tool.matcher_digest(args, cwd) {
+                        matched.extend(manager.check_ast_snapshot(&digest, &base, &cancelled));
+                        if cancelled() {
+                            return Err("Aborted".into());
+                        }
+                    }
+                }
+            }
+        }
+        Self::assert_nested_scope_active(scope)?;
+        if cancel.is_cancelled() || scope.is_cancelled() {
+            return Err("Aborted".into());
+        }
+        if matched.is_empty() {
+            return Ok(());
+        }
+        let parent_id = scope.parent_tool_call_id.clone();
+        let mut pending = lock(&self.pending);
+        let mut seen: HashSet<String> = pending.injections.iter().map(|r| r.name.clone()).collect();
+        let claimed_elsewhere: HashSet<String> = pending
+            .per_tool
+            .iter()
+            .filter(|(other, _)| **other != parent_id)
+            .flat_map(|(_, b)| b.iter().map(|r| r.name.clone()))
+            .collect();
+        let matches: Vec<Rule> = matched
+            .into_iter()
+            .filter(|r| !claimed_elsewhere.contains(&r.name) && seen.insert(r.name.clone()))
+            .collect();
+        if matches.is_empty() {
+            return Ok(());
+        }
+        let interrupting = manager.should_interrupt(&matches, MatchSource::Tool);
+        let mut added: Vec<Rule> = Vec::new();
+        for rule in &matches {
+            let in_bucket = pending.per_tool.get(&parent_id).is_some_and(|b| b.iter().any(|r| r.name == rule.name));
+            if !in_bucket {
+                added.push(rule.clone());
+            }
+        }
+        if !added.is_empty() {
+            let previous: HashMap<String, InjectionRecord> = manager.injected_records().into_iter().map(|r| (r.name.clone(), r)).collect();
+            let names: Vec<String> = added.iter().map(|r| r.name.clone()).collect();
+            let claims = pending.claims.entry(parent_id.clone()).or_default();
+            for rule in &added {
+                if !claims.iter().any(|(n, _)| *n == rule.name) {
+                    claims.push((rule.name.clone(), previous.get(&rule.name).cloned()));
+                }
+            }
+            pending.per_tool.entry(parent_id.clone()).or_default().extend(added.iter().cloned());
+            manager.mark_injected_by_names(&names);
+        }
+        if interrupting {
+            let rule_names: Vec<String> = matches.iter().map(|r| r.name.clone()).collect();
+            pending.blocked_per_tool.entry(parent_id).or_default().extend(rule_names.iter().cloned());
+            scope.record_invalidated(rule_names);
+            scope.cancel.cancel();
+            return Err(format_abort_reason(&matches));
+        }
+        Ok(())
+    }
+
+    /// `EvalTool::with_scoped_lookup`에 넘길 중첩 TTSR 보호 조회기를 만든다(`#6237/#7327`).
+    #[allow(dead_code)] // Wired into `EvalTool::with_scoped_lookup` in `runtime.rs` Wave 3 glue.
+    pub fn scoped_tool_lookup(self: &Arc<Self>, toolset: Arc<crate::toolset::ToolSet>) -> ScopedToolLookup {
+        let state = self.clone();
+        Arc::new(move |invoked_name: &str, scope: Option<Arc<NestedToolScope>>| {
+            let inner = toolset.find_validated(invoked_name)?;
+            match scope {
+                Some(scope) => Some(Arc::new(NestedTtsrTool {
+                    inner,
+                    invoked_name: invoked_name.to_string(),
+                    scope,
+                    ttsr: state.clone(),
+                }) as Arc<dyn gjc_core::AgentTool>),
+                None => Some(inner),
+            }
+        })
     }
 
     /// 어떤 `astCondition` 규칙이라도 있는가(원본 `hasAstRules`). 없으면 호출 전 훅을 걸지 않는다.
@@ -544,6 +803,49 @@ impl TtsrState {
     /// 도구 결과에 접혀 전달된 알림의 주입 기록(`ttsr_injection` 엔트리로 적는다).
     pub fn take_folded(&self) -> Vec<Injection> {
         std::mem::take(&mut lock(&self.pending).folded)
+    }
+}
+
+/// eval 안 중첩 도구 호출을 TTSR 규칙으로 감싸는 겉싸개(`#6237/#7327`).
+struct NestedTtsrTool {
+    inner: Arc<dyn gjc_core::AgentTool>,
+    invoked_name: String,
+    scope: Arc<NestedToolScope>,
+    ttsr: Arc<TtsrState>,
+}
+
+impl gjc_core::AgentTool for NestedTtsrTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+    fn parameters(&self) -> Value {
+        self.inner.parameters()
+    }
+    fn concurrency(&self) -> gjc_core::Concurrency {
+        self.inner.concurrency()
+    }
+    fn matcher_entries(&self, args: &Value, cwd: &std::path::Path) -> Option<Vec<gjc_core::MatcherEntry>> {
+        self.inner.matcher_entries(args, cwd)
+    }
+    fn matcher_digest(&self, args: &Value, cwd: &std::path::Path) -> Option<String> {
+        self.inner.matcher_digest(args, cwd)
+    }
+    fn raw_argument_validation(&self, args: &Value) -> gjc_core::RawArgumentValidation {
+        self.inner.raw_argument_validation(args)
+    }
+    fn display_safe_escaped_arg_fields(&self) -> &'static [&'static str] {
+        self.inner.display_safe_escaped_arg_fields()
+    }
+    fn execute<'a>(&'a self, tool_call_id: &'a str, args: Value, ctx: gjc_core::ToolContext) -> futures::future::BoxFuture<'a, Result<gjc_core::ToolResult, gjc_core::ToolError>> {
+        Box::pin(async move {
+            self.ttsr
+                .check_nested_tool_call(&self.scope, &self.invoked_name, self.inner.as_ref(), &args, &ctx.cwd, &ctx.cancel)
+                .map_err(gjc_core::ToolError::new)?;
+            self.inner.execute(tool_call_id, args, ctx).await
+        })
     }
 }
 
@@ -781,5 +1083,120 @@ mod tests {
         ctx.cancel.cancel();
         assert!(state.before_hook()(ctx).await.is_none());
         assert!(!state.will_resume(false));
+    }
+
+    #[test]
+    fn stream_interrupt_suppresses_later_deltas_on_same_stream_and_resumes_next_stream() {
+        let mut r = rule("dup", "no bad");
+        r.condition = Some(vec!["bad".into()]);
+        r.repeat_mode = Some("after-gap".into());
+        r.repeat_gap = Some(0);
+        let state = ast_state(&[r], Default::default());
+        let guard = state.guard();
+        let partial = Arc::new(gjc_core::AssistantMessage::empty("api", "p", "m"));
+        assert!(guard(&AssistantMessageEvent::Start { partial: partial.clone() }).is_none());
+        let ev = AssistantMessageEvent::TextDelta { content_index: 0, delta: "bad".into(), partial: partial.clone() };
+        // First delta interrupts this stream (#7891).
+        assert!(matches!(guard(&ev), Some(gjc_agent::GuardAction::Abort(_))));
+        // Replay/in-flight delta on the SAME stream is suppressed.
+        assert!(guard(&ev).is_none());
+        let _ = state.take_resume();
+        // Next assistant stream advances sequence and matches normally again.
+        assert!(guard(&AssistantMessageEvent::Start { partial: partial.clone() }).is_none());
+        assert!(matches!(guard(&ev), Some(gjc_agent::GuardAction::Abort(_))));
+    }
+
+    #[tokio::test]
+    async fn settled_reminders_scoped_to_generation_and_discarded_call_ids() {
+        let mut soft = ast_rule("soft", "console.log($$$)");
+        soft.interrupt_mode = Some("never".into());
+        let hard = ast_rule("hard", "eval($$$)");
+        let state = ast_state(&[soft, hard], Default::default());
+        let tool: Arc<dyn AgentTool> = Arc::new(edit_tool(EditMode::Replace));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        // Call c1 produces a settled soft reminder in generation 1.
+        assert!(state.before_hook()(before_ctx(tool.clone(), "c1", "edit", replace_edit("a.ts", "console.log(1)"), tx.clone())).await.is_none());
+        let after_ctx = gjc_agent::AfterToolCallContext {
+            assistant_message: gjc_core::AssistantMessage::empty("api", "p", "m"),
+            tool_call: ToolCall { id: "c1".into(), name: "edit".into(), ..Default::default() },
+            args: json!({}),
+            result: gjc_core::ToolResult::text("ok"),
+            is_error: false,
+            executed: true,
+            thrown: false,
+            cancel: Cancel::new(),
+        };
+        assert!(state.after_hook()(after_ctx).await.is_some());
+
+        // Starting a new prompt clears settled reminders from generation 1 (#7838).
+        state.on_prompt_start();
+        assert!(state.before_hook()(before_ctx(tool.clone(), "c2", "edit", replace_edit("a.ts", "eval(1)"), tx.clone())).await.is_some());
+        let inj = state.take_resume_with_discarded(Some(&HashSet::from(["c1".to_string(), "c2".to_string()]))).expect("resume");
+        assert_eq!(inj.rule_names, vec!["hard"]);
+
+        // Now test same-generation discard filtering: only discarded call ids carry over.
+        let mut soft2 = ast_rule("soft2", "console.warn($$$)");
+        soft2.interrupt_mode = Some("never".into());
+        let hard2 = ast_rule("hard2", "debugger;");
+        let state2 = ast_state(&[soft2, hard2], Default::default());
+        assert!(state2.before_hook()(before_ctx(tool.clone(), "retained", "edit", replace_edit("a.ts", "console.warn(1)"), tx.clone())).await.is_none());
+        let _ = state2.after_hook()(gjc_agent::AfterToolCallContext {
+            assistant_message: gjc_core::AssistantMessage::empty("api", "p", "m"),
+            tool_call: ToolCall { id: "retained".into(), name: "edit".into(), ..Default::default() },
+            args: json!({}),
+            result: gjc_core::ToolResult::text("ok"),
+            is_error: false,
+            executed: true,
+            thrown: false,
+            cancel: Cancel::new(),
+        }).await;
+        assert!(state2.before_hook()(before_ctx(tool, "interrupted", "edit", replace_edit("a.ts", "debugger;"), tx)).await.is_some());
+        // `retained` is NOT in discarded_call_ids, so it is NOT re-injected (#7838 57cfeceb71).
+        let inj2 = state2.take_resume_with_discarded(Some(&HashSet::from(["interrupted".to_string()]))).expect("resume");
+        assert_eq!(inj2.rule_names, vec!["hard2"]);
+    }
+
+    #[tokio::test]
+    async fn nested_eval_ttsr_scans_full_snapshot_blocks_interrupting_and_folds_blocked_reminder() {
+        let mut r = rule("no-secret", "do not read secret");
+        r.condition = Some(vec!["SECRET_TOKEN".into()]);
+        r.scope = Some(vec!["tool:read".into()]);
+        let state = ast_state(&[r], Default::default());
+        let tool: Arc<dyn AgentTool> = Arc::new(gjc_tools::read::ReadTool::default());
+        let parent_cancel = Cancel::new();
+        let scope = NestedToolScope::new("eval-1", &parent_cancel);
+        // Long trailing payload past incremental tail window still matches via check_snapshot (#6237/#7327).
+        let long_tail = "x".repeat(4096);
+        let args = json!({"path": "SECRET_TOKEN.txt", "note": long_tail});
+        let err = state
+            .check_nested_tool_call(&scope, "read", tool.as_ref(), &args, std::path::Path::new("/w"), &parent_cancel)
+            .expect_err("interrupting nested rule must block");
+        assert_eq!(err, "TTSR matched rule: no-secret");
+        assert!(scope.is_cancelled());
+        // Subsequent nested call in the same invalidated eval is refused even for benign args.
+        let err2 = state
+            .check_nested_tool_call(&scope, "read", tool.as_ref(), &json!({"path": "safe.txt"}), std::path::Path::new("/w"), &parent_cancel)
+            .expect_err("invalidated scope must refuse further calls");
+        assert!(err2.contains("This eval call was invalidated by an interrupting TTSR match (no-secret)"));
+        // Folding on parent eval result emits the blocked-reminder template.
+        let after = state
+            .after_hook()(gjc_agent::AfterToolCallContext {
+                assistant_message: gjc_core::AssistantMessage::empty("api", "p", "m"),
+                tool_call: ToolCall { id: "eval-1".into(), name: "eval".into(), ..Default::default() },
+                args: json!({}),
+                result: gjc_core::ToolResult::text("eval finished"),
+                is_error: false,
+                executed: true,
+                thrown: false,
+                cancel: Cancel::new(),
+            })
+            .await
+            .expect("folded blocked reminder");
+        let text = match &after.content.as_ref().unwrap()[0] {
+            UserContentBlock::Text(t) => t.text.as_str(),
+            _ => "",
+        };
+        assert!(text.contains("A user-defined rule matched this nested tool call's arguments. The call was not executed because a matching rule is configured to interrupt"));
     }
 }

@@ -558,7 +558,8 @@ impl HookSelector {
             }
             return;
         }
-        if matches_key(data, "enter") || matches_key(data, "return") || data == "\n" {
+        // A bare LF is the newline chord (Ctrl+J, Shift+Enter→LF terminal mappings, #7812).
+        if !gjc_tui::is_bare_line_feed(data) && (matches_key(data, "enter") || matches_key(data, "return")) {
             let text = self.inline_editor.as_ref().map(Editor::get_expanded_text).unwrap_or_default();
             let input = if self.active_input == Some(ActiveInput::Clarification) { self.clarification_input.as_mut() } else { self.custom_input.as_mut() };
             if input.as_ref().is_some_and(|c| !c.allow_empty) && text.trim().is_empty() {

@@ -4,7 +4,7 @@
 //! `openai-compatible` → 설정의 대체 공급자 → 끝에 키 없는 DuckDuckGo. DuckDuckGo가 첫 순서가 아니면 3초 뒤에 미리 띄워 두는 헤지도 같다.
 //!
 //! # 구현한 공급자
-//! `duckduckgo`, `openai-compatible`(활성 모델의 `/responses`·`/chat/completions`), `brave`·`jina`·`tavily`(환경 변수 키).
+//! `duckduckgo`, `keenable`(키 없는 공개 엔드포인트 + 선택 `KEENABLE_API_KEY`), `openai-compatible`(활성 모델의 `/responses`·`/chat/completions`), `brave`·`jina`·`tavily`(환경 변수 키).
 //!
 //! # 미구현(사슬에는 오르지만 검색하면 지원하지 않는다고 실패한다)
 //! `anthropic`·`gemini`·`codex`·`xai`·`perplexity`·`kimi`·`zai`·`exa`·`parallel`·`kagi`·`synthetic`·`searxng`·`insane`.
@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use crate::prompt_text::wrap_untrusted_content;
 pub use chain::{ActiveModel, SearchSettings, label_of};
 use chain::{Provider, resolve_chain};
+pub use providers::CODEX_DEFAULT_MODEL_PREFERENCES;
 
 const DESCRIPTION: &str = include_str!("../../prompts/web_search.md");
 const SCHEMA: &str = include_str!("../../prompts/web_search.schema.json");

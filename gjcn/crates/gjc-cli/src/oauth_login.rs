@@ -284,8 +284,6 @@ pub const PROVIDERS: &[(&str, &str)] = &[
     ("firepass", "Fire Pass (Fireworks Kimi K2.6 Turbo subscription)"),
     ("fugu", "Sakana Fugu (API key)"),
     ("github-copilot", "GitHub Copilot"),
-    ("google-gemini-cli", "Google Cloud Code Assist (Gemini CLI)"),
-    ("google-antigravity", "Antigravity (Gemini 3, Claude, GPT-OSS)"),
     ("cursor", "Cursor (Claude, GPT, etc.)"),
     ("litellm", "LiteLLM"),
     ("lm-studio", "LM Studio (Local OpenAI-compatible)"),
@@ -360,6 +358,19 @@ pub fn save_oauth(paths: &Paths, provider: &str, creds: oauth::Refreshed) -> Res
     let map: Map<String, Value> = oauth::credentials_map(creds.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
     let ik = identity_key(provider, &map);
     AuthDb::new(&paths.agent_db()).upsert(provider, "oauth", &Value::Object(map).to_string(), ik.as_deref())?;
+    Ok(())
+}
+
+/// 원본 `#handleOAuthLogin`의 `credentialsToRemoveAfterLogin`(#7851):
+/// 새 로그인이 성공해 upsert된 뒤에만 이전 비활성 자격 행을 정리한다.
+/// 같은 신원 재로그인으로 `upsert`가 이미 비활성 행을 지워 `Ok(None)`(conflict)가 나와도 정상 정리로 본다.
+#[allow(dead_code)]
+pub fn save_oauth_removing_disabled(paths: &Paths, provider: &str, creds: oauth::Refreshed, disabled_targets: &[(i64, i64)]) -> Result<(), String> {
+    save_oauth(paths, provider, creds)?;
+    if !disabled_targets.is_empty() {
+        let db = AuthDb::new(&paths.agent_db());
+        let _ = db.remove_hard(provider, disabled_targets)?;
+    }
     Ok(())
 }
 

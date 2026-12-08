@@ -11,7 +11,11 @@ use std::sync::Arc;
 
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::discovery::{write_startup_exit_record, write_startup_failure_marker};
+use crate::discovery::{
+    write_startup_exit_record, write_startup_exit_record_detailed, write_startup_failure_marker,
+    write_startup_failure_marker_detailed,
+};
+use crate::lock_refusal::{STARTUP_LOCK_REFUSED_REASON, current_spawn_attempt_nonce};
 use crate::{Broker, BrokerSettings, ExitMode, ExitReason, StartOutcome, StopRequest, guard_operational_dir};
 
 const EXIT_SIGINT: i32 = 130;
@@ -99,7 +103,21 @@ pub async fn run_broker(agent_dir: PathBuf, public_run: bool) -> i32 {
                 let _ = write_startup_exit_record(&agent_dir, "startup-signal", signal_code(sig), Some(sig), started_at.elapsed().as_millis() as u64);
                 return signal_code(sig);
             }
-            let _ = write_startup_failure_marker(&agent_dir, &message, 1);
+            let refusal = broker.last_lock_refusal();
+            let refusal_code = refusal.as_ref().map(|r| r.code);
+            let nonce = current_spawn_attempt_nonce();
+            if refusal_code.is_some() {
+                let _ = write_startup_exit_record_detailed(
+                    &agent_dir,
+                    STARTUP_LOCK_REFUSED_REASON,
+                    1,
+                    None,
+                    started_at.elapsed().as_millis() as u64,
+                    refusal_code,
+                    nonce.as_deref(),
+                );
+            }
+            let _ = write_startup_failure_marker_detailed(&agent_dir, &message, 1, refusal_code, nonce.as_deref());
             eprintln!("{name}: SDK broker startup failed: {message}");
             1
         }

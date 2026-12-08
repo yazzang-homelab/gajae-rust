@@ -17,7 +17,6 @@ use serde_json::{Map, Value, json};
 use gjc_core::dirtree::format_age;
 use gjc_core::{ImageContent, Message, UserContent, UserContentBlock, UserMessage, now_ms};
 
-use crate::hashline::format_hash_line;
 use crate::path::resolve_read_path;
 use crate::prompt_text::escape_prompt_metadata;
 use crate::trunc::{self, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationResult};
@@ -298,7 +297,7 @@ fn build_directory_listing(absolute: &Path) -> (String, usize) {
 pub struct MentionOptions {
     /// `images.autoResize`(기본 true).
     pub auto_resize_images: bool,
-    /// `resolveFileDisplayMode(this).hashLines`.
+    /// Wave 1 compat shim for `gjc-cli/src/runtime.rs` (#8103: ignored; drop in Wave 2).
     pub use_hash_lines: bool,
     /// `tools.fileMentionInlineBytes`×1024. `None`·0이면 기본 상한.
     pub max_inline_bytes: Option<usize>,
@@ -379,10 +378,7 @@ pub fn generate(file_paths: &[String], cwd: &Path, options: &MentionOptions) -> 
         }
         let Ok(bytes) = std::fs::read(&canonical) else { continue };
         let text = String::from_utf8_lossy(&bytes);
-        let (mut output, line_count) = build_text_output(&text, options.max_inline_bytes);
-        if options.use_hash_lines {
-            output = output.split('\n').enumerate().map(|(i, line)| format_hash_line(i + 1, line)).collect::<Vec<_>>().join("\n");
-        }
+        let (output, line_count) = build_text_output(&text, options.max_inline_bytes);
         files.push(json!({"path": resolved, "content": output, "lineCount": line_count}));
     }
     if files.is_empty() {
@@ -533,13 +529,13 @@ mod tests {
     }
 
     #[test]
-    fn 해시줄_모드는_줄마다_앵커를_붙인다() {
+    fn 파일_멘션은_hashline_접두를_붙이지_않는다() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("h.txt"), "one\ntwo\n").unwrap();
         let o = MentionOptions { use_hash_lines: true, ..opts() };
         let m = generate(&["h.txt".into()], dir.path(), &o).unwrap();
         let content = m["files"][0]["content"].as_str().unwrap();
-        assert!(content.contains("one") && content.contains('|'), "{content}");
+        assert_eq!(content, "one\ntwo\n");
     }
 
     #[test]

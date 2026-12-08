@@ -56,7 +56,11 @@ pub fn read_intent(agent_dir: &Path) -> Result<Option<Intent>, String> {
         return Err(malformed());
     }
     let after = handle.metadata().map_err(|e| e.to_string())?;
-    let lexical = fs::symlink_metadata(&file).map_err(|_| "Broker restart intent changed during observation.".to_string())?;
+    let lexical = match fs::symlink_metadata(&file) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("Broker restart intent changed during observation.".to_string()),
+    };
     if after.dev() != before.dev() || after.ino() != before.ino() || after.len() != before.len() || after.mtime_nsec() != before.mtime_nsec() || after.ctime_nsec() != before.ctime_nsec() || after.nlink() != 1 || lexical.file_type().is_symlink() || lexical.dev() != after.dev() || lexical.ino() != after.ino() {
         return Err("Broker restart intent changed during observation.".into());
     }

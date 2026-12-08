@@ -19,8 +19,106 @@ use gjc_core::{Context, Model, StreamOptions};
 use serde_json::{Map, Value, json};
 
 pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
-const ORIGINAL_VERSION: &str = "0.20.0";
+const ORIGINAL_VERSION: &str = "0.22.5";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
+/// RFC 4122 OID namespace (`6ba7b812-9dad-11d1-80b4-00c04fd430c8`).
+const UUID_NAMESPACE_OID: [u8; 16] = [
+    0x6b, 0xa7, 0xb8, 0x12, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+];
+/// Content-item kind codex-rs tags its base-instructions developer message with.
+const CODEX_BASE_INSTRUCTIONS_KIND: &str = "model.base_instructions";
+/// Request fields codex-rs serializes ahead of `input` (`ResponsesApiRequest`, `ResponseCreateWsRequest`).
+const CODEX_ROUTING_FIELDS: [&str; 5] = ["type", "model", "stream", "service_tier", "previous_response_id"];
+
+fn uuidv5_bytes(namespace: &[u8; 16], name: &[u8]) -> [u8; 16] {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(namespace);
+    hasher.update(name);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out[6] = (out[6] & 0x0f) | 0x50;
+    out[8] = (out[8] & 0x3f) | 0x80;
+    out
+}
+
+fn format_uuid(bytes: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    )
+}
+
+/// 원본 `codexRoutingHint`: ChatGPT-OAuth Codex 요청의 `x-codex-routing-hint` 헤더 값.
+pub fn codex_routing_hint(model: &str, service_tier: Option<&str>) -> String {
+    match service_tier.filter(|t| !t.is_empty()) {
+        Some(tier) => format!("model={model};tier={tier}"),
+        None => format!("model={model}"),
+    }
+}
+
+/// 원본 `resolveCodexRequestServiceTier`: `ultrafast`는 모델이 명시 지원할 때만 싣는다(fail-closed).
+pub fn resolve_codex_request_service_tier(model: &Model, service_tier: Option<&str>) -> Option<&'static str> {
+    let resolved = gjc_core::model::resolve_service_tier(service_tier, &model.provider);
+    match resolved {
+        Some("flex") => Some("flex"),
+        Some("scale") => Some("scale"),
+        Some("priority") => Some("priority"),
+        Some("ultrafast") if model.supports_ultrafast_tier() => Some("ultrafast"),
+        _ => None,
+    }
+}
+
+/// 원본 `moveCodexInstructionsToInput`(#7909/#7910):
+/// 최상위 `instructions`를 지우고 프롬프트 캐시되는 선두 `developer` 메시지로 옮긴다.
+/// `prompt_cache_key`가 있으면 `msg_<uuidv5(uuidv5(prompt_cache_key, OID), text)>` id를 단다.
+pub fn move_codex_instructions_to_input(body: &mut Map<String, Value>) {
+    let raw = body.shift_remove("instructions");
+    let Some(text) = raw.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let thread = body.get("prompt_cache_key").and_then(Value::as_str).unwrap_or("");
+    let mut item = Map::new();
+    if !thread.is_empty() {
+        let ns = uuidv5_bytes(&UUID_NAMESPACE_OID, thread.as_bytes());
+        let id = format_uuid(&uuidv5_bytes(&ns, text.as_bytes()));
+        item.insert("id".into(), json!(format!("msg_{id}")));
+    }
+    item.insert("type".into(), json!("message"));
+    item.insert("role".into(), json!("developer"));
+    item.insert("content".into(), json!([{"type": "input_text", "text": text}]));
+    item.insert(
+        "internal_chat_message_metadata_passthrough".into(),
+        json!({"content_item_kinds": [CODEX_BASE_INSTRUCTIONS_KIND]}),
+    );
+    let mut next_input = vec![Value::Object(item)];
+    if let Some(Value::Array(existing)) = body.shift_remove("input") {
+        next_input.extend(existing);
+    }
+    body.insert("input".into(), Value::Array(next_input));
+}
+
+/// 원본 `withCodexRoutingFieldsFirst`: 라우팅 키(`type`, `model`, `stream`, `service_tier`, `previous_response_id`)를
+/// JSON 직렬화 앞쪽에 놓는다.
+pub fn with_codex_routing_fields_first(body: Map<String, Value>) -> Map<String, Value> {
+    let mut ordered = Map::with_capacity(body.len());
+    for key in CODEX_ROUTING_FIELDS {
+        if let Some(v) = body.get(key) {
+            ordered.insert(key.to_string(), v.clone());
+        }
+    }
+    for (k, v) in body {
+        if !ordered.contains_key(&k) {
+            ordered.insert(k, v);
+        }
+    }
+    ordered
+}
 
 /// 원본 `getCodexAccountId`: 액세스 토큰(JWT) 페이로드의 `chatgpt_account_id`.
 pub fn account_id(access_token: &str) -> Option<String> {
@@ -71,7 +169,13 @@ fn user_agent() -> String {
 }
 
 /// 원본 `createCodexHeaders`(SSE).
-fn request_headers(model: &Model, options: &StreamOptions, access_token: &str, prompt_cache_key: Option<&str>) -> Vec<(String, String)> {
+fn request_headers(
+    model: &Model,
+    options: &StreamOptions,
+    access_token: &str,
+    prompt_cache_key: Option<&str>,
+    service_tier: Option<&str>,
+) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = Vec::new();
     for (k, v) in model.headers.iter().chain(options.headers.iter()) {
         if k.eq_ignore_ascii_case("x-api-key") {
@@ -89,14 +193,17 @@ fn request_headers(model: &Model, options: &StreamOptions, access_token: &str, p
     put_header(&mut headers, "OpenAI-Beta", "responses=experimental");
     put_header(&mut headers, "originator", "codex_cli_rs");
     put_header(&mut headers, "User-Agent", user_agent());
+    if !model.id.is_empty() {
+        put_header(&mut headers, "x-codex-routing-hint", codex_routing_hint(&model.id, service_tier));
+    } else {
+        drop(&mut headers, "x-codex-routing-hint");
+    }
     match prompt_cache_key {
         Some(k) => {
-            put_header(&mut headers, "conversation_id", k);
             put_header(&mut headers, "session_id", k);
             put_header(&mut headers, "x-client-request-id", k);
         }
         None => {
-            drop(&mut headers, "conversation_id");
             drop(&mut headers, "session_id");
         }
     }
@@ -104,6 +211,8 @@ fn request_headers(model: &Model, options: &StreamOptions, access_token: &str, p
     drop(&mut headers, "x-models-etag");
     put_header(&mut headers, "accept", "text/event-stream");
     put_header(&mut headers, "content-type", "application/json");
+    // 원본 #7942: 호출자 헤더에 들어 있더라도 레거시 `conversation_id`는 무조건 제거한다.
+    drop(&mut headers, "conversation_id");
     headers
 }
 
@@ -133,7 +242,8 @@ pub fn build_request(model: &Model, context: &Context, options: &StreamOptions) 
     if let Some(t) = options.temperature {
         body.insert("temperature".into(), json!(t));
     }
-    if let Some(tier) = crate::common::wire_service_tier(model, options, true) {
+    let service_tier = resolve_codex_request_service_tier(model, options.service_tier.as_deref());
+    if let Some(tier) = service_tier {
         body.insert("service_tier".into(), json!(tier));
     }
     if !context.tool_list().is_empty() {
@@ -158,6 +268,8 @@ pub fn build_request(model: &Model, context: &Context, options: &StreamOptions) 
     if let Some(first) = system.first() {
         body.insert("instructions".into(), json!(first));
     }
+    // 원본 #7909/#7910: 최상위 instructions는 캐시되지 않으므로 선두 developer 메시지로 옮긴다.
+    move_codex_instructions_to_input(&mut body);
     body.insert("store".into(), json!(false));
     // 원본 `requireSupportedEffort`는 추론 조절이 없는 모델이면 효과를 싣지 않는다.
     if let Some(e) = options.reasoning.filter(|_| supports_reasoning_control(model)) {
@@ -165,7 +277,12 @@ pub fn build_request(model: &Model, context: &Context, options: &StreamOptions) 
     }
     body.insert("text".into(), json!({"verbosity": "low"}));
     body.insert("include".into(), json!(["reasoning.encrypted_content"]));
-    RequestParts { url, headers: request_headers(model, options, access_token, prompt_cache_key.as_deref()), body: Value::Object(body) }
+    let body = with_codex_routing_fields_first(body);
+    RequestParts {
+        url,
+        headers: request_headers(model, options, access_token, prompt_cache_key.as_deref(), service_tier),
+        body: Value::Object(body),
+    }
 }
 
 // ---------- 오류 ----------
@@ -475,5 +592,44 @@ mod tests {
         assert_eq!((m.as_str(), c.as_deref()), ("bad", Some("c1")));
         let (m, c) = parse_error(500, &h, r#"{"detail":"Request blocked."}"#, 0);
         assert_eq!((m.as_str(), c.as_deref()), ("Request blocked (code=invalid_prompt)", Some("invalid_prompt")));
+    }
+
+    #[test]
+    fn move_instructions_to_input_uses_deterministic_uuidv5_and_tags_metadata() {
+        let mut body = Map::new();
+        body.insert("prompt_cache_key".into(), json!("thread-1"));
+        body.insert("instructions".into(), json!("You are helpful."));
+        body.insert("input".into(), json!([{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]));
+        move_codex_instructions_to_input(&mut body);
+        assert!(body.get("instructions").is_none());
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 2);
+        assert_eq!(input[0]["id"], "msg_fab5c691-cbf6-54fc-b029-457941be23e4");
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["text"], "You are helpful.");
+        assert_eq!(input[0]["internal_chat_message_metadata_passthrough"]["content_item_kinds"], json!(["model.base_instructions"]));
+    }
+
+    #[test]
+    fn routing_hint_header_and_field_ordering_and_conversation_id_strip() {
+        let mut m = crate::testutil::model(gjc_core::Api::OpenAiCodexResponses, "openai-codex", "gpt-6.2-astra");
+        m.compat = json!({"supportsUltrafastTier": true});
+        let mut opts = StreamOptions {
+            api_key: Some("tok".into()),
+            session_id: Some("sess-1".into()),
+            service_tier: Some("ultrafast".into()),
+            ..Default::default()
+        };
+        opts.headers.insert("conversation_id".into(), "legacy".into());
+        let ctx = Context { system_prompt: vec!["sys0".into(), "sys1".into()], messages: vec![], tools: None };
+        let req = build_request(&m, &ctx, &opts);
+        assert_eq!(req.header("x-codex-routing-hint"), Some("model=gpt-6.2-astra;tier=ultrafast"));
+        assert_eq!(req.header("session_id"), Some("sess-1"));
+        assert_eq!(req.header("conversation_id"), None, "conversation_id must always be stripped");
+        let keys: Vec<&str> = req.body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(&keys[..3], &["model", "stream", "service_tier"]);
+        assert!(req.body.get("instructions").is_none());
+        assert_eq!(req.body["input"][0]["content"][0]["text"], "sys0");
+        assert_eq!(req.body["input"][1]["content"][0]["text"], "sys1");
     }
 }

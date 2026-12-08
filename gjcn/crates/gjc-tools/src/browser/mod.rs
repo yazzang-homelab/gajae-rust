@@ -15,9 +15,10 @@ mod input;
 mod shot;
 mod tab;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -32,6 +33,83 @@ use tab::{R, Tab};
 const DESCRIPTION: &str = include_str!("../../prompts/browser.md");
 const SCHEMA: &str = include_str!("../../prompts/browser.schema.json");
 const DEFAULT_TAB: &str = "main";
+const PROFILE_CLEANUP_MAX_RETRIES: usize = 10;
+const PROFILE_CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+/// 원본 `deferred-profile-cleanup.ts`: EBUSY로 지우지 못한 임시 프로필 디렉터리를 보관하고 다음 acquire 때 재시도한다.
+static DEFERRED_PROFILE_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+pub fn defer_profile_dir_cleanup(dir: PathBuf) {
+    DEFERRED_PROFILE_DIRS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(dir);
+}
+
+pub fn deferred_profile_dir_snapshot() -> Vec<PathBuf> {
+    DEFERRED_PROFILE_DIRS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned().collect()
+}
+
+pub fn forget_deferred_profile_dir(dir: &Path) {
+    DEFERRED_PROFILE_DIRS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(dir);
+}
+
+fn is_ebusy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EBUSY) {
+        return true;
+    }
+    err.kind() == std::io::ErrorKind::ResourceBusy || err.to_string().contains("EBUSY")
+}
+
+/// 원본 `cleanupProfileDirWithRetry` 반환값.
+#[derive(Debug)]
+pub enum ProfileCleanupOutcome {
+    Removed,
+    NonTransient(std::io::Error),
+    BusyAfterRetries(std::io::Error),
+}
+
+async fn cleanup_profile_dir_with_remover<F>(dir: &Path, max_retries: usize, delay: Duration, mut remover: F) -> ProfileCleanupOutcome
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
+    let mut last_err = None;
+    for attempt in 0..=max_retries {
+        match remover(dir) {
+            Ok(()) => return ProfileCleanupOutcome::Removed,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return ProfileCleanupOutcome::Removed,
+            Err(err) => {
+                if !is_ebusy(&err) {
+                    return ProfileCleanupOutcome::NonTransient(err);
+                }
+                if attempt == max_retries {
+                    return ProfileCleanupOutcome::BusyAfterRetries(err);
+                }
+                last_err = Some(err);
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+    ProfileCleanupOutcome::NonTransient(last_err.unwrap_or_else(|| std::io::Error::other("Cleanup failed with unknown error")))
+}
+
+/// 원본 `cleanupProfileDirWithRetry`: 일시적 `EBUSY`를 제한 횟수만큼 재시도해 임시 프로필 디렉터리를 지운다.
+pub async fn cleanup_profile_dir_with_retry(dir: &Path, max_retries: usize, delay: Duration) -> ProfileCleanupOutcome {
+    cleanup_profile_dir_with_remover(dir, max_retries, delay, |p| std::fs::remove_dir_all(p)).await
+}
+
+/// 원본 `processDeferredCleanup`: 미뤄 둔 프로필 디렉터리를 기회적으로 정리하고, 실제로 지워진 항목만 목록에서 뺀다.
+pub async fn process_deferred_cleanup() {
+    for dir in deferred_profile_dir_snapshot() {
+        if matches!(cleanup_profile_dir_with_retry(&dir, PROFILE_CLEANUP_MAX_RETRIES, PROFILE_CLEANUP_RETRY_DELAY).await, ProfileCleanupOutcome::Removed) {
+            forget_deferred_profile_dir(&dir);
+        }
+    }
+}
+
+async fn cleanup_or_defer_profile(dir: PathBuf) {
+    if matches!(cleanup_profile_dir_with_retry(&dir, PROFILE_CLEANUP_MAX_RETRIES, PROFILE_CLEANUP_RETRY_DELAY).await, ProfileCleanupOutcome::BusyAfterRetries(_)) {
+        defer_profile_dir_cleanup(dir);
+    }
+}
 
 struct Browser {
     cdp: Arc<Cdp>,
@@ -68,7 +146,11 @@ fn find_chromium() -> Option<std::path::PathBuf> {
 
 async fn launch(headless: bool, viewport: &Value) -> R<Browser> {
     let exe = find_chromium().ok_or("Chromium executable not found")?;
-    let profile = std::env::temp_dir().join(format!("gjc-profile-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    let profile = std::env::temp_dir().join(format!(
+        "gjc-headless-profile-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+    ));
     std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.args([
@@ -85,31 +167,50 @@ async fn launch(headless: bool, viewport: &Value) -> R<Browser> {
         cmd.arg("--headless");
     }
     cmd.arg("about:blank").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let mut lines = BufReader::new(child.stderr.take().ok_or("no stderr")?).lines();
-    let ws = tokio::time::timeout(Duration::from_secs(30), async {
-        while let Ok(Some(l)) = lines.next_line().await {
-            if let Some(i) = l.find("DevTools listening on ") {
-                return Some(l[i + 22..].trim().to_string());
-            }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            cleanup_or_defer_profile(profile).await;
+            return Err(e.to_string());
         }
-        None
-    })
-    .await
-    .ok()
-    .flatten()
-    .ok_or("Chromium did not report a DevTools endpoint")?;
-    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-    let cdp = Arc::new(Cdp::connect(&ws).await?);
-    Ok(Browser { cdp, child, profile })
+    };
+    let startup: R<Arc<Cdp>> = async {
+        let mut lines = BufReader::new(child.stderr.take().ok_or("no stderr")?).lines();
+        let ws = tokio::time::timeout(Duration::from_secs(30), async {
+            while let Ok(Some(l)) = lines.next_line().await {
+                if let Some(i) = l.find("DevTools listening on ") {
+                    return Some(l[i + 22..].trim().to_string());
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or("Chromium did not report a DevTools endpoint")?;
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        Ok(Arc::new(Cdp::connect(&ws).await?))
+    }
+    .await;
+    match startup {
+        Ok(cdp) => Ok(Browser { cdp, child, profile }),
+        Err(err) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            cleanup_or_defer_profile(profile).await;
+            Err(err)
+        }
+    }
 }
 
 impl Browser {
     async fn dispose(mut self) {
         let _ = self.cdp.send("Browser.close", json!({}), None).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
-        let _ = self.child.start_kill();
-        let _ = std::fs::remove_dir_all(&self.profile);
+        if tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await.is_err() {
+            let _ = self.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        }
+        cleanup_or_defer_profile(self.profile).await;
     }
 }
 
@@ -193,6 +294,7 @@ impl BrowserTool {
                 }
             }
             if st.browser.is_none() {
+                process_deferred_cleanup().await;
                 st.browser = Some(launch(self.headless, &viewport).await.map_err(|_| startup_error())?);
             }
             let browser = st.browser.as_ref().unwrap();
@@ -296,5 +398,57 @@ impl AgentTool for BrowserTool {
             }?;
             Ok(res.with_details(Value::Object(details)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn profile_cleanup_retries_ebusy_and_defers_when_exhausted() {
+        let mut attempts = 0usize;
+        let outcome = cleanup_profile_dir_with_remover(Path::new("/fake/profile"), 3, Duration::from_millis(1), |_| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert!(matches!(outcome, ProfileCleanupOutcome::Removed));
+        assert_eq!(attempts, 3);
+
+        // 재시도를 모두 소진한 EBUSY는 BusyAfterRetries를 돌려주고 미뤄 둔다.
+        let mut attempts2 = 0usize;
+        let outcome2 = cleanup_profile_dir_with_remover(Path::new("/fake/busy"), 2, Duration::from_millis(1), |_| {
+            attempts2 += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+        })
+        .await;
+        assert!(matches!(outcome2, ProfileCleanupOutcome::BusyAfterRetries(_)));
+        assert_eq!(attempts2, 3);
+
+        // 비일시 오류(EACCES 등)는 재시도하지 않고 NonTransient를 돌려준다.
+        let mut attempts3 = 0usize;
+        let outcome3 = cleanup_profile_dir_with_remover(Path::new("/fake/perm"), 5, Duration::from_millis(1), |_| {
+            attempts3 += 1;
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))
+        })
+        .await;
+        assert!(matches!(outcome3, ProfileCleanupOutcome::NonTransient(_)));
+        assert_eq!(attempts3, 1);
+
+        // 실제 임시 디렉터리를 deferred 목록에 올리고 process_deferred_cleanup이 비워 내는지 확인.
+        let d = tempfile::tempdir().unwrap();
+        let leaked = d.path().join("gjc-headless-profile-test");
+        std::fs::create_dir_all(&leaked).unwrap();
+        std::fs::write(leaked.join("lock"), "x").unwrap();
+        defer_profile_dir_cleanup(leaked.clone());
+        assert!(deferred_profile_dir_snapshot().contains(&leaked));
+        process_deferred_cleanup().await;
+        assert!(!leaked.exists());
+        assert!(!deferred_profile_dir_snapshot().contains(&leaked));
     }
 }

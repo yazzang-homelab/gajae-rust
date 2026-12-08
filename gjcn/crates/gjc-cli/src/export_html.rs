@@ -17,7 +17,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, BufWriter, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -639,11 +639,151 @@ fn open_descriptors(source: &str, output: &str) -> Result<File> {
     Ok(dest)
 }
 
+/// Owner-only sibling temp file for atomic HTML export (`createHtmlExportTempFile`).
+fn create_html_export_temp_file(output: &str) -> Result<(PathBuf, File)> {
+    let out_path = Path::new(output);
+    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let base = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "export".to_string());
+    let temp_path = parent.join(format!(".{base}.{}.tmp", uuid::Uuid::new_v4()));
+    let temp_str = temp_path.to_string_lossy().into_owned();
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&temp_path)
+        .map_err(|e| fs_error(&e, "open", &temp_str))?;
+    if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+        drop(file);
+        remove_html_export_temp_file(&temp_path);
+        return Err(fs_error(&e, "fchmod", &temp_str));
+    }
+    Ok((temp_path, file))
+}
+
+/// Opens an existing output read-only to verify it does not alias the source (`openExistingHtmlExportOutput`).
+fn open_existing_html_export_output(output: &str) -> Result<Option<File>> {
+    match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(output) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if is_enoent(&e) || e.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(e) => Err(fs_error(&e, "open", output)),
+    }
+}
+
+/// Removes an unfinished HTML export temp file; a missing file is ignored (`removeHtmlExportTempFile`).
+fn remove_html_export_temp_file(temp_path: &Path) {
+    let _ = fs::remove_file(temp_path);
+}
+
+/// A regular file or nothing yet: renaming a sibling temp file over it replaces it atomically (`isRegularOrMissingOutput`).
+fn is_regular_or_missing_output(output: &str) -> Result<bool> {
+    match fs::symlink_metadata(output) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if is_enoent(&e) => Ok(true),
+        Err(e) => Err(fs_error(&e, "lstat", output)),
+    }
+}
+
+/// Like `open_descriptors`, but opens a sibling temp file to write instead of the output,
+/// comparing the existing output's `(dev, ino)` against source without writing to output (`openAtomicHtmlExportDescriptors`).
+fn open_atomic_descriptors(source: &str, output: &str) -> Result<(Option<File>, PathBuf, File)> {
+    let source_file = if source.is_empty() {
+        None
+    } else {
+        match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(source) {
+            Ok(f) => Some(f),
+            Err(e) if is_enoent(&e) => None,
+            Err(e) => return Err(fs_error(&e, "open", source)),
+        }
+    };
+    if !source.is_empty() {
+        assert_export_does_not_alias_source(Path::new(source), Path::new(output))?;
+    }
+    if let Some(existing) = open_existing_html_export_output(output)?
+        && let Some(src) = &source_file
+    {
+        let s = src.metadata().map_err(|e| e.to_string())?;
+        let d = existing.metadata().map_err(|e| e.to_string())?;
+        if (s.dev(), s.ino()) == (d.dev(), d.ino()) {
+            return Err(ALIAS_ERROR.into());
+        }
+    }
+    let (temp_path, temp_file) = create_html_export_temp_file(output)?;
+    Ok((source_file, temp_path, temp_file))
+}
+
+/// Streaming standard Base64 encoder that writes 3-byte-aligned chunks straight to a sink
+/// so large bounded snapshots never materialize the full HTML document in memory.
+struct Base64StreamWriter<W: Write> {
+    out: W,
+    rem: [u8; 2],
+    rem_len: usize,
+    buf: String,
+}
+
+impl<W: Write> Base64StreamWriter<W> {
+    fn new(out: W) -> Self {
+        Self { out, rem: [0; 2], rem_len: 0, buf: String::new() }
+    }
+
+    fn write_bytes(&mut self, mut input: &[u8]) -> io::Result<()> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        if self.rem_len > 0 {
+            let need = 3 - self.rem_len;
+            if input.len() < need {
+                self.rem[self.rem_len..self.rem_len + input.len()].copy_from_slice(input);
+                self.rem_len += input.len();
+                return Ok(());
+            }
+            let mut block = [0u8; 3];
+            block[..self.rem_len].copy_from_slice(&self.rem[..self.rem_len]);
+            block[self.rem_len..].copy_from_slice(&input[..need]);
+            self.rem_len = 0;
+            input = &input[need..];
+            self.buf.clear();
+            base64::engine::general_purpose::STANDARD.encode_string(block, &mut self.buf);
+            self.out.write_all(self.buf.as_bytes())?;
+        }
+        let full = (input.len() / 3) * 3;
+        if full > 0 {
+            // Process in bounded 24 KiB chunks to keep peak scratch buffer small.
+            for chunk in input[..full].chunks(24 * 1024) {
+                self.buf.clear();
+                base64::engine::general_purpose::STANDARD.encode_string(chunk, &mut self.buf);
+                self.out.write_all(self.buf.as_bytes())?;
+            }
+        }
+        let tail = &input[full..];
+        if !tail.is_empty() {
+            self.rem[..tail.len()].copy_from_slice(tail);
+            self.rem_len = tail.len();
+        }
+        Ok(())
+    }
+
+    fn write_str(&mut self, s: &str) -> io::Result<()> {
+        self.write_bytes(s.as_bytes())
+    }
+
+    fn finish(mut self) -> io::Result<W> {
+        if self.rem_len > 0 {
+            self.buf.clear();
+            base64::engine::general_purpose::STANDARD.encode_string(&self.rem[..self.rem_len], &mut self.buf);
+            self.out.write_all(self.buf.as_bytes())?;
+            self.rem_len = 0;
+        }
+        Ok(self.out)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 생성기
 // ---------------------------------------------------------------------------
 
 /// 템플릿 + 테마 변수 + base64 세션 데이터로 완성된 HTML을 만든다(`writeSessionHtml`의 본문).
+#[cfg(test)]
 pub fn render_html(header: &Value, entries: &[Value], leaf_id: Option<&str>, state: Option<&ExportState>, theme_name: Option<&str>) -> Result<String> {
     let theme_vars = generate_theme_vars(theme_name)?;
     let themed = TEMPLATE.replacen("<theme-vars/>", &format!("<style>:root {{ {theme_vars} }}</style>"), 1);
@@ -949,12 +1089,124 @@ fn rehydrate_cold_spill_entry(entry: &mut Value, blobs: &Path) {
     }
 }
 
-fn write_session_html(sm: &SessionManager, source: &str, output: &str, state: Option<&ExportState>, theme_name: Option<&str>) -> Result<()> {
+fn stream_session_html<W: Write>(
+    sm: &SessionManager,
+    mut sink: W,
+    state: Option<&ExportState>,
+    theme_name: Option<&str>,
+    output_for_err: &str,
+    source_for_err: &str,
+) -> Result<()> {
+    let theme_vars = generate_theme_vars(theme_name)?;
+    let themed = TEMPLATE.replacen("<theme-vars/>", &format!("<style>:root {{ {theme_vars} }}</style>"), 1);
+    let marker = themed.find(SESSION_MARKER).ok_or("HTML export template is missing the session-data marker")?;
     let blobs = Paths::from_env().map(|p| p.blobs_dir()).unwrap_or_default();
-    let entries: Vec<Value> = sm.entries().iter().map(|e| loaded_entry(&e.raw, &blobs)).collect();
-    let html = render_html(sm.header(), &entries, sm.leaf_id(), state, theme_name)?;
-    let mut dest = open_descriptors(source, output)?;
-    dest.write_all(html.as_bytes()).map_err(|e| fs_error(&e, "write", output))
+
+    sink.write_all(themed[..marker].as_bytes()).map_err(|e| fs_error(&e, "write", output_for_err))?;
+    let mut b64 = Base64StreamWriter::new(sink);
+    b64.write_str(&format!("{{\"header\":{},\"entries\":[", session_embed_json(sm.header())))
+        .map_err(|e| fs_error(&e, "write", output_for_err))?;
+
+    let mut first = true;
+    let mut write_err: Option<String> = None;
+    let visit_res = sm.visit_entries_for_export(|entry| {
+        if write_err.is_some() {
+            return;
+        }
+        if !first
+            && let Err(e) = b64.write_str(",")
+        {
+            write_err = Some(fs_error(&e, "write", output_for_err));
+            return;
+        }
+        first = false;
+        let hydrated = loaded_entry(&entry.raw, &blobs);
+        if let Err(e) = b64.write_str(&session_embed_json(&hydrated)) {
+            write_err = Some(fs_error(&e, "write", output_for_err));
+        }
+    });
+    if let Some(err) = write_err {
+        return Err(err);
+    }
+    if let Err(e) = visit_res {
+        return Err(match e {
+            gjc_session::SessionError::SnapshotSourceChanged => format!(
+                "Session transcript was replaced or truncated while it was being exported; retry when the session is idle: {source_for_err}"
+            ),
+            gjc_session::SessionError::Io(io_err) => fs_error(&io_err, "read", source_for_err),
+            other => other.to_string(),
+        });
+    }
+
+    let leaf = sm.leaf_id().map_or(Value::Null, |s| Value::String(s.into()));
+    b64.write_str(&format!("],\"leafId\":{}", session_embed_json(&leaf)))
+        .map_err(|e| fs_error(&e, "write", output_for_err))?;
+    if let Some(st) = state {
+        if let Some(sp) = &st.system_prompt {
+            b64.write_str(&format!(",\"systemPrompt\":{}", session_embed_json(&Value::String(sp.clone()))))
+                .map_err(|e| fs_error(&e, "write", output_for_err))?;
+        }
+        if let Some(tools) = &st.tools {
+            let list: Vec<Value> = tools
+                .iter()
+                .map(|(n, d)| {
+                    let mut m = Map::new();
+                    m.insert("name".into(), Value::String(n.clone()));
+                    m.insert("description".into(), Value::String(d.clone()));
+                    Value::Object(m)
+                })
+                .collect();
+            b64.write_str(&format!(",\"tools\":{}", session_embed_json(&Value::Array(list))))
+                .map_err(|e| fs_error(&e, "write", output_for_err))?;
+        }
+    }
+    b64.write_str("}").map_err(|e| fs_error(&e, "write", output_for_err))?;
+    let mut sink = b64.finish().map_err(|e| fs_error(&e, "write", output_for_err))?;
+    sink.write_all(themed[marker + SESSION_MARKER.len()..].as_bytes())
+        .map_err(|e| fs_error(&e, "write", output_for_err))?;
+    sink.flush().map_err(|e| fs_error(&e, "write", output_for_err))
+}
+
+fn write_session_html_atomically(
+    sm: &SessionManager,
+    source: &str,
+    source_display: &str,
+    output: &str,
+    state: Option<&ExportState>,
+    theme_name: Option<&str>,
+) -> Result<()> {
+    let (_source_guard, temp_path, temp_file) = open_atomic_descriptors(source, output)?;
+    let write_res = {
+        let writer = BufWriter::new(temp_file);
+        stream_session_html(sm, writer, state, theme_name, output, source_display)
+    };
+    if let Err(err) = write_res {
+        remove_html_export_temp_file(&temp_path);
+        return Err(err);
+    }
+    if let Err(e) = fs::rename(&temp_path, output) {
+        remove_html_export_temp_file(&temp_path);
+        return Err(fs_error(&e, "rename", output));
+    }
+    Ok(())
+}
+
+fn write_session_html(
+    sm: &SessionManager,
+    source: &str,
+    source_display: &str,
+    output: &str,
+    state: Option<&ExportState>,
+    theme_name: Option<&str>,
+) -> Result<()> {
+    // A bounded snapshot streams its transcript while writing and can fail midway, so it writes a
+    // temp file and renames it over a regular (or missing) output, keeping any previous export.
+    if sm.is_bounded_read_only_snapshot() && is_regular_or_missing_output(output)? {
+        return write_session_html_atomically(sm, source, source_display, output, state, theme_name);
+    }
+    let dest = open_descriptors(source, output)?;
+    let writer = BufWriter::new(dest);
+    stream_session_html(sm, writer, state, theme_name, output, source_display)
 }
 
 /// 출력 경로 기본값: `${APP_NAME}-session-${basename(file, ".jsonl")}.html`(현재 디렉터리 기준 상대 경로).
@@ -963,37 +1215,63 @@ pub fn default_output_path(session_file: &str) -> String {
     format!("{EXPORT_APP_NAME}-session-{}.html", base.strip_suffix(".jsonl").unwrap_or(&base))
 }
 
-/// `exportFromFile`: 세션 파일을 HTML로 내보내고 쓴 경로(입력받은 그대로)를 돌려준다.
-pub fn export_from_file(input: &str, output: Option<&str>) -> Result<String> {
+/// Map `SessionManager::open_read_only_snapshot` errors to exact upstream CLI export messages.
+fn map_snapshot_open_error(input: &str, err: gjc_session::SessionError) -> String {
+    match err {
+        gjc_session::SessionError::Io(e) if is_enoent(&e) => format!("File not found: {input}"),
+        gjc_session::SessionError::Io(_) => "Could not open session: read-failed".to_string(),
+        gjc_session::SessionError::TranscriptOversized { size } => format!(
+            "Session transcript is too large to export ({size} bytes; limit {} bytes): {input}",
+            gjc_session::BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES
+        ),
+        gjc_session::SessionError::BoundedOpenUnsupported { size, reason } => match reason.as_str() {
+            "bounded_first_open_descriptor_changed" => format!(
+                "Session transcript changed while it was being read ({reason}); retry when the session is idle: {input}"
+            ),
+            "bounded_scan_unterminated" => format!(
+                "Session transcript's last line is incomplete ({reason}): it is still being written, so retry when the session is idle, or an earlier write was interrupted, which retrying does not fix: {input}"
+            ),
+            _ => format!(
+                "Session transcript is too large to export in full ({size} bytes; limit {} bytes) and cannot be streamed ({reason}); only linear, compacted transcripts without patch records can be: {input}",
+                gjc_session::EAGER_RESUME_TRANSCRIPT_MAX_BYTES
+            ),
+        },
+        _ => "Could not open session: malformed".to_string(),
+    }
+}
+
+fn export_from_file_with_eager_cap(input: &str, output: Option<&str>, eager_cap: Option<u64>) -> Result<String> {
     let output_path = output.filter(|o| !o.is_empty()).map_or_else(|| default_output_path(input), str::to_string);
     if !Path::new(input).is_file() {
         return Err(format!("File not found: {input}"));
     }
     assert_export_does_not_alias_source(Path::new(input), Path::new(&output_path))?;
-    let sm = open_session(Path::new(input))?;
+    let sm = open_snapshot_session(input, eager_cap)?;
     // 원본의 `getSessionFile()`은 절대 경로(`path.resolve`)다. 소스 열기 오류 문구에 그대로 나온다.
     let source = std::env::current_dir().map_err(|e| e.to_string())?.join(input);
-    write_session_html(&sm, &normalize(&source).to_string_lossy(), &output_path, None, None)?;
+    write_session_html(&sm, &normalize(&source).to_string_lossy(), input, &output_path, None, None)?;
     Ok(output_path)
 }
 
-/// 첫 비공백 줄이 `type:"session"`과 문자열 `id`를 가진 JSON이어야 한다(원본 `Could not open session: malformed`).
-fn open_session(file: &Path) -> Result<SessionManager> {
-    let malformed = || "Could not open session: malformed".to_string();
-    let bytes = fs::read(file).map_err(|e| fs_error(&e, "open", &file.to_string_lossy()))?;
-    let first = bytes
-        .split(|b| *b == b'\n')
-        .find(|l| !l.iter().all(|b| b.is_ascii_whitespace()))
-        .ok_or_else(malformed)?;
-    let header: Value = serde_json::from_slice(first).map_err(|_| malformed())?;
-    if header.get("type").and_then(Value::as_str) != Some("session") || !header.get("id").is_some_and(Value::is_string) {
-        return Err(malformed());
+/// `exportFromFile`: 세션 파일을 HTML로 내보내고 쓴 경로(입력받은 그대로)를 돌려준다.
+pub fn export_from_file(input: &str, output: Option<&str>) -> Result<String> {
+    export_from_file_with_eager_cap(input, output, None)
+}
+
+/// Detached read-only snapshot open (never acquires ownership claims or writes beside source).
+/// Verifies the header has `type:"session"` and string `id` (matching `Could not open session: malformed`).
+fn open_snapshot_session(input: &str, eager_cap: Option<u64>) -> Result<SessionManager> {
+    let file = Path::new(input);
+    let sm = match eager_cap {
+        Some(cap) => SessionManager::open_read_only_snapshot_with_eager_cap(file, cap),
+        None => SessionManager::open_read_only_snapshot(file),
     }
-    // 지원하지 않는 버전·헤더 오류도 원본은 같은 문구로 거부한다.
-    SessionManager::open(file).map_err(|e| match e {
-        gjc_session::SessionError::Io(_) => "Could not open session: read-failed".to_string(),
-        gjc_session::SessionError::Invalid(_) => malformed(),
-    })
+    .map_err(|e| map_snapshot_open_error(input, e))?;
+    let header = sm.header();
+    if header.get("type").and_then(Value::as_str) != Some("session") || !header.get("id").is_some_and(Value::is_string) {
+        return Err("Could not open session: malformed".to_string());
+    }
+    Ok(sm)
 }
 
 /// 세션 호스트의 `session.export_html`(원본 `exportToHtml`, `agent-session.ts` 33311): 메모리의 세션(아직 파일로 쓰지 않은
@@ -1007,8 +1285,16 @@ pub fn export_session_to_html(sm: &SessionManager, state: Option<&ExportState>, 
 pub fn export_session_to_html_at(sm: &SessionManager, output: Option<&str>, state: Option<&ExportState>, theme: Option<&str>) -> Result<String> {
     let source = sm.file().to_string_lossy().into_owned();
     let output_path = output.map_or_else(|| default_output_path(&source), str::to_string);
-    write_session_html(sm, &source, &output_path, state, theme)?;
+    write_session_html(sm, &source, &source, &output_path, state, theme)?;
     Ok(output_path)
+}
+
+#[cfg(test)]
+pub(crate) fn ownership_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -1132,5 +1418,103 @@ mod tests {
     #[test]
     fn css_축소_규칙() {
         assert_eq!(minify_css("/* c */ a  {\n color : red ;\n}\n"), "a{color:red;}");
+    }
+
+    #[test]
+    fn bounded_snapshot_exports_atomically_and_leaves_no_temp_or_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = small_session(dir.path());
+        let out = dir.path().join("bounded.html");
+        fs::write(&out, "previous-export").unwrap();
+
+        // Force the bounded streaming snapshot path with a 1-byte eager cap.
+        let written = export_from_file_with_eager_cap(&file.to_string_lossy(), Some(&out.to_string_lossy()), Some(1)).unwrap();
+        assert_eq!(written, out.to_string_lossy());
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+
+        let html = fs::read_to_string(&out).unwrap();
+        let data = decode_data(&html);
+        assert_eq!(data["header"]["id"], "abc");
+        assert_eq!(data["entries"][0]["message"]["content"], "안녕 api_key=«redacted»");
+
+        // No leftover sibling `.tmp` files and no sidecar dir created beside source.
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "unexpected temp file: {names:?}");
+        assert!(!dir.path().join("2026-01-01T00-00-00-000Z_abc").exists());
+    }
+
+    #[test]
+    fn bounded_snapshot_source_change_preserves_existing_output_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = small_session(dir.path());
+        let out = dir.path().join("existing.html");
+        fs::write(&out, "keep-previous-export").unwrap();
+
+        let sm = SessionManager::open_read_only_snapshot_with_eager_cap(&file, 1).unwrap();
+        assert!(sm.is_bounded_read_only_snapshot());
+        // Truncate the source transcript before writing so export detects SnapshotSourceChanged.
+        fs::write(&file, "{}\n").unwrap();
+
+        let err = write_session_html(&sm, &file.to_string_lossy(), "src.jsonl", &out.to_string_lossy(), None, None).unwrap_err();
+        assert_eq!(
+            err,
+            "Session transcript was replaced or truncated while it was being exported; retry when the session is idle: src.jsonl"
+        );
+        // Existing export is untouched and no sibling `.tmp` file remains.
+        assert_eq!(fs::read_to_string(&out).unwrap(), "keep-previous-export");
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".tmp")), "unexpected temp file: {names:?}");
+    }
+
+    #[test]
+    fn snapshot_error_messages_match_upstream() {
+        assert_eq!(
+            map_snapshot_open_error("big.jsonl", gjc_session::SessionError::TranscriptOversized { size: 999 }),
+            format!(
+                "Session transcript is too large to export (999 bytes; limit {} bytes): big.jsonl",
+                gjc_session::BOUNDED_RESUME_TRANSCRIPT_MAX_BYTES
+            )
+        );
+        assert_eq!(
+            map_snapshot_open_error(
+                "busy.jsonl",
+                gjc_session::SessionError::BoundedOpenUnsupported {
+                    size: 200,
+                    reason: "bounded_first_open_descriptor_changed".into(),
+                }
+            ),
+            "Session transcript changed while it was being read (bounded_first_open_descriptor_changed); retry when the session is idle: busy.jsonl"
+        );
+        assert_eq!(
+            map_snapshot_open_error(
+                "cut.jsonl",
+                gjc_session::SessionError::BoundedOpenUnsupported {
+                    size: 200,
+                    reason: "bounded_scan_unterminated".into(),
+                }
+            ),
+            "Session transcript's last line is incomplete (bounded_scan_unterminated): it is still being written, so retry when the session is idle, or an earlier write was interrupted, which retrying does not fix: cut.jsonl"
+        );
+        assert_eq!(
+            map_snapshot_open_error(
+                "patched.jsonl",
+                gjc_session::SessionError::BoundedOpenUnsupported {
+                    size: 200,
+                    reason: "has_patch_records".into(),
+                }
+            ),
+            format!(
+                "Session transcript is too large to export in full (200 bytes; limit {} bytes) and cannot be streamed (has_patch_records); only linear, compacted transcripts without patch records can be: patched.jsonl",
+                gjc_session::EAGER_RESUME_TRANSCRIPT_MAX_BYTES
+            )
+        );
     }
 }

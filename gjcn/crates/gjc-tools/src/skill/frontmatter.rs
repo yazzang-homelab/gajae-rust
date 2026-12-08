@@ -110,7 +110,7 @@ fn normalize_keys(value: Value) -> Value {
 
 /// JS `String.prototype.trim`과 같은 공백 기준.
 pub fn js_trim(s: &str) -> &str {
-    crate::hashline::js_trim(s)
+    crate::js_trim(s)
 }
 
 /// 원본 `parseFrontmatter(content)`(기본 옵션).

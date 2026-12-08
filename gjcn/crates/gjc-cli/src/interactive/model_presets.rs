@@ -13,7 +13,9 @@ use gjc_session::{ModelRegistry, Settings, custom_profiles, locale_compare};
 use gjc_tui::component::ComponentRef;
 use gjc_ui::components::custom_model_preset_wizard::CustomModelPresetWizard;
 use gjc_ui::components::model_preset_landing::{CreateRow, PresetGroup, PresetLandingData, PresetProfile};
-use gjc_ui::components::model_selector::{ROLES, RoleAssign};
+use gjc_ui::components::model_selector::{
+    ROLES, RoleAssign, ScopedCatalogReader, model_supports_thinking_off,
+};
 
 use super::driver::App;
 use super::model_picker::{format_assigned, role_selectors, role_values};
@@ -38,9 +40,12 @@ fn clamped_selector(selector: &str, model: Option<&Model>) -> String {
     let Some(slash) = selector.find('/').filter(|i| *i > 0) else { return selector.to_string() };
     let (head, id) = selector.split_at(slash + 1);
     let Some((base, level)) = id.rsplit_once(':').filter(|(_, l)| LEVELS.contains(l)) else { return selector.to_string() };
-    // 원본 `clampExplicitThinkingLevelForModel`: `inherit`·`off`는 그대로, 모델이 없으면 그대로, 단계를 받지 않는 모델은 비운다.
+    // 원본 `clampExplicitThinkingLevelForModel`: `inherit`는 그대로, `off`는 모델이 끌 수 있을 때만 유지(#7778),
+    // 모델이 없으면 그대로, 단계를 받지 않는 모델은 비운다.
     let clamped = match model {
-        _ if level == "inherit" || level == "off" => Some(level.to_string()),
+        _ if level == "inherit" => Some(level.to_string()),
+        Some(m) if level == "off" => model_supports_thinking_off(&m.id).then(|| "off".to_string()),
+        None if level == "off" => Some("off".to_string()),
         None => Some(level.to_string()),
         Some(m) if !gjc_ai::reasoning_endpoint_allowed(m) => None,
         Some(m) => crate::host::meta::resolve_thinking(Some(m), level),
@@ -73,35 +78,58 @@ fn current_selector(app: &App, rt: &Runtime) -> Option<String> {
     Some(if app.thinking_label == "inherit" { base } else { format!("{base}:{}", app.thinking_label) })
 }
 
-/// 원본 `#resolveProfileModelSelector`: 상속 선택자(`default`·`pi/default`)는 빼고, 풀리는 선택자를 `provider/id[:단계]`로 바꾼다.
-fn resolved_selectors(registry: &ModelRegistry, values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .filter(|s| !matches!(s.as_str(), "default" | "pi/default"))
-        .filter_map(|selector| {
-            let (model, level) = registry.resolve(selector).ok()?;
+/// 원본 `#resolveProfileModelSelector`: 상속 선택자(`default`·`pi/default`)는 빼고,
+/// 한 번의 스냅샷 패스 안에서 공유 카탈로그(`ScopedCatalogReader`, `#7971`)를 재사용해 선택자를 푼다.
+fn resolved_selectors<F: FnOnce() -> Vec<gjc_session::catalog::ListedModel>>(
+    registry: &ModelRegistry,
+    catalog: &mut ScopedCatalogReader<gjc_session::catalog::ListedModel, F>,
+    values: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for selector in values {
+        if matches!(selector.as_str(), "default" | "pi/default") {
+            continue;
+        }
+        // 빠른 경로: 정확한 `provider/id[:level]`가 이미 읽은 스냅샷 카탈로그에 있으면 레지스트리 전체 탐색을 생략한다.
+        let (base_part, explicit_lvl) = match selector.rsplit_once(':').filter(|(_, l)| LEVELS.contains(l)) {
+            Some((b, l)) => (b, Some(l)),
+            None => (selector.as_str(), None),
+        };
+        if let Some((prov, id)) = base_part.split_once('/')
+            && let Some(lm) = catalog.get().iter().find(|m| m.provider == prov && m.id == id)
+        {
+            let base = format!("{}/{}", lm.provider, lm.id);
+            out.push(match explicit_lvl {
+                Some(l) if l != "inherit" => format!("{base}:{l}"),
+                _ => base,
+            });
+            continue;
+        }
+        if let Ok((model, level)) = registry.resolve(selector) {
             let base = format!("{}/{}", model.provider, model.id);
-            Some(match level {
+            out.push(match level {
                 Some(level) => format!("{base}:{}", level.as_str()),
                 None => base,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    out
 }
 
 /// 원본 `#buildCustomModelProfileSnapshot`: (역할 → 선택자들, 필수 공급자). 역할은 원본 차례(`default` 다음 `GJC_MODEL_ASSIGNMENT_TARGET_IDS`)이고
 /// 공급자는 이름 차례다(`deriveRequiredProviders`).
 fn snapshot(app: &App, rt: &Runtime, registry: &ModelRegistry, settings: &Settings) -> (Vec<(String, Vec<String>)>, Vec<String>) {
+    let mut catalog = ScopedCatalogReader::new(|| registry.listing());
     let mut mapping: Vec<(String, Vec<String>)> = Vec::new();
     let default = match current_selector(app, rt) {
         Some(selector) => vec![selector],
-        None => resolved_selectors(registry, &role_selectors(settings, "default")),
+        None => resolved_selectors(registry, &mut catalog, &role_selectors(settings, "default")),
     };
     if !default.is_empty() {
         mapping.push(("default".into(), default));
     }
     for role in ROLES.iter().filter(|r| r.4).map(|r| r.0) {
-        let resolved = resolved_selectors(registry, &role_values(settings, rt, role));
+        let resolved = resolved_selectors(registry, &mut catalog, &role_values(settings, rt, role));
         if !resolved.is_empty() {
             mapping.push((role.to_string(), resolved));
         }
@@ -204,7 +232,7 @@ pub(super) fn apply_profile(app: &mut App, rt: &mut Runtime, name: &str, set_def
     let key = registry.api_key(&ready.model);
     let label = registry_display(&registry, &ready.id);
     if let Some(Err(e)) = rt.activate_profile(ready.model, &ready.chain, ready.id, level, ready.roles, key) {
-        return Err(format!("Failed to persist session entry: {e}"));
+        return Err(super::ownership_ui::session_error_message(&e));
     }
     super::pickers::sync_status(app, rt);
     Ok(if set_default { format!("Default model profile: {label}") } else { format!("Model profile: {label}") })
@@ -348,5 +376,16 @@ mod tests {
         assert_eq!(clamped_selector("a/b:off", None), "a/b:off");
         let plain = Model { id: "b".into(), provider: "a".into(), ..crate::runtime::unselected_model() };
         assert_eq!(clamped_selector("a/b:high", Some(&plain)), "a/b");
+        let mut fable = crate::runtime::unselected_model();
+        fable.provider = "anthropic".into();
+        fable.api = gjc_core::Api::AnthropicMessages;
+        fable.id = "claude-fable-5-2".into();
+        fable.reasoning = true;
+        fable.thinking = Some(gjc_core::ThinkingConfig {
+            levels: vec!["low".into(), "medium".into(), "high".into()],
+            default_level: Some("high".into()),
+            mode: Some("adaptive".into()),
+        });
+        assert_ne!(clamped_selector("anthropic/claude-fable-5-2:off", Some(&fable)), "anthropic/claude-fable-5-2:off");
     }
 }

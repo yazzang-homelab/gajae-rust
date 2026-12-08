@@ -19,6 +19,42 @@ pub enum Support {
     Named,
 }
 
+/// 원본 `isClaudeForcedToolChoiceIncapableModelId`(#7778):
+/// Claude Mythos와 Claude Fable 5.1+는 강제 도구 선택(`tool_choice: any/tool`)을 거절한다(Fable 5.0은 허용).
+pub fn is_claude_forced_tool_choice_incapable(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    for (idx, _) in lower.match_indices("claude-") {
+        if idx > 0 && !matches!(lower.as_bytes()[idx - 1], b'/' | b'.') {
+            continue;
+        }
+        let rest = &lower[idx + "claude-".len()..];
+        if rest == "mythos" || rest.starts_with("mythos-") {
+            return true;
+        }
+        if let Some(after_5) = rest.strip_prefix("fable-5") {
+            let mut chars = after_5.chars();
+            if matches!(chars.next(), Some('-' | '.'))
+                && matches!(chars.next(), Some('1'..='9'))
+                && !chars.next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 원본 `requestedToolChoiceLevel`: 논리적 요청 `ToolChoice`의 등급과 지정 도구 이름.
+pub fn requested_tool_choice_level(requested: Option<&ToolChoice>) -> (Support, Option<&'static str>) {
+    match requested {
+        None => (Support::Auto, None),
+        Some(ToolChoice::None) => (Support::None, None),
+        Some(ToolChoice::Auto) => (Support::Auto, None),
+        Some(ToolChoice::Required) => (Support::Required, None),
+        Some(ToolChoice::Named(name)) => (Support::Named, Some(*name)),
+    }
+}
+
 /// 원본 `deriveToolChoiceSupport`: `toolChoiceSupport`가 먼저, 다음 `supportsToolChoice: false`→none, `supportsForcedToolChoice: false`→auto.
 pub fn derive_support(tool_choice_support: Option<&str>, supports_tool_choice: Option<bool>, supports_forced: Option<bool>) -> Support {
     if let Some(s) = tool_choice_support.filter(|s| !s.is_empty()) {
@@ -155,5 +191,15 @@ mod tests {
         assert_eq!(resolve_tool_choice(&m, Some(ToolChoice::Auto)), Some(ToolChoice::Auto));
         assert_eq!(resolve_with(&m, Some(ToolChoice::Auto), Support::None), None, "고정 등급이 더 낮으면 그것을 쓴다");
         assert!(is_forced(Some(&ToolChoice::Required)) && !is_forced(Some(&ToolChoice::Auto)) && !is_forced(None));
+        // Fable 5.1+ & Mythos forced tool_choice incapability (#7778)
+        assert!(is_claude_forced_tool_choice_incapable("claude-mythos"));
+        assert!(is_claude_forced_tool_choice_incapable("anthropic/claude-mythos-1"));
+        assert!(is_claude_forced_tool_choice_incapable("claude-fable-5-1"));
+        assert!(is_claude_forced_tool_choice_incapable("claude-fable-5-2"));
+        assert!(is_claude_forced_tool_choice_incapable("anthropic/claude-fable-5.2"));
+        assert!(is_claude_forced_tool_choice_incapable("us.anthropic.claude-fable-5-2"));
+        assert!(!is_claude_forced_tool_choice_incapable("claude-fable-5"));
+        assert!(!is_claude_forced_tool_choice_incapable("claude-fable-5-0"));
+        assert!(!is_claude_forced_tool_choice_incapable("claude-fable-5-10"));
     }
 }

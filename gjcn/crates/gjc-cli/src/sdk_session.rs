@@ -8,11 +8,17 @@
 //! 생애 주기(`raw global`의 session.create/fork/resume/close/delete/reconcile_uncertain/lookup, `retire`)는 원본 `SessionLifecycleService`와 같이
 //! 호출자 열쇠를 해시한 멱등성 열쇠로 브로커에 보낸다. 못 하는 것(실패로 정직하게 알린다, 종료 코드 1): `tail`의 실제 따라가기(체크포인트·재생·전사 조각).
 
-use crate::sdk_failure::{self, Context, Failure, Kind, Proof};
+use crate::sdk_failure::{self, BrokerLockRefusalInfo, Context, Failure, Kind, Proof};
 use crate::sdk_ops::{self, Disposition};
 use crate::sdk_scan::{self, Operation, Scan};
 use gjc_broker::git;
 use gjc_sdk::broker::{BrokerClient, BrokerLauncher, EndpointAuthority, EnsureOptions, ensure_broker};
+use gjc_sdk::client_controls::SessionHolder;
+use gjc_sdk::protocol::{
+    contains_secret_config_key, is_secret_config_key, is_session_lifecycle_mutation,
+    validate_adapter_secret_fields,
+};
+use gjc_sdk::revision::{normalize_sdk_revision_input, valid_revision_entry_id};
 use gjc_sdk::{Client, SdkError};
 use gjc_sdk_state::js::js_json;
 use serde_json::{Map, Value, json};
@@ -115,21 +121,40 @@ struct Run<'a> {
     timeout: Option<Duration>,
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl Run<'_> {
     fn request_timeout(&self) -> Duration {
         self.timeout.unwrap_or(REQUEST_TIMEOUT)
     }
 
-    fn ensure(&self) -> Res<gjc_sdk::broker::BrokerDiscovery> {
+    fn ensure_detailed(&self) -> Result<gjc_sdk::broker::BrokerDiscovery, Option<BrokerLockRefusalInfo>> {
         let mut options = EnsureOptions::new(&self.agent_dir);
         // 세대 정책 G1: 운영 agent-dir이거나 붙기만 하는 모드면 띄우지 않는다.
-        if !self.attach_only
-            && gjc_broker::guard_operational_dir(&self.agent_dir).is_ok()
-            && let Ok(exe) = std::env::current_exe()
-        {
+        let can_autostart = !self.attach_only && gjc_broker::guard_operational_dir(&self.agent_dir).is_ok();
+        if can_autostart && let Ok(exe) = std::env::current_exe() {
             options = options.launcher(BrokerLauncher::gjc(exe));
         }
-        ensure_broker(&options).map_err(|_| cli("broker_unavailable", 1))
+        let started_at_ms = now_ms();
+        ensure_broker(&options).map_err(|_| {
+            if can_autostart {
+                sdk_failure::detect_broker_lock_refusal(&self.agent_dir, None, Some(started_at_ms))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn ensure(&self) -> Res<gjc_sdk::broker::BrokerDiscovery> {
+        self.ensure_detailed().map_err(|refusal| match refusal {
+            Some(info) => Fail::Public(sdk_failure::broker_lock_refusal_failure(info, None)),
+            None => cli("broker_unavailable", 1),
+        })
     }
 
     fn broker(&self) -> Res<BrokerClient> {
@@ -157,25 +182,25 @@ impl Run<'_> {
 
 // ───────── 입력 ─────────
 
-/// 원본 `SECRET_FIELD`: `/(?:secret|token|password|credential|authorization|api[_-]?key)/i`.
+/// 원본 `SECRET_FIELD`: `gjc_sdk::protocol::is_secret_config_key`.
 fn secret_name(key: &str) -> bool {
-    let lower = key.to_lowercase();
-    ["secret", "token", "password", "credential", "authorization", "api_key", "api-key", "apikey"].iter().any(|p| lower.contains(p))
+    is_secret_config_key(key)
 }
 
 pub(crate) fn contains_secret_field(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(contains_secret_field),
-        Value::Object(map) => map.iter().any(|(k, v)| secret_name(k) || contains_secret_field(v)),
-        _ => false,
-    }
+    contains_secret_config_key(value)
 }
 
 /// 원본 `stripSecretFields`.
 fn strip_secret_fields(value: &Value) -> Value {
     match value {
         Value::Array(items) => Value::Array(items.iter().map(strip_secret_fields).collect()),
-        Value::Object(map) => Value::Object(map.iter().filter(|(k, _)| !secret_name(k)).map(|(k, v)| (k.clone(), strip_secret_fields(v))).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !secret_name(k))
+                .map(|(k, v)| (k.clone(), strip_secret_fields(v)))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -476,7 +501,7 @@ fn run_list(run: &Run) -> Res<Value> {
             sessions.push(row.clone());
             continue;
         }
-        let row_cwd = row["locator"]["cwd"].as_str().unwrap_or_default();
+        let row_cwd = row.pointer("/locator/cwd").and_then(Value::as_str).unwrap_or_default();
         let identity = workspace_identity(row_cwd, &mut cache);
         let keep = match scope {
             "cwd" => identity.canonical_path == selection.canonical_path,
@@ -486,7 +511,7 @@ fn run_list(run: &Run) -> Res<Value> {
         if keep {
             sessions.push(row.clone());
         } else if identity.repo_root.is_none() && identity.common_dir.is_none() {
-            let id = row["sessionId"].as_str().unwrap_or_default();
+            let id = row.get("sessionId").and_then(Value::as_str).unwrap_or_default();
             warnings.push(json!(format!("Session {id} workspace \"{row_cwd}\" is outside Git; excluded by scope {scope}.")));
         }
     }
@@ -504,7 +529,7 @@ fn run_list(run: &Run) -> Res<Value> {
 }
 
 fn find_row(listing: Listing, session_id: &str) -> Option<Value> {
-    listing.sessions.into_iter().find(|row| row["sessionId"] == session_id)
+    listing.sessions.into_iter().find(|row| row.get("sessionId").and_then(Value::as_str) == Some(session_id))
 }
 
 fn run_inspect(run: &Run, session_id: &str) -> Res<Value> {
@@ -522,7 +547,9 @@ fn create_operation_ref() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let random = rand::random::<[u8; 10]>().iter().fold(0u128, |acc, b| (acc << 8) | u128::from(*b));
     let value = (now << 80) | random;
-    (0..26).map(|i| CROCKFORD[((value >> (125 - 5 * i)) & 0x1f) as usize] as char).collect()
+    (0..26)
+        .map(|i| CROCKFORD.get(((value >> (125 - 5 * i)) & 0x1f) as usize).copied().unwrap_or(b'0') as char)
+        .collect()
 }
 
 fn assert_client_ref(client_ref: &str) -> Res<()> {
@@ -569,6 +596,51 @@ fn validate_prompt(input: &Map<String, Value>) -> Res<()> {
         Some(text) if !js_trim(text).is_empty() || usable_image => Ok(()),
         _ => Err(invalid()),
     }
+}
+
+/// 원본 `validateAdapterControl`: 프롬프트 텍스트·`runtime.reload` 구성요소·`service_tier.set` 등급 검사.
+fn validate_adapter_control(operation: &str, input: &Map<String, Value>, allow_ultrafast_tier: bool) -> Res<()> {
+    match operation {
+        "turn.prompt" => validate_prompt(input)?,
+        "turn.steer" | "turn.follow_up" | "turn.abort_and_prompt" => {
+            if !input.get("text").and_then(Value::as_str).is_some_and(|t| !js_trim(t).is_empty()) {
+                return Err(cli("invalid_input", 2));
+            }
+        }
+        "runtime.reload" => {
+            const ALLOWED: &[&str] = &["config", "models", "skills", "extensions", "tools"];
+            let valid = input.get("components").and_then(Value::as_array).is_some_and(|items| {
+                items
+                    .iter()
+                    .all(|item| item.as_str().is_some_and(|s| ALLOWED.contains(&s)))
+            });
+            if !valid {
+                return Err(cli("invalid_reload_component", 2));
+            }
+        }
+        "service_tier.set" => {
+            const TIERS: &[&str] = &[
+                "none",
+                "auto",
+                "default",
+                "flex",
+                "scale",
+                "priority",
+                "ultrafast",
+                "openai-only",
+                "claude-only",
+            ];
+            let valid = input
+                .get("tier")
+                .and_then(Value::as_str)
+                .is_some_and(|t| TIERS.contains(&t) && (allow_ultrafast_tier || t != "ultrafast"));
+            if !valid {
+                return Err(cli("invalid_input", 2));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn control_frame(run: &Run, client: &mut Client, operation: &str, input: Value, confirm: bool) -> Res<Value> {
@@ -717,6 +789,7 @@ fn operator_abort_request(session_id: &str, operation: &str, input: &Map<String,
 }
 
 fn run_raw_control(run: &Run, session_id: &str, operation: &str, input: Map<String, Value>) -> Res<Value> {
+    validate_adapter_control(operation, &input, true)?;
     if let Some(request) = operator_abort_request(session_id, operation, &input, run)? {
         let key = run.op.str("idempotency-key").unwrap_or_default();
         let mut broker = run.broker()?;
@@ -750,16 +823,131 @@ const LIFECYCLE_ACTOR_ID: &str = "gjc-sdk-session-cli";
 const CALLER_DEADLINE_SLACK_MS: u64 = 1_000;
 
 fn is_lifecycle_operation(operation: &str) -> bool {
-    matches!(operation, "session.create" | "session.fork" | "session.resume" | "session.close" | "session.delete" | "session.reconcile_uncertain")
+    // 로컬 데몬 CLI는 생명주기 6연산에 더해 `session.revise`(G11)를 전역 경로로 노출한다.
+    // `session.spawn`은 `sdk spawn` 전용이므로 raw global에서는 금지된다.
+    operation == "session.revise"
+        || (operation != "session.spawn" && is_session_lifecycle_mutation(operation))
 }
 
 /// 원본 `lifecycleMutationRequest`의 입력 검사.
 fn check_lifecycle_input(operation: &str, input: &Map<String, Value>) -> Res<()> {
+    if operation == "session.revise" {
+        if normalize_sdk_revision_input(input).is_none() {
+            return Err(cli("invalid_input", 2));
+        }
+        return Ok(());
+    }
     let key = if operation == "session.create" || operation == "session.fork" { "cwd" } else { "sessionId" };
     match input.get(key).and_then(Value::as_str) {
         Some(v) if !v.is_empty() => Ok(()),
         _ => Err(cli("invalid_input", 2)),
     }
+}
+
+/// 원본 `validateSessionLifecycleMutationRequest`의 `sourceEntryId` 검사: `session.fork`에서만 허용되며 `null` 또는 제어문자 없는 1..=128자.
+pub(crate) fn valid_source_entry_id(operation: &str, input: &Map<String, Value>) -> bool {
+    let Some(value) = input.get("sourceEntryId") else { return true };
+    if operation != "session.fork" {
+        return false;
+    }
+    match value {
+        Value::Null => true,
+        Value::String(s) => {
+            let utf16_len = s.encode_utf16().count();
+            !s.is_empty()
+                && utf16_len <= 128
+                && !s.chars().any(|c| matches!(c as u32, 0x00..=0x1f | 0x7f))
+        }
+        _ => false,
+    }
+}
+
+/// 원본 `validSessionCloseTarget`의 `ifIdle` 검사: 있으면 불리언이어야 한다.
+pub(crate) fn valid_session_close_if_idle(input: &Map<String, Value>) -> bool {
+    input.get("ifIdle").is_none_or(Value::is_boolean)
+}
+
+/// 원본 `revisionErrorCode`: 안전 식별자이면서 `target.body`를 노출하지 않는 오류 코드만 유지한다.
+pub(crate) fn revision_error_code(code: &str, target: &Map<String, Value>) -> String {
+    let valid_code = !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let leaks_body = target
+        .get("body")
+        .and_then(Value::as_str)
+        .is_some_and(|body| !body.is_empty() && code.contains(body));
+    if valid_code && !leaks_body {
+        code.to_string()
+    } else {
+        "broker_error".to_string()
+    }
+}
+
+/// 원본 `revisionResult`: `session.revise`(select/edit) 응답을 허용 필드와 고유 ID 규칙으로 엄격 검증한다.
+pub(crate) fn revision_result(value: Option<&Value>, target: &Map<String, Value>) -> Option<Value> {
+    let obj = value?.as_object()?;
+    let expected_session_id = target.get("sessionId").and_then(Value::as_str)?;
+    let expected_entry_id = target.get("entryId").and_then(Value::as_str)?;
+    if target.get("action").and_then(Value::as_str) == Some("select") {
+        const SELECT_FIELDS: &[&str] = &["sessionId", "selected", "entryId", "leafEntryId", "status"];
+        if obj.keys().any(|k| !SELECT_FIELDS.contains(&k.as_str())) {
+            return None;
+        }
+        let session_id = valid_revision_entry_id(obj.get("sessionId")?)?;
+        let entry_id = valid_revision_entry_id(obj.get("entryId")?)?;
+        let leaf_entry_id = valid_revision_entry_id(obj.get("leafEntryId")?)?;
+        if session_id != expected_session_id
+            || entry_id != expected_entry_id
+            || leaf_entry_id == entry_id
+            || obj.get("selected") != Some(&Value::Bool(true))
+            || obj.get("status").and_then(Value::as_str) != Some("selected")
+        {
+            return None;
+        }
+        return Some(json!({
+            "sessionId": session_id,
+            "entryId": entry_id,
+            "leafEntryId": leaf_entry_id,
+            "selected": true,
+            "status": "selected",
+        }));
+    }
+    const EDIT_FIELDS: &[&str] = &[
+        "sessionId",
+        "revised",
+        "entryId",
+        "replacementEntryId",
+        "assistantEntryId",
+        "status",
+    ];
+    if obj.keys().any(|k| !EDIT_FIELDS.contains(&k.as_str())) {
+        return None;
+    }
+    let session_id = obj.get("sessionId").and_then(Value::as_str)?;
+    let entry_id = valid_revision_entry_id(obj.get("entryId")?)?;
+    let replacement_entry_id = valid_revision_entry_id(obj.get("replacementEntryId")?)?;
+    let assistant_entry_id = valid_revision_entry_id(obj.get("assistantEntryId")?)?;
+    if session_id != expected_session_id
+        || entry_id != expected_entry_id
+        || obj.get("revised") != Some(&Value::Bool(true))
+        || obj.get("status").and_then(Value::as_str) != Some("completed")
+        || replacement_entry_id == entry_id
+        || assistant_entry_id == entry_id
+        || replacement_entry_id == assistant_entry_id
+    {
+        return None;
+    }
+    Some(json!({
+        "sessionId": session_id,
+        "revised": true,
+        "entryId": entry_id,
+        "replacementEntryId": replacement_entry_id,
+        "assistantEntryId": assistant_entry_id,
+        "status": "completed",
+    }))
 }
 
 /// 원본 `deriveSessionLifecycleIdempotencyKey`: 호출자 정체를 브로커 입력에 드러내지 않는 안정적인 멱등성 열쇠.
@@ -777,7 +965,7 @@ pub(crate) fn certainty_for_broker_code(code: &str) -> &'static str {
     match code {
         "terminal_uncertain" | "legacy_lifecycle_ambiguous" => "uncertain",
         "cleanup_pending" => "cleanup_pending",
-        "unavailable" | "broker_restarting" | "readiness_timeout" | "startup_admission_timeout" => "retryable",
+        "busy" | "unavailable" | "broker_restarting" | "readiness_timeout" | "startup_admission_timeout" => "retryable",
         _ => "terminal",
     }
 }
@@ -812,24 +1000,15 @@ pub(crate) fn certainty_for_thrown(code: &str, request_sent: Option<bool>) -> &'
     }
 }
 
-/// 원본 `lifecyclePublicFailure`: 서비스 결과가 실패면 공개 실패로 던진다. 브로커 메시지는 그리지 않고 고정 진단 하나만 남긴다.
-fn lifecycle_public_failure(code: &str, certainty: &str) -> Fail {
-    let proof = (certainty == "retryable" && code == "protocol_error").then_some(Proof::PreSend);
-    let mut failure = sdk_failure::sdk_failure(code, None, proof);
-    failure.kind = match failure.kind {
-        Kind::Usage | Kind::InvalidJson => Kind::OperationFailed,
-        Kind::WaitTimeout => Kind::Timeout,
-        other => other,
-    };
-    failure.proof = proof;
-    if code == "idempotency_conflict" {
-        failure.diagnostics = vec!["lifecycle_idempotency_conflict"];
-    } else if code == "legacy_lifecycle_ambiguous" {
-        failure.diagnostics = vec!["lifecycle_legacy_history_ambiguous"];
-    } else if matches!(code, "invalid_input" | "invalid_request") {
-        failure.diagnostics = vec!["lifecycle_input_refused"];
-    }
-    Fail::Public(failure)
+/// 원본 `lifecyclePublicFailure`: `sdk_failure::lifecycle_failure`에 위임한다.
+fn lifecycle_public_failure(
+    operation: &str,
+    code: &str,
+    certainty: &str,
+    details: Option<&Value>,
+    holder: Option<&SessionHolder>,
+) -> Fail {
+    Fail::Public(sdk_failure::lifecycle_failure(operation, code, certainty, details, holder))
 }
 
 pub(crate) fn valid_incarnation(value: Option<&Value>) -> bool {
@@ -846,7 +1025,10 @@ pub(crate) fn valid_reconcile_target(target: &Map<String, Value>) -> bool {
     let absolute = |key: &str| target.get(key).and_then(Value::as_str).is_some_and(|s| Path::new(s).is_absolute());
     let id_ok = target.get("sessionId").and_then(Value::as_str).is_some_and(|s| {
         let b = s.as_bytes();
-        !b.is_empty() && b.len() <= 128 && b[0].is_ascii_alphanumeric() && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        b.len() <= 128
+            && b.first().is_some_and(u8::is_ascii_alphanumeric)
+            && b.get(1..)
+                .is_some_and(|tail| tail.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')))
     });
     let (Some(cwd), Some(root)) = (target.get("cwd").and_then(Value::as_str), target.get("stateRoot").and_then(Value::as_str)) else { return false };
     let default_root = Path::new(&js_resolve(cwd)).join(".gjc").join("state");
@@ -938,9 +1120,12 @@ pub(crate) fn lifecycle_session_result(value: Option<&Value>, expected_id: Optio
     }
     let mut result = Map::new();
     result.insert("sessionId".into(), json!(session_id));
-    if valid_generation(record.get("endpointGeneration")) && valid_incarnation(record.get("endpointIncarnation")) {
-        result.insert("endpointGeneration".into(), record["endpointGeneration"].clone());
-        result.insert("endpointIncarnation".into(), record["endpointIncarnation"].clone());
+    if valid_generation(record.get("endpointGeneration"))
+        && valid_incarnation(record.get("endpointIncarnation"))
+        && let (Some(generation), Some(inc)) = (record.get("endpointGeneration"), record.get("endpointIncarnation"))
+    {
+        result.insert("endpointGeneration".into(), generation.clone());
+        result.insert("endpointIncarnation".into(), inc.clone());
     }
     if let Some(cwd) = record.get("cwd").and_then(Value::as_str) {
         result.insert("cwd".into(), json!(cwd));
@@ -967,38 +1152,111 @@ pub(crate) fn reconcile_session_result(value: Option<&Value>, target: &Map<Strin
     Some(json!({"sessionId": target.get("sessionId"), "endpointGeneration": target.get("endpointGeneration")}))
 }
 
-/// 브로커에 전역 요청 하나를 보내 응답 프레임을 돌려준다(원본 `AgentDirSessionLifecycleClient.global`).
-/// 바깥은 전송 오류(`SdkError`), 안쪽은 `broker_response` 프레임이다.
-fn lifecycle_global(run: &Run, operation: &str, input: &Map<String, Value>, key: Option<&str>, timeout: Option<Duration>) -> Result<Value, SdkError> {
-    let discovery = run.ensure().map_err(|_| SdkError::Connect("SDK broker discovery is unavailable.".into()))?;
-    let mut broker = BrokerClient::connect(&discovery, CONNECT_TIMEOUT)?;
-    let response = broker.request_frame(operation, Value::Object(input.clone()), key, timeout.unwrap_or_else(|| run.request_timeout()));
-    broker.close();
-    response
+enum LifecycleTransportErr {
+    LockRefusal(BrokerLockRefusalInfo),
+    Transport(SdkError),
 }
 
-pub(crate) fn broker_error_of(response: &Value) -> Option<(String, String)> {
+/// 브로커에 전역 요청 하나를 보내 응답 프레임을 돌려준다(원본 `AgentDirSessionLifecycleClient.global`).
+fn lifecycle_global(
+    run: &Run,
+    operation: &str,
+    input: &Map<String, Value>,
+    key: Option<&str>,
+    timeout: Option<Duration>,
+) -> Result<Value, LifecycleTransportErr> {
+    let discovery = match run.ensure_detailed() {
+        Ok(d) => d,
+        Err(Some(info)) => return Err(LifecycleTransportErr::LockRefusal(info)),
+        Err(None) => {
+            return Err(LifecycleTransportErr::Transport(SdkError::Connect(
+                "SDK broker discovery is unavailable.".into(),
+            )));
+        }
+    };
+    let mut broker = BrokerClient::connect(&discovery, CONNECT_TIMEOUT).map_err(LifecycleTransportErr::Transport)?;
+    let response = broker.request_frame(
+        operation,
+        Value::Object(input.clone()),
+        key,
+        timeout.unwrap_or_else(|| run.request_timeout()),
+    );
+    broker.close();
+    response.map_err(LifecycleTransportErr::Transport)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrokerErrorDetail {
+    pub code: String,
+    pub message: String,
+    pub details: Option<Value>,
+    pub holder: Option<SessionHolder>,
+}
+
+/// 브로커 실패 응답에서 `code`·`message`·`details`·`holder`를 구조화해 꺼낸다.
+pub(crate) fn broker_error_detail(response: &Value) -> Option<BrokerErrorDetail> {
     if response.get("ok") != Some(&Value::Bool(false)) {
         return None;
     }
     let error = response.get("error")?.as_object()?;
-    Some((error.get("code")?.as_str()?.to_string(), error.get("message")?.as_str()?.to_string()))
+    let code = error.get("code")?.as_str()?.to_string();
+    let message = error.get("message")?.as_str()?.to_string();
+    let details = error.get("details").filter(|d| d.is_object()).cloned();
+    let holder = error
+        .get("holder")
+        .and_then(SessionHolder::from_value)
+        .or_else(|| {
+            details
+                .as_ref()
+                .and_then(|d| d.get("holder"))
+                .and_then(SessionHolder::from_value)
+        });
+    Some(BrokerErrorDetail { code, message, details, holder })
+}
+
+pub(crate) fn broker_error_of(response: &Value) -> Option<(String, String)> {
+    broker_error_detail(response).map(|d| (d.code, d.message))
 }
 
 /// 원본 `SessionLifecycleService.execute` + `lifecyclePublicFailure`: 변경 연산 하나를 보내고 공개 결과를 돌려준다.
 fn run_lifecycle_mutation(run: &Run, operation: &str, input: &Map<String, Value>, request_key: &str) -> Res<Value> {
     check_lifecycle_input(operation, input)?;
-    let terminal = |code: &str| lifecycle_public_failure(code, "terminal");
+    let terminal = |code: &str| lifecycle_public_failure(operation, code, "terminal", None, None);
+    if operation == "session.revise"
+        && (request_key.trim().is_empty()
+            || request_key.chars().any(|c| matches!(c as u32, 0x00..=0x1f | 0x7f)))
+    {
+        return Err(terminal("invalid_request"));
+    }
+    if !valid_source_entry_id(operation, input) {
+        return Err(terminal("invalid_input"));
+    }
     if operation == "session.close" {
+        if !valid_session_close_if_idle(input) {
+            return Err(terminal("invalid_input"));
+        }
         let (has_generation, has_incarnation) = (input.contains_key("endpointGeneration"), input.contains_key("endpointIncarnation"));
-        if has_generation != has_incarnation || (has_generation && !(valid_generation(input.get("endpointGeneration")) && valid_incarnation(input.get("endpointIncarnation")))) {
+        if has_generation != has_incarnation
+            || (has_generation
+                && !(valid_generation(input.get("endpointGeneration"))
+                    && valid_incarnation(input.get("endpointIncarnation"))))
+        {
             return Err(terminal("invalid_input"));
         }
     }
     if operation == "session.reconcile_uncertain" && !valid_reconcile_target(input) {
         return Err(terminal("invalid_request"));
     }
-    let mut target = input.clone();
+    let mut target = if operation == "session.revise" {
+        let normalized = normalize_sdk_revision_input(input).ok_or_else(|| terminal("invalid_input"))?;
+        normalized
+            .to_value()
+            .as_object()
+            .cloned()
+            .ok_or_else(|| terminal("invalid_input"))?
+    } else {
+        input.clone()
+    };
     if operation == "session.reconcile_uncertain"
         && let Some(cwd) = input.get("cwd").and_then(Value::as_str)
     {
@@ -1009,57 +1267,99 @@ fn run_lifecycle_mutation(run: &Run, operation: &str, input: &Map<String, Value>
     let key = derive_lifecycle_key(request_key, operation);
     let response = match lifecycle_global(run, operation, &target, Some(&key), lifecycle_request_timeout(operation, input)) {
         Ok(response) => response,
-        Err(error) => {
-            let (code, sent) = thrown_code(&error);
-            return Err(lifecycle_public_failure(&code, certainty_for_thrown(&code, sent)));
+        Err(LifecycleTransportErr::LockRefusal(info)) => {
+            return Err(Fail::Public(sdk_failure::broker_lock_refusal_failure(info, None)));
+        }
+        Err(LifecycleTransportErr::Transport(error)) => {
+            let (raw_code, sent) = thrown_code(&error);
+            let code = if operation == "session.revise" {
+                revision_error_code(&raw_code, &target)
+            } else {
+                raw_code
+            };
+            return Err(lifecycle_public_failure(
+                operation,
+                &code,
+                certainty_for_thrown(&code, sent),
+                None,
+                None,
+            ));
         }
     };
-    if let Some((code, _)) = broker_error_of(&response) {
-        return Err(lifecycle_public_failure(&code, certainty_for_broker_code(&code)));
+    if let Some(detail) = broker_error_detail(&response) {
+        let code = if operation == "session.revise" {
+            revision_error_code(&detail.code, &target)
+        } else {
+            detail.code
+        };
+        return Err(lifecycle_public_failure(
+            operation,
+            &code,
+            certainty_for_broker_code(&code),
+            detail.details.as_ref(),
+            detail.holder.as_ref(),
+        ));
     }
-    let uncertain = |code: &str| lifecycle_public_failure(code, "uncertain");
+    let uncertain = |code: &str| lifecycle_public_failure(operation, code, "uncertain", None, None);
     if response.get("ok") != Some(&Value::Bool(true)) {
         return Err(uncertain("malformed_response"));
     }
-    let expected = matches!(operation, "session.resume" | "session.close" | "session.delete" | "session.reconcile_uncertain").then(|| target.get("sessionId").and_then(Value::as_str)).flatten();
-    let parsed = if operation == "session.reconcile_uncertain" { reconcile_session_result(response.get("result"), &target) } else { lifecycle_session_result(response.get("result"), expected) };
+    if operation == "session.revise" {
+        let parsed = revision_result(response.get("result"), &target).ok_or_else(|| uncertain("malformed_response"))?;
+        return Ok(json!({"ok": true, "operation": operation, "result": parsed}));
+    }
+    let expected = matches!(operation, "session.resume" | "session.close" | "session.delete" | "session.reconcile_uncertain")
+        .then(|| target.get("sessionId").and_then(Value::as_str))
+        .flatten();
+    let parsed = if operation == "session.reconcile_uncertain" {
+        reconcile_session_result(response.get("result"), &target)
+    } else {
+        lifecycle_session_result(response.get("result"), expected)
+    };
     let parsed = parsed.ok_or_else(|| uncertain("malformed_response"))?;
     Ok(json!({"ok": true, "operation": operation, "result": parsed}))
 }
 
 /// 원본 `SessionLifecycleService.lookup` + `sanitizedLookupOutcome`: 구조화된 결과를 그대로 돌려준다(공개 오류 봉투를 거치지 않는다).
-fn run_lifecycle_lookup(run: &Run, request_key: &str, target: &Map<String, Value>) -> Value {
+fn run_lifecycle_lookup(run: &Run, request_key: &str, target: &Map<String, Value>) -> Res<Value> {
     let request = json!({"operation": "session.create", "requestKey": request_key});
     let failure = |status: &str, certainty: &str, code: &str, message: &str| {
         // 충돌은 브로커 메시지가 요청 열쇠·경로를 실을 수 있어 고정 문구로 바꾼다.
-        let message = if code == "idempotency_conflict" { "The broker reported an idempotency conflict. Reconcile existing lifecycle state before deciding whether another request is safe." } else { message };
+        let message = if code == "idempotency_conflict" {
+            "The broker reported an idempotency conflict. Reconcile existing lifecycle state before deciding whether another request is safe."
+        } else {
+            message
+        };
         json!({"ok": false, "operation": "session.lookup", "status": status, "request": request, "certainty": certainty, "error": {"code": code, "message": message}})
     };
     let key = derive_lifecycle_key(request_key, "session.create");
     let input = json!({"operation": "session.create", "target": target}).as_object().cloned().unwrap_or_default();
     let response = match lifecycle_global(run, "session.lookup", &input, Some(&key), None) {
         Ok(response) => response,
-        Err(error) => {
+        Err(LifecycleTransportErr::LockRefusal(info)) => {
+            return Err(Fail::Public(sdk_failure::broker_lock_refusal_failure(info, None)));
+        }
+        Err(LifecycleTransportErr::Transport(error)) => {
             let (code, sent) = thrown_code(&error);
             let mapped = lookup_status(&code);
-            return if matches!(code.as_str(), "timeout" | "connection_closed" | "reconnect_exhausted" | "uncertain_after_send" | "unavailable" | "protocol_error") {
+            return Ok(if matches!(code.as_str(), "timeout" | "connection_closed" | "reconnect_exhausted" | "uncertain_after_send" | "unavailable" | "protocol_error") {
                 failure("unavailable", certainty_for_thrown(&code, sent), &code, &error.to_string())
             } else {
                 failure(mapped.0, mapped.1, &code, &error.to_string())
-            };
+            });
         }
     };
     if let Some((code, message)) = broker_error_of(&response) {
         let mapped = lookup_status(&code);
-        return failure(mapped.0, mapped.1, &code, &message);
+        return Ok(failure(mapped.0, mapped.1, &code, &message));
     }
     if response.get("ok") != Some(&Value::Bool(true)) {
-        return failure("uncertain", "uncertain", "malformed_response", "lifecycle broker returned a malformed lookup result");
+        return Ok(failure("uncertain", "uncertain", "malformed_response", "lifecycle broker returned a malformed lookup result"));
     }
-    match lifecycle_session_result(response.get("result"), None) {
+    Ok(match lifecycle_session_result(response.get("result"), None) {
         Some(result) => json!({"ok": true, "operation": "session.lookup", "status": "found", "request": request, "result": result}),
         None => failure("uncertain", "uncertain", "malformed_response", "lifecycle broker returned a malformed session result"),
-    }
+    })
 }
 
 /// 원본 `lookupStatusForError`.
@@ -1073,7 +1373,126 @@ fn lookup_status(code: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// 원본 `sessionCloseRequestKey`: 기본 닫기 멱등성 키를 현재 세대·인카네이션(+ `:if-idle`)에 묶는다.
+pub(crate) fn default_session_close_request_key(
+    session_id: &str,
+    endpoint_generation: u64,
+    endpoint_incarnation: &str,
+    if_idle: bool,
+) -> String {
+    let suffix = if if_idle { ":if-idle" } else { "" };
+    format!("{LIFECYCLE_ACTOR_NAMESPACE}:session.close:{session_id}:{endpoint_generation}:{endpoint_incarnation}{suffix}")
+}
+
+/// 원본 `resolveCloseAuthority`: 브로커 `session.list` 원본 행에서 `(endpointGeneration, endpointIncarnation)`을 읽는다.
+/// 세션 호스트에 붙지 않는다(호스트 유휴 정리 시계를 되돌리지 않기 위해서다).
+fn resolve_close_authority(run: &Run, session_id: &str) -> Res<(u64, String)> {
+    let mut input = Map::new();
+    input.insert("resolveSessionId".into(), json!(session_id));
+    let mut broker = run.broker()?;
+    let response = paginated_session_list(&mut broker, &input, run.request_timeout());
+    broker.close();
+    let response = response?;
+    let sessions = response
+        .pointer("/result/sessions")
+        .or_else(|| response.get("sessions"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| cli("malformed_response", 1))?;
+    let row = sessions
+        .iter()
+        .find(|candidate| candidate.get("sessionId").and_then(Value::as_str) == Some(session_id));
+    let Some(row) = row else {
+        return Err(Fail::Public(sdk_failure::sdk_failure(
+            "not_found",
+            Some(&json!({"sessionId": session_id})),
+            Some(Proof::PreEffect),
+        )));
+    };
+    if !valid_generation(row.get("endpointGeneration")) || !valid_incarnation(row.get("endpointIncarnation")) {
+        return Err(Fail::Public(sdk_failure::sdk_failure(
+            "session_unavailable",
+            Some(&json!({"sessionId": session_id})),
+            Some(Proof::PreSend),
+        )));
+    }
+    let generation = safe_integer(row.get("endpointGeneration"))
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| {
+            Fail::Public(sdk_failure::sdk_failure(
+                "session_unavailable",
+                Some(&json!({"sessionId": session_id})),
+                Some(Proof::PreSend),
+            ))
+        })?;
+    let incarnation = row
+        .get("endpointIncarnation")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Fail::Public(sdk_failure::sdk_failure(
+                "session_unavailable",
+                Some(&json!({"sessionId": session_id})),
+                Some(Proof::PreSend),
+            ))
+        })?
+        .to_string();
+    Ok((generation, incarnation))
+}
+
+fn run_close(run: &Run, session_id: &str) -> Res<Value> {
+    let input = input_from_args(run.op)?;
+    if input.get("sessionId").is_some_and(|v| v != session_id) {
+        return Err(cli("invalid_input", 2));
+    }
+    if run.op.has("if-idle") && input.contains_key("ifIdle") && input.get("ifIdle") != Some(&Value::Bool(true)) {
+        return Err(cli("invalid_input", 2));
+    }
+    if let Some((code, _)) = validate_adapter_secret_fields("session.close", &Value::Object(input.clone())) {
+        return Err(cli(code, 2));
+    }
+    let has_explicit = input.contains_key("endpointGeneration") || input.contains_key("endpointIncarnation");
+    let (generation, incarnation) = if has_explicit {
+        if !valid_generation(input.get("endpointGeneration")) || !valid_incarnation(input.get("endpointIncarnation")) {
+            return Err(cli("invalid_input", 2));
+        }
+        let generation = safe_integer(input.get("endpointGeneration"))
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| cli("invalid_input", 2))?;
+        let inc = input
+            .get("endpointIncarnation")
+            .and_then(Value::as_str)
+            .ok_or_else(|| cli("invalid_input", 2))?
+            .to_string();
+        (generation, inc)
+    } else {
+        resolve_close_authority(run, session_id)?
+    };
+    let mut target = input;
+    target.insert("sessionId".into(), json!(session_id));
+    target.insert("endpointGeneration".into(), json!(generation));
+    target.insert("endpointIncarnation".into(), json!(incarnation));
+    if run.op.has("if-idle") {
+        target.insert("ifIdle".into(), json!(true));
+    }
+    let if_idle = target.get("ifIdle") == Some(&Value::Bool(true));
+    let request_key = run
+        .op
+        .str("idempotency-key")
+        .filter(|k| !k.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_session_close_request_key(session_id, generation, &incarnation, if_idle));
+    run_raw_global_with_key(run, "session.close", target, Some(&request_key))
+}
+
 fn run_raw_global(run: &Run, operation: &str, input: Map<String, Value>) -> Res<Value> {
+    run_raw_global_with_key(run, operation, input, None)
+}
+
+fn run_raw_global_with_key(
+    run: &Run,
+    operation: &str,
+    input: Map<String, Value>,
+    key_override: Option<&str>,
+) -> Res<Value> {
     if run.op.has("page") && operation != "session.list" {
         return Err(cli("usage", 2));
     }
@@ -1094,32 +1513,54 @@ fn run_raw_global(run: &Run, operation: &str, input: Map<String, Value>) -> Res<
         }
         let mut broker = run.broker()?;
         let timeout = run.request_timeout();
-        let response = if run.op.has("page") { single_session_list_page(&mut broker, &page_input, timeout).map(|(response, _)| response) } else { paginated_session_list(&mut broker, &page_input, timeout) };
+        let response = if run.op.has("page") {
+            single_session_list_page(&mut broker, &page_input, timeout).map(|(response, _)| response)
+        } else {
+            paginated_session_list(&mut broker, &page_input, timeout)
+        };
         broker.close();
         return response;
     }
+    let request_key = key_override.or_else(|| run.op.str("idempotency-key")).filter(|k| !k.is_empty());
     if operation == "session.lookup" {
-        if run.op.str("idempotency-key").is_none_or(str::is_empty) {
+        let Some(request_key) = request_key else {
             return Err(cli("invalid_input", 2));
-        }
-        let request_key = run.op.str("idempotency-key").unwrap_or_default();
-        return Ok(run_lifecycle_lookup(run, request_key, &input));
+        };
+        return run_lifecycle_lookup(run, request_key, &input);
     }
     if !is_lifecycle_operation(operation) {
         return Err(cli_with("unknown_operation", 1, json!({})));
     }
-    if run.op.str("idempotency-key").is_none_or(str::is_empty) {
+    let Some(request_key) = request_key else {
         return Err(cli("invalid_input", 2));
-    }
-    let request_key = run.op.str("idempotency-key").unwrap_or_default();
+    };
     let session_id = input.get("sessionId").and_then(Value::as_str).map(str::to_string);
-    run_lifecycle_mutation(run, operation, &input, request_key).map_err(|error| match (error, session_id) {
-        // 원본은 입력의 `sessionId`를 실패 참조로 싣는다(`normalizeSessionFailure`).
-        (Fail::Public(mut failure), Some(id)) => {
-            failure.references.push(("sessionId", id));
-            Fail::Public(failure)
+    let force_retire_stale = input.get("forceRetireStale") == Some(&Value::Bool(true));
+    run_lifecycle_mutation(run, operation, &input, request_key).map_err(|error| {
+        let mut failure = match error {
+            Fail::Public(mut f) => {
+                if operation == "session.close" && !force_retire_stale && f.kind == Kind::NotFound {
+                    f.proof = Some(Proof::PreEffect);
+                }
+                if let Some(id) = session_id {
+                    f.references.push(("sessionId", id));
+                }
+                f
+            }
+            other => {
+                let ctx = Context {
+                    session_id,
+                    op_ref: None,
+                    idempotency_key: Some(request_key.to_string()),
+                };
+                normalize(other, &ctx)
+            }
+        };
+        // `sdk session raw global --op session.close`도 닫기 복구 안내를 받도록 표시한다(#7968).
+        if operation == "session.close" {
+            failure.session_close = true;
         }
-        (other, _) => other,
+        Fail::Public(failure)
     })
 }
 
@@ -1132,10 +1573,10 @@ fn run_tail(run: &Run, session_id: &str) -> Res<Value> {
     let mut input = Map::new();
     input.insert("resolveSessionId".into(), json!(session_id));
     let row = find_row(session_rows(run, input)?, session_id).ok_or_else(|| cli("session_unavailable", 1))?;
-    if row["deleted"] == true {
+    if row.get("deleted") == Some(&Value::Bool(true)) {
         return Err(cli("session_deleted", 1));
     }
-    let live = row["live"] == true && row.get("terminalUncertain") != Some(&json!(true));
+    let live = row.get("live") == Some(&Value::Bool(true)) && row.get("terminalUncertain") != Some(&json!(true));
     if live && run.op.str("after-transcript-id").is_some() && run.op.str("cursor").is_none() {
         return Err(cli("usage", 2));
     }
@@ -1168,7 +1609,7 @@ fn command_vec(command: &[&str]) -> Vec<String> {
 
 /// 원본 `runSdkSessionCli`의 본문. 성공이면 종료 코드(전역 연산이 `ok:false`를 돌려주면 1).
 fn execute(op: &Operation) -> Res<u8> {
-    let rest = &op.command[2..];
+    let rest = op.command.get(2..).unwrap_or(&[]);
     let action = rest.first().copied();
     let flag_agent_dir = op.str("agent-dir").map(str::to_string);
     let agent_dir = crate::sdk_cmd::resolve_agent_dir(flag_agent_dir).ok_or_else(|| cli("operation_failed", 1))?;
@@ -1206,11 +1647,19 @@ fn execute(op: &Operation) -> Res<u8> {
             write_json(&strip_secret_fields(&run_tail(&run, run.require(session_id, "<sessionId>")?)?));
             Ok(0)
         }
+        Some("close") => {
+            let session_id = run.require(session_id, "<sessionId>")?;
+            write_json(&strip_secret_fields(&run_close(&run, session_id)?));
+            Ok(0)
+        }
         Some("retire") => {
             let session_id = run.require(session_id, "<sessionId>")?;
             let mut input = input_from_args(op)?;
             if input.get("sessionId").is_some_and(|v| v != session_id) {
                 return Err(cli("invalid_input", 2));
+            }
+            if let Some((code, _)) = validate_adapter_secret_fields("session.reconcile_uncertain", &Value::Object(input.clone())) {
+                return Err(cli(code, 2));
             }
             input.insert("sessionId".into(), json!(session_id));
             write_json(&strip_secret_fields(&run_raw_global(&run, "session.reconcile_uncertain", input)?));
@@ -1236,9 +1685,8 @@ fn execute(op: &Operation) -> Res<u8> {
                 return Err(public("endpoint_credential_forbidden", Proof::PreEffect));
             }
             let input = input_from_args(op)?;
-            // 원본 `validateAdapterSecretFields`: `config.patch`의 비밀 필드·ultrafast 등급.
-            if operation == "config.patch" && contains_secret_field(&Value::Object(input.clone())) {
-                return Err(cli("secret_field_forbidden", 2));
+            if let Some((code, _)) = validate_adapter_secret_fields(operation, &Value::Object(input.clone())) {
+                return Err(cli(code, 2));
             }
             if kind == sdk_ops::Kind::Global {
                 let result = run_raw_global(&run, operation, input)?;
@@ -1260,10 +1708,16 @@ pub fn run(argv: &[String]) -> Option<u8> {
     if argv.first().map(String::as_str) != Some("sdk") || argv.get(1).map(String::as_str) != Some("session") {
         return None;
     }
-    let op = match sdk_scan::scan(&argv[2..]) {
+    let op = match sdk_scan::scan(argv.get(2..).unwrap_or(&[])) {
         Scan::Help => return None,
         Scan::Usage { command, json } => {
-            let failure = Failure { kind: Kind::Usage, proof: Some(Proof::PreEffect), references: vec![], diagnostics: vec![] };
+            let failure = Failure {
+                kind: Kind::Usage,
+                proof: Some(Proof::PreEffect),
+                references: vec![],
+                diagnostics: vec![],
+                session_close: false,
+            };
             return Some(emit(sdk_failure::render(&failure, &command_vec(&command), json, None)));
         }
         Scan::Operation(op) => op,
@@ -1361,8 +1815,128 @@ mod tests {
     #[test]
     fn global_operation_gates_follow_the_registry() {
         assert_eq!(sdk_ops::find(sdk_ops::Kind::Global, "session.spawn"), Some(Disposition::Prohibited));
+        assert_eq!(sdk_ops::find(sdk_ops::Kind::Global, "session.revise"), Some(Disposition::MachineOnly));
+        assert_eq!(sdk_ops::find(sdk_ops::Kind::Control, "session.revise"), Some(Disposition::Prohibited));
         assert_eq!(sdk_ops::find(sdk_ops::Kind::Control, "bash.execute"), Some(Disposition::Prohibited));
         assert_eq!(sdk_ops::find(sdk_ops::Kind::Query, "turn.prompt_status"), Some(Disposition::GenericSafe));
         assert_eq!(sdk_ops::find(sdk_ops::Kind::Query, "Q01"), None);
+    }
+
+    #[test]
+    fn session_close_default_key_and_if_idle_and_source_entry_id_validation() {
+        let inc = "a".repeat(64);
+        assert_eq!(
+            default_session_close_request_key("s1", 7, &inc, false),
+            format!("sdk:session-cli:session.close:s1:7:{inc}")
+        );
+        assert_eq!(
+            default_session_close_request_key("s1", 7, &inc, true),
+            format!("sdk:session-cli:session.close:s1:7:{inc}:if-idle")
+        );
+        assert!(valid_session_close_if_idle(json!({}).as_object().unwrap()));
+        assert!(valid_session_close_if_idle(json!({"ifIdle": true}).as_object().unwrap()));
+        assert!(valid_session_close_if_idle(json!({"ifIdle": false}).as_object().unwrap()));
+        assert!(!valid_session_close_if_idle(json!({"ifIdle": "yes"}).as_object().unwrap()));
+
+        assert!(valid_source_entry_id("session.fork", json!({"sourceEntryId": null}).as_object().unwrap()));
+        assert!(valid_source_entry_id("session.fork", json!({"sourceEntryId": "entry-1"}).as_object().unwrap()));
+        assert!(!valid_source_entry_id("session.fork", json!({"sourceEntryId": ""}).as_object().unwrap()));
+        assert!(!valid_source_entry_id("session.fork", json!({"sourceEntryId": "bad\nid"}).as_object().unwrap()));
+        assert!(!valid_source_entry_id("session.create", json!({"sourceEntryId": "entry-1"}).as_object().unwrap()));
+    }
+
+    #[test]
+    fn session_revise_pre_execution_validation_and_result_checking() {
+        assert!(is_lifecycle_operation("session.revise"));
+        assert!(!is_lifecycle_operation("session.spawn"));
+        assert_eq!(certainty_for_broker_code("busy"), "retryable");
+
+        // Invalid revise input rejected before execution
+        let bad = json!({"sessionId": "s1", "entryId": "e1", "action": "select", "body": "illegal"});
+        assert!(check_lifecycle_input("session.revise", bad.as_object().unwrap()).is_err());
+
+        // Valid select and edit inputs accepted
+        let select_in = json!({"sessionId": "s1", "entryId": "e1", "action": "select"});
+        assert!(check_lifecycle_input("session.revise", select_in.as_object().unwrap()).is_ok());
+        let edit_in = json!({"sessionId": "s1", "entryId": "e1", "body": "updated prompt"});
+        assert!(check_lifecycle_input("session.revise", edit_in.as_object().unwrap()).is_ok());
+
+        // revision_error_code sanitizes body leaks & unsafe chars
+        assert_eq!(revision_error_code("busy", edit_in.as_object().unwrap()), "busy");
+        assert_eq!(
+            revision_error_code("updated", json!({"body": "updated"}).as_object().unwrap()),
+            "broker_error"
+        );
+        assert_eq!(revision_error_code("BAD-CODE", edit_in.as_object().unwrap()), "broker_error");
+
+        // Select result validation
+        let good_select = json!({
+            "sessionId": "s1",
+            "entryId": "e1",
+            "leafEntryId": "e2",
+            "selected": true,
+            "status": "selected",
+        });
+        assert!(revision_result(Some(&good_select), select_in.as_object().unwrap()).is_some());
+        let same_leaf = json!({
+            "sessionId": "s1",
+            "entryId": "e1",
+            "leafEntryId": "e1",
+            "selected": true,
+            "status": "selected",
+        });
+        assert!(revision_result(Some(&same_leaf), select_in.as_object().unwrap()).is_none());
+
+        // Edit result validation
+        let good_edit = json!({
+            "sessionId": "s1",
+            "revised": true,
+            "entryId": "e1",
+            "replacementEntryId": "e2",
+            "assistantEntryId": "e3",
+            "status": "completed",
+        });
+        assert!(revision_result(Some(&good_edit), edit_in.as_object().unwrap()).is_some());
+        let dup_edit = json!({
+            "sessionId": "s1",
+            "revised": true,
+            "entryId": "e1",
+            "replacementEntryId": "e2",
+            "assistantEntryId": "e2",
+            "status": "completed",
+        });
+        assert!(revision_result(Some(&dup_edit), edit_in.as_object().unwrap()).is_none());
+    }
+
+    #[test]
+    fn broker_error_detail_extracts_details_and_holder() {
+        let resp = json!({
+            "ok": false,
+            "error": {
+                "code": "live_session",
+                "message": "held",
+                "details": {"closeDispatched": false},
+                "holder": {"surface": "tui", "pid": 4321}
+            }
+        });
+        let detail = broker_error_detail(&resp).unwrap();
+        assert_eq!(detail.code, "live_session");
+        assert_eq!(detail.details, Some(json!({"closeDispatched": false})));
+        assert_eq!(detail.holder, Some(SessionHolder { surface: "tui".into(), pid: 4321 }));
+
+        // Also supports holder nested under details
+        let nested = json!({
+            "ok": false,
+            "error": {
+                "code": "live_session",
+                "message": "held",
+                "details": {"holder": {"surface": "sdk-host", "pid": 99}}
+            }
+        });
+        let nested_detail = broker_error_detail(&nested).unwrap();
+        assert_eq!(
+            nested_detail.holder,
+            Some(SessionHolder { surface: "sdk-host".into(), pid: 99 })
+        );
     }
 }

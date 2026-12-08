@@ -186,7 +186,18 @@ fn 사용자_메시지가_일치한다() {
     for r in fx.as_array().unwrap() {
         use_variant(&r[0]);
         let w = r[3].as_u64().unwrap() as usize;
-        t.check(|| format!("user {} {:?} syn={} {w}", r[0], r[1], r[2]), lines(&r[4]), UserMessageComponent::new(s(&r[1]), r[2].as_bool().unwrap(), None).render(w));
+        // #7881: UserMessageComponent no longer emits OSC 133 prompt-zone sequences.
+        // Strip them from v0.20.0 fixtures idempotently and assert our output has none.
+        let want: Vec<String> = lines(&r[4])
+            .into_iter()
+            .map(|l| l.replace("\x1b]133;A\x07", "").replace("\x1b]133;B\x07", "").replace("\x1b]133;C\x07", ""))
+            .collect();
+        let got = UserMessageComponent::new(s(&r[1]), r[2].as_bool().unwrap(), None).render(w);
+        assert!(
+            got.iter().all(|l| !l.contains("\x1b]133;")),
+            "UserMessageComponent must not emit OSC 133: {got:?}"
+        );
+        t.check(|| format!("user {} {:?} syn={} {w}", r[0], r[1], r[2]), want, got);
     }
     t.finish("ui_comp_user");
 }

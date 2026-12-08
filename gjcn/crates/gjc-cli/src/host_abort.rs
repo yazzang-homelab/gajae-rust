@@ -14,11 +14,15 @@ use super::*;
 /// 운영자 terminal abort를 싣는 비공개 필드(원본 `BROKER_RUNTIME_ABORT_CAPABILITY_FIELD`).
 const CAPABILITY_FIELD: &str = "__gjcBrokerAbortCapability";
 const TERMINAL_FIELDS: [&str; 3] = ["mode", "scope", "operator"];
+/// 운영자 terminal abort 시 세션에 남기는 공지 상수 및 중복 방지 창 크기(원본 `#7853`).
+#[allow(dead_code)]
+pub(super) const OPERATOR_TERMINAL_ABORT_NOTICE: &str = "[Turn stopped by an operator terminal abort.]";
+pub(super) const ABORT_ATTRIBUTION_WINDOW_LIMIT: usize = 4096 + 256;
 
 /// 멈춘 실행이 끝났을 때 응답을 어떤 모양으로 낼지.
 pub(super) enum AbortReply {
     Plain,
-    Terminal { scope: &'static str, key: String },
+    Terminal { scope: &'static str, key: String, operator: bool },
 }
 
 /// terminal 결과의 공통 칸(응답과 `agent_end.terminal`이 나눠 쓴다).
@@ -57,10 +61,20 @@ impl State {
                 }
                 self.send(conn, &control_ok(id, Value::Object(result)));
             }
-            AbortReply::Terminal { scope, key } => {
+            AbortReply::Terminal { scope, key, operator } => {
                 let result = stopped_result(scope);
                 if let Some(slot) = self.meta.abort_keys.get_mut(key) {
                     slot.1 = Some(result.clone());
+                }
+                if *operator && self.meta.abort_attributions.insert(key.clone()) {
+                    self.meta.abort_attribution_order.push_back(key.clone());
+                    while self.meta.abort_attribution_order.len() > ABORT_ATTRIBUTION_WINDOW_LIMIT {
+                        if let Some(oldest) = self.meta.abort_attribution_order.pop_front() {
+                            self.meta.abort_attributions.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 self.send(conn, &control_ok(id, result));
             }
@@ -102,6 +116,9 @@ impl State {
         }
         if let Some(active) = &mut self.active {
             active.client_cancel = true;
+            if !active.started {
+                active.preflight_cancelled = true;
+            }
             active.abort_waiters.push((conn.to_string(), id.to_string(), AbortReply::Plain));
             active.cancel.cancel();
         }
@@ -136,7 +153,7 @@ impl State {
             // 같은 요청이 아직 도는 중이다: 그 끝을 같이 기다린다.
             Some((_, None)) => {
                 if let Some(active) = &mut self.active {
-                    active.abort_waiters.push((conn.to_string(), id.to_string(), AbortReply::Terminal { scope, key }));
+                    active.abort_waiters.push((conn.to_string(), id.to_string(), AbortReply::Terminal { scope, key, operator }));
                 }
                 return;
             }
@@ -149,7 +166,10 @@ impl State {
             return self.send(conn, &control_ok(id, result));
         };
         active.client_cancel = true;
-        active.abort_waiters.push((conn.to_string(), id.to_string(), AbortReply::Terminal { scope, key: key.clone() }));
+        if !active.started {
+            active.preflight_cancelled = true;
+        }
+        active.abort_waiters.push((conn.to_string(), id.to_string(), AbortReply::Terminal { scope, key: key.clone(), operator }));
         active.cancel.cancel();
         self.meta.abort_keys.insert(key, (fingerprint, None));
     }

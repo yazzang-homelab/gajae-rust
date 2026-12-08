@@ -107,7 +107,7 @@ fn parse_search_params(query: &str) -> Vec<(String, String)> {
 
 /// 앞뒤 공백을 JS `trim`처럼 자른다.
 fn js_trim(s: &str) -> &str {
-    crate::hashline::js_trim(s)
+    crate::js_trim(s)
 }
 
 fn parse_limit(value: Option<&str>, fallback: usize) -> Result<usize, ToolError> {

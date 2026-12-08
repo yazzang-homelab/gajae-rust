@@ -2,7 +2,7 @@
 
 사용자 지시(2026-11-23): "잊지 말아야 할 건 진보된 독자 MVP를 구현하는 것". 원본 대조(app-parity-test)는 수단이다. 끝에 남아야 하는 것은 **혼자 설치·실행되고, 일상 작업을 맡길 수 있으며, 원본보다 실측으로 나은** Rust 제품 `gjcn`이다.
 
-- 동작 기준은 계속 gjc 0.20.0이다. 그래서 gjc의 데이터(세션 JSONL·설정·models.yml·SDK 프로토콜)를 그대로 쓸 수 있어야 한다.
+- 동작 기준은 upstream `Yeachan-Heo/gajae-code` `dev` (`gjc 0.22.5`, 커밋 `253a42a8593c3b126661ab70f760f98f7d3a91c7`, 기존 v0.20.0 `b4127889c4` 대비 +1,472커밋 반영)이다. 그래서 gjc의 데이터(세션 JSONL·소유권 사이드카·설정·models.yml·SDK 프로토콜)를 그대로 쓸 수 있어야 한다.
 - 원본과 다르게 해도 되는 것은 속도·자원·안정성처럼 사용자에게 이득이 되는 쪽뿐이다. 다르게 한 곳은 이 문서와 기능표에 적는다.
 
 ## 수용 기준
@@ -166,3 +166,12 @@ gjcn에는 원본 확장 시스템(`extensibility/extensions`: loader·runner·t
 기능표의 나머지 partial 행은 이 순서에 걸리는 것부터 처리한다.
 
 6. 슬래시 명령 이식(2026-11-24~25, 323~333): /notify·/contribute-pr·/aside·/usage·/mcp·/extensions·/debug·/tutorial·/monitors·/pet·/memory·/routing 패널, 수동 뷰포트(PageUp/PageDown), 백그라운드 활동 표시줄을 원본 화면 대조 탐침으로 맞췄다. /agents는 원본이 격리(quarantine)한 명령이라 없는 명령으로 맞췄다. 입력창 앱 동작 키(335: 사고·역할 모델 순환, 사고 블록 숨김과 공급자 요약 생략, 입력 기록 검색, 명령 팔레트, 외부 편집기, Ctrl+Z)도 원본 대조로 맞췄다. 마우스(mouse.enabled: 휠·끌기 선택 복사·여러 번 누름·오버레이 누름, 2026-11-30 mouse_probe 35/35; 복사 주석으로 마크다운 원문·표 칸 탭 잇기·울타리 뺀 코드·코드의 원래 탭·접힌 표 칸 이음 복사, 2026-11-30 mouse_probe 56/56)와 턴 이동(turn_jump_probe 15/15)도 맞췄다. /usage check 실시간 조회는 `d740252`(라이브 사용량 조회: 대화형·ACP)에서 들였다. 남은 TUI 차이: /memory 모델 통합, 픽셀 펫. /extensions 가져오기 마법사는 2026-11-30에 이식했다(extensions_probe 131/131).
+
+## upstream/dev (`0.22.5`, `253a42a859`) 동기화 및 재측정 (2026-12-08)
+
+`Yeachan-Heo/gajae-code` `dev` (`253a42a8593c3b126661ab70f760f98f7d3a91c7`, v0.20.0 대비 +1,472커밋) 전 영역(세션 소유권·컴팩션/하드닝, SDK 제어/브로커, AI 프로바이더·Antigravity ACP·카탈로그, hashline 제거·bash 스필·워크플로/ask·TUI/클립보드)을 1:1 동기화하고 유휴 호스트에서 `gjc-dev` (`0.22.5`, 174 MB)와 동기화 릴리스 `gjcn` (`0.22.5`, 103 MB)을 대조·재측정했다.
+
+- **신규 대조 탐침 6/6 통과 (32/32 항목, 차이 0)**: `session_ownership_probe` 5/5, `edit_no_hashline_probe` 5/5, `providers_dev_probe` 5/5, `agy_acp_probe` 3/3, `sdk_dev_controls_probe` 12/12, `compaction_dev_probe` 2/2.
+- **기존 회귀 개선**: `setup` 18/18 (Before 12/18), `edit_mode` 23/23 (Before 실패), `read_summary` 47/47 (Before 33/47 차이), `file_mention` 11/11 (기존 HOME), `tool_details` 144/145 (Before 53/145 차이), `web_search_cli` 21/21, `print_json` 13/14 장면 차이 0 (Before 48 차이). 워크스페이스 테스트 **3,472+ 통과** (+381 vs v0.20 기준선, 회귀 0).
+- **헤드리스 (`appclone/bench/after-dev-{orig,gjcn}.json`, 7회 중앙값)**: S1 벽시계 606.9 ms vs 7,224.8 ms (**11.9×**), 시작→첫 요청 563.2 ms vs 6,406.2 ms (**11.4×**), 첫 요청 바이트 51,501 B vs 51,521 B (*#8103 일치 복원*), S2 도구 왕복 7.0 ms vs 246.7 ms (**35.2×**), S3 도구 왕복 6.0 ms vs 84.3 ms (**14.1×**) · 최대 RSS 76.1 MB vs 580.8 MB (**7.6×**) · CPU 0.90 s vs 6.99 s (**7.8×**), S4 벽시계 754.9 ms vs 8,127.3 ms (**10.8×**).
+- **TUI (`appclone/bench/tui/after-dev/`, 6시나리오 × 3회 중앙값, 미표시 델타 0)**: 첫 프레임 219.6–291.6 ms vs 4,280.3–7,087.6 ms (**15.9×–24.3×**), `1000ps-x6000-sdk2` 스트림 중 키 p95 17.6 ms (0 miss) vs 987.4 ms (8 miss, **56.1×**) · Δ→표시 p95 83.7 ms vs 7,435.1 ms (**88.8×**) · 최대 공백 50.5 ms vs 6,025.4 ms (**119.3×**) · FPS 42.0 vs 1.3 (**32.3×**) · 최대 RSS 108 MB vs 1,348 MB (**12.5×**). 상세 표는 `appclone/parity.md` 참조.

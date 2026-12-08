@@ -32,8 +32,10 @@ use futures::future::BoxFuture;
 use gjc_core::{AgentTool, ToolContext, ToolError, ToolResult};
 use serde_json::{Map, Value, json};
 use std::{
+    collections::HashSet,
+    path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -121,6 +123,8 @@ struct Outcome {
     custom: Option<String>,
     /// 되묻기 질문(원본 `clarificationQuestion`).
     clarification: Option<String>,
+    /// 선택창 시간 제한 만료 여부(원본 `timedOut`).
+    timed_out: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,6 +150,10 @@ struct Flow {
     request_id: String,
     done: Option<oneshot::Sender<ToolResult>>,
     key: u64,
+    /// 로컬 선택창 전용 여부(인간 차단 질문: 원격 `list`/`answer`/`cancel`에 노출하지 않는다).
+    local_only: bool,
+    /// 검증된 `human_blocked` 승인으로 열린 질문 여부(시간 초과 시 자동 선택 대신 무응답 반환).
+    human_blocked: bool,
     /// 원격 답 쪽이 질문을 닫았다는 신호(원본 `throwRemoteCancellation`).
     remote_cancel: Arc<tokio::sync::Notify>,
     /// 로컬 선택창에서 Esc로 질문을 닫았다는 신호(원본 `Ask tool was cancelled by the user`).
@@ -224,10 +232,10 @@ impl Flow {
     fn leave_current(&mut self) -> Outcome {
         let custom = self.prior().and_then(|o| o.custom.clone());
         if self.question().multi {
-            Outcome { selected: std::mem::take(&mut self.selected), custom, clarification: None }
+            Outcome { selected: std::mem::take(&mut self.selected), custom, clarification: None, timed_out: false }
         } else {
             let selected = self.prior().map(|o| o.selected.clone()).unwrap_or_default();
-            Outcome { selected, custom, clarification: None }
+            Outcome { selected, custom, clarification: None, timed_out: false }
         }
     }
 
@@ -337,12 +345,12 @@ impl Flow {
             Step::Editor => {
                 let multi = self.question().multi;
                 let selected = if multi { std::mem::take(&mut self.selected) } else { Vec::new() };
-                self.advance(Outcome { selected, custom: Some(value), clarification: None });
+                self.advance(Outcome { selected, custom: Some(value), clarification: None, timed_out: false });
                 commit()
             }
             // 되묻기 입력을 내면 선택 없이 이 질문이 끝난다(원본 `{ selectedOptions: [], clarificationQuestion }`).
             Step::Clarify => {
-                self.advance(Outcome { selected: Vec::new(), custom: None, clarification: Some(value) });
+                self.advance(Outcome { selected: Vec::new(), custom: None, clarification: Some(value), timed_out: false });
                 without_commit("clarification_submitted")
             }
             Step::Selector if value == self.question().other_label() => {
@@ -370,7 +378,7 @@ impl Flow {
             }
             Step::Selector => {
                 let raw = self.question().index_of(&value).map(|at| self.question().options[at].clone()).unwrap_or(value);
-                self.advance(Outcome { selected: vec![raw], custom: None, clarification: None });
+                self.advance(Outcome { selected: vec![raw], custom: None, clarification: None, timed_out: false });
                 commit()
             }
         }
@@ -408,15 +416,16 @@ impl Flow {
         } else {
             let mut outcome = self.leave_current();
             if let Some(raw) = picked {
-                outcome = Outcome { selected: vec![raw], custom: None, clarification: None };
+                outcome = Outcome { selected: vec![raw], custom: None, clarification: None, timed_out: true };
             }
             outcome
         };
         if no_auto {
-            outcome = Outcome { selected: Vec::new(), custom: None, clarification: None };
+            outcome = Outcome { selected: Vec::new(), custom: None, clarification: None, timed_out: true };
         } else if outcome.selected.is_empty() && outcome.custom.is_none() {
             outcome.selected = recommended_label.or(first).into_iter().collect();
         }
+        outcome.timed_out = true;
         self.advance(outcome);
     }
 
@@ -460,12 +469,12 @@ impl Flow {
 
     /// 원본 `execute`의 끝: 질문이 하나면 `User selected: …`, 여럿이면 `User answers:` 줄들.
     fn result(&self) -> ToolResult {
-        render_result(&self.questions, &self.outcomes)
+        render_result(&self.questions, &self.outcomes, self.human_blocked)
     }
 }
 
 /// 질문 흐름이 끝났을 때의 도구 결과(질문이 하나면 `User selected: …`, 여럿이면 `User answers:` 줄들).
-fn render_result(questions: &[Question], results: &[Option<Outcome>]) -> ToolResult {
+fn render_result(questions: &[Question], results: &[Option<Outcome>], human_blocked: bool) -> ToolResult {
     let detail = |q: &Question, o: &Outcome, with_id: bool| {
         let mut d = Map::new();
         if with_id {
@@ -481,11 +490,17 @@ fn render_result(questions: &[Question], results: &[Option<Outcome>]) -> ToolRes
         if let Some(clarification) = &o.clarification {
             d.insert("clarificationQuestion".into(), json!(clarification));
         }
+        if !with_id && o.timed_out {
+            d.insert("timedOut".into(), json!(true));
+        }
         Value::Object(d)
     };
-    let empty = Outcome { selected: Vec::new(), custom: None, clarification: None };
+    let empty = Outcome { selected: Vec::new(), custom: None, clarification: None, timed_out: false };
     let outcomes: Vec<&Outcome> = results.iter().map(|o| o.as_ref().unwrap_or(&empty)).collect();
     if let ([q], [o]) = (questions, outcomes.as_slice()) {
+        // 일반 질문은 시간 만료 시 자동 선택 결과를 유지한다(`79a9ae62e8`).
+        // 인간 차단 질문은 사용자 직접 응답이 목적이므로 시간 만료를 무응답으로 다룬다.
+        let unanswered = o.timed_out && human_blocked;
         let mut parts: Vec<String> = Vec::new();
         if let Some(clarification) = &o.clarification {
             parts.push(if clarification.contains('\n') {
@@ -494,8 +509,8 @@ fn render_result(questions: &[Question], results: &[Option<Outcome>]) -> ToolRes
                 format!("User asked a clarification question about the choices: {clarification}")
             });
         }
-        if !o.selected.is_empty() {
-            parts.push(format!("User selected: {}", if q.multi { o.selected.join(", ") } else { o.selected[0].clone() }));
+        if !o.selected.is_empty() && !unanswered {
+            parts.push(format!("User selected: {}", if q.multi { o.selected.join(", ") } else { o.selected.first().cloned().unwrap_or_default() }));
         }
         if let Some(custom) = &o.custom {
             parts.push(if custom.contains('\n') {
@@ -504,7 +519,13 @@ fn render_result(questions: &[Question], results: &[Option<Outcome>]) -> ToolRes
                 format!("User provided custom input: {custom}")
             });
         }
-        let text = if parts.is_empty() { "User cancelled the selection".to_string() } else { parts.join("\n") };
+        let text = if !parts.is_empty() {
+            parts.join("\n")
+        } else if unanswered {
+            "Ask timed out without user response".to_string()
+        } else {
+            "User cancelled the selection".to_string()
+        };
         return ToolResult::text(text).with_details(detail(q, o, false));
     }
     let lines: Vec<String> = questions
@@ -569,14 +590,34 @@ impl PendingAsks {
     }
 
     /// 질문을 올리고 첫 요청을 연다. 결과는 마지막 질문에 답이 오면 `done`으로 간다.
+    #[cfg(test)]
     fn open(&self, questions: Vec<Question>) -> (u64, oneshot::Receiver<ToolResult>) {
+        self.open_with(questions, false, false)
+    }
+
+    fn open_with(&self, questions: Vec<Question>, local_only: bool, human_blocked: bool) -> (u64, oneshot::Receiver<ToolResult>) {
         let (tx, rx) = oneshot::channel();
         let mut guard = self.lock();
         guard.0 += 1;
         let key = guard.0;
         let question_ids = questions.iter().map(|_| new_id()).collect();
         let outcomes = questions.iter().map(|_| None).collect();
-        guard.1.push(Flow { questions, question_ids, index: 0, step: Step::Selector, selected: Vec::new(), outcomes, toggled: None, request_id: new_id(), done: Some(tx), key, remote_cancel: Arc::new(tokio::sync::Notify::new()), local_cancel: Arc::new(tokio::sync::Notify::new()) });
+        guard.1.push(Flow {
+            questions,
+            question_ids,
+            index: 0,
+            step: Step::Selector,
+            selected: Vec::new(),
+            outcomes,
+            toggled: None,
+            request_id: new_id(),
+            done: Some(tx),
+            key,
+            local_only,
+            human_blocked,
+            remote_cancel: Arc::new(tokio::sync::Notify::new()),
+            local_cancel: Arc::new(tokio::sync::Notify::new()),
+        });
         (key, rx)
     }
 
@@ -584,9 +625,9 @@ impl PendingAsks {
         self.lock().1.retain(|f| f.key != key);
     }
 
-    /// 원본 `listPendingAsks`: 지금 답을 기다리는 요청들(올라온 차례).
+    /// 원본 `listPendingAsks`: 지금 원격 답을 기다리는 요청들(올라온 차례; `local_only` 인간 차단 질문 제외).
     pub fn list(&self) -> Vec<Value> {
-        self.lock().1.iter().map(|f| f.request(&self.session_id)).collect()
+        self.lock().1.iter().filter(|f| !f.local_only).map(|f| f.request(&self.session_id)).collect()
     }
 
     /// 원격 취소로 실행이 멈췄는가(한 번 읽으면 지운다).
@@ -721,26 +762,27 @@ impl PendingAsks {
 
     /// 원격 답 쪽이 질문을 답 없이 닫는다(재구현 확장). 원본은 ACP 클라이언트의 허락 요청이 취소로 끝나면 같은 프로세스의 답 원천이
     /// `undefined`를 돌려주고, `ask` 도구가 `context.abort()`로 실행을 멈춘 뒤 `ToolAbortError`로 끝난다(`tools/ask.ts` 1088–1096).
-    /// 성공하면 `{id, sessionId}`.
+    /// 성공하면 `{id, sessionId}`. `local_only`(인간 차단 질문) 요청은 원격으로 취소할 수 없다.
     pub fn cancel(&self, id: &str) -> Result<Value, AskError> {
         let guard = self.lock();
-        let Some(flow) = guard.1.iter().find(|f| f.request_id == id) else {
+        let Some(flow) = guard.1.iter().find(|f| f.request_id == id && !f.local_only) else {
             return Err(failure("stale_request", "Ask request is no longer pending in this session."));
         };
         flow.remote_cancel.notify_one();
         Ok(json!({"id": id, "sessionId": self.session_id}))
     }
 
-    /// 원본 `answerPendingAsk`. 성공하면 `{id, sessionId, settlement}`.
-    pub fn answer(&self, id: &str, answer: &Value) -> Result<Value, AskError> {
+    fn answer_inner(&self, id: &str, answer: &Value, allow_local_only: bool) -> Result<Value, AskError> {
         let mut guard = self.lock();
-        let Some(at) = guard.1.iter().position(|f| f.request_id == id) else {
+        let Some(at) = guard.1.iter().position(|f| f.request_id == id && (allow_local_only || !f.local_only)) else {
             return Err(failure("stale_request", "Ask request is no longer pending in this session."));
         };
         let Some(answer) = answer.as_object() else {
             return Err(failure("invalid_input", "Expected a typed ask interaction."));
         };
-        let flow = &mut guard.1[at];
+        let Some(flow) = guard.1.get_mut(at) else {
+            return Err(failure("stale_request", "Ask request is no longer pending in this session."));
+        };
         if !flow.answer_valid(answer) {
             return Err(failure("invalid_input", "Answer does not match the pending request's answerSchema."));
         }
@@ -749,6 +791,16 @@ impl PendingAsks {
             guard.1.remove(at);
         }
         Ok(json!({"id": id, "sessionId": self.session_id, "settlement": settlement}))
+    }
+
+    /// 원본 `answerPendingAsk`: 원격/SDK 경로. `local_only`(인간 차단 질문) 요청에는 답할 수 없다.
+    pub fn answer(&self, id: &str, answer: &Value) -> Result<Value, AskError> {
+        self.answer_inner(id, answer, false)
+    }
+
+    /// 로컬 대화형 TUI 선택창 전용 응답 경로(`local_only` 인간 차단 질문 포함).
+    pub fn local_answer(&self, id: &str, answer: &Value) -> Result<Value, AskError> {
+        self.answer_inner(id, answer, true)
     }
 }
 
@@ -917,7 +969,7 @@ fn decode_gate_answer(answer: &Value) -> Result<Outcome, ToolError> {
     let object = answer.as_object().ok_or_else(bad)?;
     if object.get("action") == Some(&json!("clarify")) {
         let question = object.get("question").and_then(Value::as_str).ok_or_else(bad)?;
-        return Ok(Outcome { selected: Vec::new(), custom: None, clarification: Some(question.to_string()) });
+        return Ok(Outcome { selected: Vec::new(), custom: None, clarification: Some(question.to_string()), timed_out: false });
     }
     let mut selected: Vec<String> = Vec::new();
     for item in object.get("selected").and_then(Value::as_array).ok_or_else(bad)? {
@@ -927,7 +979,7 @@ fn decode_gate_answer(answer: &Value) -> Result<Outcome, ToolError> {
         }
     }
     let custom = (object.get("other") == Some(&json!(true))).then(|| object.get("custom").and_then(Value::as_str).unwrap_or("").to_string());
-    Ok(Outcome { selected, custom, clarification: None })
+    Ok(Outcome { selected, custom, clarification: None, timed_out: false })
 }
 
 /// 도구 인자 검사의 오류 문구(원본 검사기의 `Validation failed for tool …` 형식).
@@ -978,6 +1030,99 @@ fn parse_questions(args: &Value) -> Result<Vec<Question>, ToolError> {
     Ok(out)
 }
 
+/// 위조 불가능한 기본 `AskTool` 인스턴스 등록부(원본 `builtinAskTools = new WeakSet()`).
+static BUILTIN_ASK_TOOLS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// `guard_tool_for_ultragoal_ask`가 이미 감싼 래퍼 등록부(원본 `guardedAskTools = new WeakSet()`).
+#[allow(dead_code)]
+static GUARDED_ASK_TOOLS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// 현재 열려 있는 인간 차단 질문 예약 집합(`"<session_id>:<classification_event_id>"`, 원본 `humanBlockedAsksInFlight`).
+static HUMAN_BLOCKED_ASKS_IN_FLIGHT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// 도구가 기본 내장 `AskTool`인지 확인한다(원본 `isBuiltinAskTool`).
+#[allow(dead_code)]
+pub fn is_builtin_ask_tool(tool: &Arc<dyn AgentTool>) -> bool {
+    let ptr = Arc::as_ptr(tool) as *const () as usize;
+    BUILTIN_ASK_TOOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&ptr)
+}
+
+/// 인간 차단 질문의 진행 중 예약 가드. 정산 실패 시 `release = false`로 닫힌 상태를 유지한다.
+struct InFlightGuard {
+    key: String,
+    release: bool,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.release {
+            HUMAN_BLOCKED_ASKS_IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&self.key);
+        }
+    }
+}
+
+/// 원본 `guardToolForUltragoalAsk`: `ask` 이름의 도구를 Ultragoal 질문 가드로 감싼다.
+/// 인간 차단 승인은 기본 내장 `AskTool`만 허용하고 커스텀 `ask` 도구는 거절한다.
+#[allow(dead_code)]
+struct UltragoalGuardedAskTool {
+    inner: Arc<dyn AgentTool>,
+    store: crate::workflow_state::Store,
+    agent_dir: Option<PathBuf>,
+}
+
+impl Drop for UltragoalGuardedAskTool {
+    fn drop(&mut self) {
+        let ptr = self as *const Self as usize;
+        GUARDED_ASK_TOOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&ptr);
+    }
+}
+
+impl AgentTool for UltragoalGuardedAskTool {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+    fn parameters(&self) -> Value {
+        self.inner.parameters()
+    }
+    fn raw_argument_validation(&self, args: &Value) -> gjc_core::RawArgumentValidation {
+        self.inner.raw_argument_validation(args)
+    }
+    fn display_safe_escaped_arg_fields(&self) -> &'static [&'static str] {
+        self.inner.display_safe_escaped_arg_fields()
+    }
+    fn execute<'a>(&'a self, tool_call_id: &'a str, args: Value, ctx: ToolContext) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+        Box::pin(async move {
+            let receipt = crate::workflow_state::ultragoal::assert_ask_allowed(&self.store, self.agent_dir.as_deref(), &args).map_err(ToolError::new)?;
+            if receipt.is_some() && !is_builtin_ask_tool(&self.inner) {
+                return Err(ToolError::new(
+                    "Ultragoal ask guard: custom ask tools are not permitted for human-blocked admits. Only the built-in AskTool supports durable one-question settlement.",
+                ));
+            }
+            if ctx.cancel.is_cancelled() {
+                return Err(ToolError::new("Ask input was cancelled"));
+            }
+            self.inner.execute(tool_call_id, args, ctx).await
+        })
+    }
+}
+
+/// 원본 `guardToolForUltragoalAsk`: `name == "ask"`인 도구를 한 번만 감싸 돌려준다.
+#[allow(dead_code)]
+pub fn guard_tool_for_ultragoal_ask(tool: Arc<dyn AgentTool>, store: crate::workflow_state::Store, agent_dir: Option<PathBuf>) -> Arc<dyn AgentTool> {
+    if tool.name() != "ask" {
+        return tool;
+    }
+    let ptr = Arc::as_ptr(&tool) as *const () as usize;
+    if GUARDED_ASK_TOOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&ptr) {
+        return tool;
+    }
+    let wrapped = Arc::new(UltragoalGuardedAskTool { inner: tool, store, agent_dir });
+    let wrapped_ptr = Arc::as_ptr(&wrapped) as usize;
+    GUARDED_ASK_TOOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(wrapped_ptr);
+    wrapped
+}
+
 /// `ask` 도구.
 pub struct AskTool {
     pending: Arc<PendingAsks>,
@@ -985,8 +1130,17 @@ pub struct AskTool {
     stage: Option<AskStageFn>,
     /// 심화 면접 라운드 기록기(원본 `appendOrMergeDeepInterviewRound`). 없으면 적지 않는다.
     recorder: Option<RecordFn>,
-    /// 실행 승인 게이트를 기록할 워크플로 상태 저장소(원본 `#recordDeepInterviewExecutionApproval`). 없으면 적지 않는다.
+    /// 실행 승인 게이트 및 Ultragoal 질문 가드용 워크플로 상태 저장소. 없으면 적지 않는다.
     approvals: Option<crate::workflow_state::Store>,
+    /// 세션 프로필 설정 디렉터리(선택; 없으면 프로세스 기본 경로).
+    agent_dir: Option<PathBuf>,
+}
+
+impl Drop for AskTool {
+    fn drop(&mut self) {
+        let ptr = self as *const Self as usize;
+        BUILTIN_ASK_TOOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&ptr);
+    }
 }
 
 /// 실행 승인 게이트 질문 하나(보이기 전에 붙잡은 게시물과 함께).
@@ -1028,14 +1182,25 @@ fn round_specs(args: &Value) -> Vec<RoundSpec> {
 pub type AskStageFn = Arc<dyn Fn() -> Option<crate::workflow_state::AskStage> + Send + Sync>;
 
 impl AskTool {
+    fn register_builtin(tool: Arc<AskTool>) -> Arc<dyn AgentTool> {
+        let ptr = Arc::as_ptr(&tool) as usize;
+        BUILTIN_ASK_TOOLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(ptr);
+        tool
+    }
+
     #[cfg(test)]
     pub fn shared(pending: Arc<PendingAsks>) -> Arc<dyn AgentTool> {
-        Arc::new(AskTool { pending, stage: None, recorder: None, approvals: None })
+        Self::register_builtin(Arc::new(AskTool { pending, stage: None, recorder: None, approvals: None, agent_dir: None }))
+    }
+
+    #[cfg(test)]
+    pub fn shared_with_store(pending: Arc<PendingAsks>, store: crate::workflow_state::Store, agent_dir: Option<PathBuf>) -> Arc<dyn AgentTool> {
+        Self::register_builtin(Arc::new(AskTool { pending, stage: None, recorder: None, approvals: Some(store), agent_dir }))
     }
 
     /// 심화 면접 단계에 따라 스키마가 바뀌는 질문 도구.
     pub fn shared_with_stage(pending: Arc<PendingAsks>, stage: AskStageFn, recorder: Option<RecordFn>, approvals: Option<crate::workflow_state::Store>) -> Arc<dyn AgentTool> {
-        Arc::new(AskTool { pending, stage: Some(stage), recorder, approvals })
+        Self::register_builtin(Arc::new(AskTool { pending, stage: Some(stage), recorder, approvals, agent_dir: None }))
     }
 
     /// 실행 승인 게이트 질문의 게시물을 보이기 전에 붙잡는다(원본 `captureExecutionApprovalPresentation`). 못 붙잡으면 질문을 열지 않는다.
@@ -1081,8 +1246,8 @@ impl AskTool {
     }
 
     /// 끝난 질문들의 답을 심화 면접 라운드로 적는다(원본은 질문마다 답이 정해질 때 적는다).
-    /// 되묻기를 고른 답과 빈 답(취소, 의도 질문의 시간 만료)은 적지 않는다.
-    fn record_rounds(&self, specs: &[RoundSpec], result: &ToolResult) -> Result<(), ToolError> {
+    /// 되묻기를 고른 답과 빈 답(취소, 의도 질문·인간 차단 질문의 시간 만료)은 적지 않는다.
+    fn record_rounds(&self, specs: &[RoundSpec], result: &ToolResult, human_blocked: bool) -> Result<(), ToolError> {
         let Some(recorder) = &self.recorder else { return Ok(()) };
         if specs.is_empty() || result.is_error || self.stage.as_ref().and_then(|f| f()).is_none() {
             return Ok(());
@@ -1097,12 +1262,19 @@ impl AskTool {
             if detail.get("clarificationQuestion").is_some() {
                 continue;
             }
+            let timed_out = detail.get("timedOut") == Some(&Value::Bool(true));
+            if timed_out && human_blocked {
+                continue;
+            }
             let selected: Vec<String> = detail.get("selectedOptions").and_then(Value::as_array).into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
             let custom = detail.get("customInput").and_then(Value::as_str).map(str::to_string);
             if selected.is_empty() && custom.is_none() {
                 continue;
             }
             let input = crate::workflow_state::di_record::AnswerInput::from_meta(&spec.meta, &spec.id, &spec.text, selected, custom);
+            if timed_out && input.required() {
+                continue;
+            }
             if let Err(e) = recorder(&input)
                 && input.required()
             {
@@ -1123,7 +1295,9 @@ impl AskTool {
             if gate_ids.len() <= index {
                 gate_ids.resize(index + 1, None);
             }
-            gate_ids[index] = Some(gate_id.to_string());
+            if let Some(slot) = gate_ids.get_mut(index) {
+                *slot = Some(gate_id.to_string());
+            }
             let _guard = GateGuard { gates: gates.clone(), id: gate_id };
             // 헤드리스 질문만 기한이 걸린다(원본 `askAnswerDeadlineMs`): 기한이 지나면 실행을 끊고 중단 결과를 낸다.
             let deadline = if self.pending.interactive.load(Ordering::SeqCst) { None } else { answer_deadline() };
@@ -1144,21 +1318,38 @@ impl AskTool {
                     return Ok(ToolResult::error(ABORTED).with_details(json!({})));
                 }
             };
-            results[index] = Some(decode_gate_answer(&answer)?);
+            if let Some(slot) = results.get_mut(index) {
+                *slot = Some(decode_gate_answer(&answer)?);
+            }
         }
-        Ok(render_result(questions, &results))
+        Ok(render_result(questions, &results, false))
     }
 
-    async fn run(&self, args: &Value, ctx: &ToolContext, gate_ids: &mut Vec<Option<String>>) -> Result<ToolResult, ToolError> {
-        let questions = parse_questions(args)?;
-        if let Some(gates) = self.pending.gates.get() {
-            return self.run_gated(gates, &questions, ctx, gate_ids).await;
+    /// `(결과, 취소 여부)`: 취소 여부는 인간 차단 질문 예약 해제 판정에 쓴다.
+    async fn run(&self, questions: Vec<Question>, ctx: &ToolContext, gate_ids: &mut Vec<Option<String>>, human_blocked: bool) -> (Result<ToolResult, ToolError>, bool) {
+        if human_blocked && !self.pending.local_ui.load(Ordering::SeqCst) {
+            if let Some(scope) = &ctx.scope {
+                scope.abort_run();
+            }
+            return (
+                Err(ToolError::new(
+                    "Ultragoal ask guard: a human-blocked ask requires interactive UI. This should have been caught by the guard earlier.",
+                )),
+                false,
+            );
         }
-        let (key, answered) = self.pending.open(questions);
+        if !human_blocked
+            && let Some(gates) = self.pending.gates.get()
+        {
+            let res = self.run_gated(gates, &questions, ctx, gate_ids).await;
+            let cancelled = ctx.cancel.is_cancelled() || res.as_ref().is_ok_and(|r| r.is_error);
+            return (res, cancelled);
+        }
+        let (key, answered) = self.pending.open_with(questions, human_blocked, human_blocked);
         let _registered = Registered { asks: &self.pending, key };
         let signals = self.pending.cancel_signals(key);
         // 헤드리스 질문만 기한이 걸린다(원본 `askAnswerDeadlineMs`): 기한이 지나면 실행을 끊고 중단 결과를 낸다.
-        let deadline = if self.pending.interactive.load(Ordering::SeqCst) { None } else { answer_deadline() };
+        let deadline = if self.pending.interactive.load(Ordering::SeqCst) || human_blocked { None } else { answer_deadline() };
         let local_ui = self.pending.local_ui.load(Ordering::SeqCst);
         let expired = async {
             match deadline {
@@ -1184,35 +1375,38 @@ impl AskTool {
                 }
             };
             tokio::select! {
-                result = &mut answered => return result.map_err(|_| ToolError::new("Ask input was cancelled")),
+                result = &mut answered => match result {
+                    Ok(res) => return (Ok(res), false),
+                    Err(_) => return (Err(ToolError::new("Ask input was cancelled")), true),
+                },
                 () = remote_signal => {
                     let message = self.pending.remote_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                    if local_ui {
+                    if local_ui || human_blocked {
                         continue;
                     }
                     if let Some(message) = message {
-                        return Err(ToolError::new(message));
+                        return (Err(ToolError::new(message)), false);
                     }
                     self.pending.remote_cancelled.store(true, Ordering::SeqCst);
                     // 원격이 질문을 닫으면 도는 실행도 멈추고 도구는 중단 결과로 끝난다(헤드리스에서만: 원본은 `!extensionUi`).
                     if let Some(scope) = &ctx.scope {
                         scope.abort_run();
                     }
-                    return Ok(ToolResult::error(ABORTED).with_details(json!({})));
+                    return (Ok(ToolResult::error(ABORTED).with_details(json!({}))), true);
                 }
                 () = &mut local_closed => {
                     // 로컬 선택창의 Esc: 도는 실행을 멈추고(원본 `context.abort()`) 중단 결과로 끝난다.
                     if let Some(scope) = &ctx.scope {
                         scope.abort_run();
                     }
-                    return Ok(ToolResult::error(ABORTED).with_details(json!({})));
+                    return (Ok(ToolResult::error(ABORTED).with_details(json!({}))), true);
                 }
-                _ = ctx.cancel.cancelled() => return Err(ToolError::new("Ask input was cancelled")),
+                _ = ctx.cancel.cancelled() => return (Err(ToolError::new("Ask input was cancelled")), true),
                 () = &mut expired => {
                     if let Some(scope) = &ctx.scope {
                         scope.abort_run();
                     }
-                    return Ok(ToolResult::error(ABORTED).with_details(json!({})));
+                    return (Ok(ToolResult::error(ABORTED).with_details(json!({}))), true);
                 }
             }
         }
@@ -1245,12 +1439,84 @@ impl AgentTool for AskTool {
     }
     fn execute<'a>(&'a self, tool_call_id: &'a str, args: Value, ctx: ToolContext) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
         Box::pin(async move {
+            use crate::workflow_state::ultragoal;
+            let receipt = match &self.approvals {
+                Some(store) => ultragoal::assert_ask_allowed(store, self.agent_dir.as_deref(), &args).map_err(ToolError::new)?,
+                None => None,
+            };
+            let Some(receipt) = receipt else {
+                let questions = parse_questions(&args)?;
+                let specs = round_specs(&args);
+                let approvals = self.capture_approvals(&args)?;
+                let mut gate_ids = Vec::new();
+                let (result, _) = self.run(questions, &ctx, &mut gate_ids, false).await;
+                let result = result?;
+                self.record_rounds(&specs, &result, false)?;
+                self.record_approvals(&approvals, &result, tool_call_id, &gate_ids)?;
+                return Ok(result);
+            };
+            let Some(store) = &self.approvals else {
+                return Err(ToolError::new("Ultragoal ask guard: missing workflow state store."));
+            };
+            // 검증된 인간 차단 질문은 대화형 UI 세션에서만 허용한다(원격/헤드리스 응답 경로 차단).
+            if !self.pending.local_ui.load(Ordering::SeqCst) {
+                return Err(ToolError::new(
+                    "Ultragoal ask guard: a human-only blocker admits an ask only in an interactive session. Record the blocker with `gjc ultragoal record-review-blockers` instead.",
+                ));
+            }
+            let questions = parse_questions(&args)?;
             let specs = round_specs(&args);
             let approvals = self.capture_approvals(&args)?;
+            let reservation = format!("{}:{}", receipt.session_id, receipt.classification_event_id);
+            {
+                let mut in_flight = HUMAN_BLOCKED_ASKS_IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !in_flight.insert(reservation.clone()) {
+                    return Err(ToolError::new(
+                        "Ultragoal ask guard: the single ask for this human-only blocker is already open or was already answered.",
+                    ));
+                }
+            }
+            let mut in_flight_guard = InFlightGuard { key: reservation, release: true };
+            let reserved = ultragoal::record_human_blocked_ask_reserved(store, &receipt.classification_event_id, || {
+                ultragoal::is_human_blocked_ask_receipt_current(store, &receipt.classification_event_id)
+            })
+            .map_err(|e| {
+                ToolError::new(format!(
+                    "Ultragoal ask guard: the single ask for this human-only blocker could not be reserved, so it was not opened: {e}"
+                ))
+            })?;
+            if !reserved {
+                return Err(ToolError::new(
+                    "Ultragoal ask guard: the single ask for this human-only blocker is already open or was already answered.",
+                ));
+            }
             let mut gate_ids = Vec::new();
-            let result = self.run(&args, &ctx, &mut gate_ids).await?;
-            self.record_rounds(&specs, &result)?;
+            let (run_res, cancelled) = self.run(questions, &ctx, &mut gate_ids, true).await;
+            if cancelled {
+                if let Err(err) = ultragoal::record_human_blocked_ask_released(store, &receipt.classification_event_id) {
+                    in_flight_guard.release = false;
+                    eprintln!("ask: releasing the cancelled human-blocked ask failed: {err}");
+                }
+                return run_res;
+            }
+            let result = run_res?;
+            self.record_rounds(&specs, &result, true)?;
             self.record_approvals(&approvals, &result, tool_call_id, &gate_ids)?;
+            let user_answered = result
+                .details
+                .as_ref()
+                .is_none_or(|d| d.get("timedOut") != Some(&Value::Bool(true)) && d.get("clarificationQuestion").is_none());
+            if !user_answered {
+                if let Err(err) = ultragoal::record_human_blocked_ask_released(store, &receipt.classification_event_id) {
+                    in_flight_guard.release = false;
+                    eprintln!("ask: releasing the unanswered human-blocked ask failed: {err}");
+                }
+                return Ok(result);
+            }
+            if let Err(err) = ultragoal::record_human_blocked_ask_answered(store, &receipt.classification_event_id) {
+                in_flight_guard.release = false;
+                eprintln!("ask: recording the human-blocked ask answer failed: {err}");
+            }
             Ok(result)
         })
     }
@@ -1738,5 +2004,183 @@ mod tests {
         let second = asks.local_view().unwrap();
         asks.answer(&second.request_id, &value("라")).unwrap();
         assert_eq!(running.await.unwrap().unwrap().joined_text(), "User answers:\na: 나\nb: 라");
+    }
+
+    fn setup_human_blocked_store(cwd: &std::path::Path, session: &str) -> (crate::workflow_state::Store, String) {
+        let store = crate::workflow_state::Store::new(cwd, session);
+        let ug_dir = store.state_dir().parent().unwrap().join("ultragoal");
+        std::fs::create_dir_all(&ug_dir).unwrap();
+        let plan = json!({
+            "version": 1,
+            "brief": "ship",
+            "gjcGoalMode": "aggregate",
+            "gjcObjective": "Complete the durable ultragoal plan in .gjc/ultragoal/goals.json, including later accepted/appended stories, under the original brief constraints; use .gjc/ultragoal/ledger.jsonl as the audit trail.",
+            "goals": [{"id": "G001", "title": "t", "objective": "ship", "status": "active", "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:05:00.000Z"}],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:05:00.000Z",
+        });
+        std::fs::write(ug_dir.join("goals.json"), plan.to_string()).unwrap();
+        let plan_gen = {
+            let rows = json!([{"id": "G001", "status": "active", "updatedAt": "2026-01-01T00:05:00.000Z"}]);
+            use sha2::{Digest, Sha256};
+            // canonical key order: id, status, updatedAt
+            let digest = Sha256::digest(rows.to_string().as_bytes());
+            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let ev_id = "cls-hb-1".to_string();
+        let lines = [
+            json!({"eventId": ev_id, "event": "blocker_classified", "classification": "human_blocked", "evidence": "needs human token", "timestamp": "2026-01-01T00:06:00.000Z"}).to_string(),
+            json!({"eventId": "cv-1", "event": "critic_verdict", "terminus": "pause", "verdict": "OKAY", "evidence": "verified", "blockers": [], "planGeneration": plan_gen, "classificationEventId": ev_id, "timestamp": "2026-01-01T00:07:00.000Z"}).to_string(),
+        ];
+        std::fs::write(ug_dir.join("ledger.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+        (store, ev_id)
+    }
+
+    #[tokio::test]
+    async fn 일반_질문_시간초과는_timed_out과_자동선택을_함께_돌려준다() {
+        let asks = Arc::new(PendingAsks::new("s-to"));
+        let (running, _) = spawn_local(&asks, json!([{"id": "q1", "question": "Pick", "options": [{"label": "First"}, {"label": "Second"}]}])).await;
+        let view = asks.local_view().unwrap();
+        asks.local_timeout(&view.request_id, &TimedChoice::Option("Second".into())).unwrap();
+        let result = running.await.unwrap().unwrap();
+        assert_eq!(result.joined_text(), "User selected: Second");
+        assert_eq!(result.details.as_ref().unwrap()["timedOut"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn 인간차단_질문은_대화형_로컬만_허용하고_원격격리_예약해제_답변소진을_지킨다() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(t.path()).unwrap();
+        let (store, ev_id) = setup_human_blocked_store(&cwd, "s-hb-ask");
+        let q = json!({"questions": [{"id": "q1", "question": "Provide secret?", "options": [{"label": "Ready"}, {"label": "Later"}]}]});
+
+        // 1) 비대화형 세션(local_ui=false)은 거절.
+        let asks = Arc::new(PendingAsks::new("s-hb-ask"));
+        let tool = AskTool::shared_with_store(asks.clone(), store.clone(), None);
+        let err = tool.execute("tc-1", q.clone(), ToolContext::new(&cwd)).await.unwrap_err();
+        assert!(err.to_string().contains("admits an ask only in an interactive session"), "{err}");
+
+        // 1b) 진행 중 인플라이트 집합 충돌은 즉시 거절된다.
+        asks.set_interactive(true);
+        asks.set_local_ui(true);
+        let key = format!("s-hb-ask:{ev_id}");
+        HUMAN_BLOCKED_ASKS_IN_FLIGHT.lock().unwrap().insert(key.clone());
+        let inflight_err = tool.execute("tc-inflight", q.clone(), ToolContext::new(&cwd)).await.unwrap_err();
+        HUMAN_BLOCKED_ASKS_IN_FLIGHT.lock().unwrap().remove(&key);
+        assert!(inflight_err.to_string().contains("already open or was already answered"), "{inflight_err}");
+
+        // 2) 대화형 UI -> 원격 list/answer/cancel 격리, 열려 있는 동안 두 번째 요청 거절, 시간 초과는 무응답 + 예약 해제.
+        let t_run = tool.clone();
+        let q_run = q.clone();
+        let cwd_run = cwd.clone();
+        let running = tokio::spawn(async move { t_run.execute("tc-2", q_run, ToolContext::new(&cwd_run)).await });
+        let view = loop {
+            if let Some(v) = asks.local_view() {
+                break v;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(asks.list().is_empty(), "human-blocked ask must never be published to remote list()");
+        assert_eq!(asks.answer(&view.request_id, &value("Ready")).unwrap_err().code, "stale_request");
+        assert_eq!(asks.cancel(&view.request_id).unwrap_err().code, "stale_request");
+
+        // 영속 예약이 이미 장부에 기록되었으므로 두 번째 질문은 열리지 않고 차단된다.
+        let second_while_open = tool.execute("tc-par", q.clone(), ToolContext::new(&cwd)).await.unwrap_err();
+        assert!(
+            second_while_open.to_string().contains("Ultragoal try-harder nudge")
+                || second_while_open.to_string().contains("already open or was already answered"),
+            "{second_while_open}"
+        );
+
+        // 시간 초과: 자동 선택 문구 없이 무응답 반환 + 예약 해제되어 재시도 가능.
+        asks.local_timeout(&view.request_id, &TimedChoice::Option("Ready".into())).unwrap();
+        let timed = running.await.unwrap().unwrap();
+        assert_eq!(timed.joined_text(), "Ask timed out without user response");
+        assert_eq!(timed.details.as_ref().unwrap()["timedOut"], json!(true));
+
+        // 3) 취소(Esc)도 예약을 해제한다.
+        let t_run = tool.clone();
+        let q_run = q.clone();
+        let cwd_run = cwd.clone();
+        let running_cancel = tokio::spawn(async move { t_run.execute("tc-3", q_run, ToolContext::new(&cwd_run)).await });
+        let view2 = loop {
+            if let Some(v) = asks.local_view() {
+                break v;
+            }
+            tokio::task::yield_now().await;
+        };
+        asks.local_cancel(&view2.request_id).unwrap();
+        let cancelled = running_cancel.await.unwrap().unwrap();
+        assert!(cancelled.is_error);
+
+        // 4) 실제 로컬 답변은 허용을 영구 소진하고, 다음 질문은 거부된다.
+        let t_run = tool.clone();
+        let q_run = q.clone();
+        let cwd_run = cwd.clone();
+        let running_ok = tokio::spawn(async move { t_run.execute("tc-4", q_run, ToolContext::new(&cwd_run)).await });
+        let view3 = loop {
+            if let Some(v) = asks.local_view() {
+                break v;
+            }
+            tokio::task::yield_now().await;
+        };
+        asks.local_answer(&view3.request_id, &value("Ready")).unwrap();
+        let answered = running_ok.await.unwrap().unwrap();
+        assert_eq!(answered.joined_text(), "User selected: Ready");
+
+        // 이제 소진되었으므로 다음 질문은 try-harder 넛지로 차단된다.
+        let after_err = tool.execute("tc-5", q.clone(), ToolContext::new(&cwd)).await.unwrap_err();
+        assert!(after_err.to_string().contains("Ultragoal try-harder nudge"), "{after_err}");
+    }
+
+    struct FakeAskTool;
+    impl AgentTool for FakeAskTool {
+        fn name(&self) -> &str {
+            "ask"
+        }
+        fn description(&self) -> &str {
+            "fake"
+        }
+        fn parameters(&self) -> Value {
+            json!({})
+        }
+        fn execute<'a>(&'a self, _id: &'a str, _args: Value, _ctx: ToolContext) -> BoxFuture<'a, Result<ToolResult, ToolError>> {
+            Box::pin(async { Ok(ToolResult::text("fake")) })
+        }
+    }
+
+    #[tokio::test]
+    async fn 커스텀_ask_도구는_인간차단_승인으로_실행할_수_없고_래핑은_멱등이다() {
+        let t = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(t.path()).unwrap();
+        let (store, _) = setup_human_blocked_store(&cwd, "s-custom-ask");
+        let q = json!({"questions": [{"id": "q1", "question": "Token?", "options": [{"label": "Ok"}]}]});
+
+        let fake: Arc<dyn AgentTool> = Arc::new(FakeAskTool);
+        assert!(!is_builtin_ask_tool(&fake));
+        let guarded = guard_tool_for_ultragoal_ask(fake, store.clone(), None);
+        let guarded_twice = guard_tool_for_ultragoal_ask(guarded.clone(), store.clone(), None);
+        assert!(Arc::ptr_eq(&guarded, &guarded_twice), "wrapping an already-guarded ask tool must be idempotent");
+
+        let err = guarded.execute("tc-fake", q.clone(), ToolContext::new(&cwd)).await.unwrap_err();
+        assert!(err.to_string().contains("custom ask tools are not permitted for human-blocked admits"), "{err}");
+
+        // 내장 AskTool은 식별되고 래퍼를 통과해 정상 실행된다.
+        let asks = Arc::new(PendingAsks::new("s-custom-ask"));
+        asks.set_interactive(true);
+        asks.set_local_ui(true);
+        let builtin = AskTool::shared_with_store(asks.clone(), store.clone(), None);
+        assert!(is_builtin_ask_tool(&builtin));
+        let wrapped_builtin = guard_tool_for_ultragoal_ask(builtin, store, None);
+        let cwd_run = cwd.clone();
+        let running = tokio::spawn(async move { wrapped_builtin.execute("tc-bi", q, ToolContext::new(&cwd_run)).await });
+        let view = loop {
+            if let Some(v) = asks.local_view() {
+                break v;
+            }
+            tokio::task::yield_now().await;
+        };
+        asks.local_answer(&view.request_id, &value("Ok")).unwrap();
+        assert_eq!(running.await.unwrap().unwrap().joined_text(), "User selected: Ok");
     }
 }

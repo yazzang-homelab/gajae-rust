@@ -164,6 +164,10 @@ pub(crate) mod host_lifecycle;
 #[path = "host_core.rs"]
 pub(crate) mod hostcore;
 use hostcore::{HostCore, Idle};
+#[path = "host_controls.rs"]
+mod controls;
+#[allow(unused_imports)]
+pub(crate) use controls::sdk_endpoint_attached_clients;
 
 /// 원본 조회 이름 표에 있는 이름인가(ACP 어댑터의 `unknown_operation` 검사).
 pub(crate) fn is_sdk_query(name: &str) -> bool {
@@ -180,8 +184,14 @@ use tokio_tungstenite::tungstenite::{
 const RING_SIZE: usize = 256;
 /// 끊긴 구간을 알릴 때 다시 하라고 권하는 조회(원본 `resyncQueryIds` 기본값).
 const RESYNC_QUERIES: [&str; 3] = ["Q01", "Q02", "Q03"];
-/// 인사에 싣는 능력(원본 `websocket-transport.ts`의 순서).
-const HOST_CAPABILITIES: [&str; 4] = ["awaiting_input_v1", "tool_activity_v2", "turn_stream", "session_host_observer_v1"];
+/// 인사에 싣는 능력(원본 `websocket-transport.ts`의 순서, `#8250` `client_ping_pong` 포함).
+const HOST_CAPABILITIES: [&str; 5] = [
+    "awaiting_input_v1",
+    "tool_activity_v2",
+    "turn_stream",
+    "session_host_observer_v1",
+    "client_ping_pong",
+];
 const TURN_STREAM: &str = "turn_stream";
 /// 턴 내용으로 흘려보내는 이벤트(원본 `STREAMED_TURN_EVENT_TYPES`).
 const STREAMED: [&str; 5] = ["message_update", "message_end", "tool_execution_start", "tool_execution_update", "tool_execution_end"];
@@ -192,18 +202,11 @@ const CLIENT_REF_MAX: usize = 128;
 const SUBMISSION_FAILED: &str = "Prompt submission failed.";
 /// `turn.abort_and_prompt`가 steer로 물러설 때 쓰는 `clientRef` 머리(원본 `ABORT_AND_PROMPT_STEER_CLIENT_REF_PREFIX`). 호출자는 쓸 수 없다.
 const ABORT_AND_PROMPT_PREFIX: &str = "abort-and-prompt:";
-/// 원본 레지스트리(`sdk/protocol/operation-registry.ts`)의 제어 연산. 여기 있고 이 호스트가 하지 않는 것은 "설치되지 않음"으로 답한다.
-const KNOWN_CONTROLS: &[&str] = &[
-    "turn.prompt", "turn.steer", "turn.follow_up", "turn.abort", "turn.abort_and_prompt", "ask.answer", "workflow.gate_answer",
-    "workflow.plan_approve", "skill.invoke", "mode.plan.set", "mode.goal.operate", "todo.replace", "model.set", "model.cycle", "thinking.set",
-    "thinking.cycle", "permission_mode.set", "queue.steering_mode.set", "queue.follow_up_mode.set", "queue.tool_interrupt_policy.set",
-    "compaction.run", "compaction.auto.set", "retry.auto.set", "retry.abort", "bash.execute", "bash.abort", "session.new", "session.fork",
-    "session.resume", "session.close", "session.switch", "session.branch", "session.rename", "session.handoff", "session.export_html",
-    "config.patch", "runtime.reload", "auth.login", "host_tools.register", "host_uri.register", "service_tier.set", "tools.active.set",
-    "queue.message.remove", "queue.message.move", "queue.message.update", "extension.set_enabled", "context.clear", "session.delete",
-    "session.cwd.move", "retry.last", "retry.now", "bash.background", "model.profile.set", "turn.image.begin", "turn.image.append",
-    "turn.image.finish", "turn.image.discard", "permission.channel.set", "permission.respond", "btw.ask",
-];
+
+/// 원본 레지스트리(`gjc_sdk::protocol::OPERATIONS`)의 제어 연산인가(C01..C92).
+fn is_known_control(operation: &str) -> bool {
+    gjc_sdk::protocol::find_operation(gjc_sdk::protocol::OperationKind::Control, operation).is_some()
+}
 
 /// 연결 작업이 호스트에 알리는 것.
 enum Incoming {
@@ -214,6 +217,28 @@ enum Incoming {
     Bash { key: u64, conn: String, request_id: String, command: String, result: Box<crate::user_bash::BashResult> },
     /// 워커에서 돌린 `git diff` 조회의 결과(`session.diff`). 실행기 스레드를 git이 막지 않게 늦게 답한다(설계 `tui-host-design.md` 4.2-3, F-3).
     Diff { conn: String, id: String, result: Result<Value, (&'static str, String)> },
+    /// 운영자 실행(`operator.execute`)의 스트리밍 출력 조각.
+    OperatorChunk { op_id: String, text: String },
+    /// 운영자 실행(`operator.execute`) 완료.
+    OperatorDone {
+        op_id: String,
+        output: String,
+        exit_code: Option<i64>,
+        signal: Option<String>,
+        cancelled: bool,
+        truncated: bool,
+        failed: bool,
+    },
+    /// 곁대화(`btw.open` / `btw.submit`) 스트리밍 출력 조각.
+    SideDelta { conversation_id: String, turn_id: String, text: String },
+    /// 곁대화 턴 완료.
+    SideDone {
+        conversation_id: String,
+        turn_id: String,
+        question: String,
+        reply: Option<String>,
+        cancelled: bool,
+    },
 }
 
 struct Conn {
@@ -294,6 +319,8 @@ struct Active {
     cancel: Cancel,
     /// 클라이언트가 멈추라고 했는가.
     client_cancel: bool,
+    /// `agent_start` 이전에 취소되었는가(`#7853` `preflight_cancelled`).
+    preflight_cancelled: bool,
     /// `turn.abort`를 보내고 응답을 기다리는 (연결, 요청 id, 응답 모양).
     abort_waiters: Vec<(String, String, abort::AbortReply)>,
     /// 이 실행의 응답 가운데 내용이나 토큰이 있은 것이 있는가.
@@ -345,6 +372,8 @@ enum RuntimeOp {
     McpToolSelection,
     /// 끝난 사용자 bash의 `bashExecution` 메시지(`bash.execute`; 원본 `recordBashResult`).
     BashExecution(Value),
+    /// `session.revise` / `restore_session_view`: 세션 트리 리프 복원(`#7793`).
+    RestoreLeaf(Option<String>),
 }
 
 /// 아직 내지 않은 실행의 끝(목표 이어가기가 붙으면 이어가기의 첫 `turn_start` 뒤로 미룬다).
@@ -354,6 +383,7 @@ struct HeldEnd {
     ending: Vec<(usize, Option<AssistantMessage>)>,
     failure: Option<(String, Option<String>)>,
     cancelled: bool,
+    preflight_cancelled: bool,
     /// 원격 답 쪽이 질문을 닫아 멈춘 실행(재구현 확장; `ask.rs`의 `cancel`).
     remote_cancel: bool,
     has_activity: bool,
@@ -466,6 +496,12 @@ struct State {
     meta: Meta,
     /// 마스터 세션의 `master_capability_verify` 검증 상태(권한 기대값·재생 방지; `master.rs`).
     master_verify: Option<crate::master::MasterVerify>,
+    /// Wave 2 확장 제어·조회 상태(`host_controls.rs`).
+    controls: controls::ControlsState,
+    /// 보안 로컬 권한 키(`<agentDir>/sdk/secure-local-authority.key`).
+    secure_local_authority: Option<String>,
+    /// 보안 로컬 일회용 증명 재전송 울타리(최대 256개).
+    secure_local_grants: gjc_sdk::secure_local::SecureLocalGrantReplayFence,
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -838,6 +874,12 @@ impl State {
         let record = self.new_record(client_ref);
         self.records[record].kind = "skill";
         self.records[record].accepted_extra = extra;
+        let (cmd_id, turn_id, cref) = (
+            self.records[record].command_id.clone(),
+            self.records[record].turn_id.clone(),
+            self.records[record].client_ref.clone(),
+        );
+        self.controls.preflight.admitted("skill", cref.as_deref(), &cmd_id, &turn_id);
         let message = crate::runtime::skill_prompt_message(prompt, now_ms());
         self.queue.push_back(Pending { conn: conn.to_string(), request_id: id.to_string(), message, record: Some(record), responded: false, volatile: true });
     }
@@ -876,11 +918,14 @@ impl State {
         // 앞서 주인을 넘긴 프롬프트의 끝은 새 주인의 `agent_start` 앞에서 난다.
         let late = std::mem::take(&mut self.late_ends);
         if !late.is_empty() {
-            self.publish_end(HeldEnd { ownerless: false, quiet: false, ending: late, failure: None, cancelled: false, remote_cancel: false, has_activity: false, abort_waiters: Vec::new() });
+            self.publish_end(HeldEnd { ownerless: false, quiet: false, ending: late, failure: None, cancelled: false, preflight_cancelled: false, remote_cancel: false, has_activity: false, abort_waiters: Vec::new() });
         }
         if let Some(record) = index.and_then(|index| self.records.get_mut(index)) {
             record.status = Status::InFlight;
             record.started_at = Some(now_ms());
+            let kind = record.kind;
+            let cref = record.client_ref.clone();
+            self.controls.preflight.accepted(kind, cref.as_deref());
         }
         // 기록 없는 실행(쉴 때의 `turn.steer`)도 시작은 알리되 상관 id가 없다.
         let correlation = self.correlation().map(|(command_id, turn_id)| json!({"commandId": command_id, "turnId": turn_id}));
@@ -944,7 +989,7 @@ impl State {
             .chain(active.attached.iter().chain(&ended_waiting).map(|(_, record)| (*record, last.cloned())))
             .collect();
         let remote_cancel = self.asks.take_remote_cancelled();
-        let end = HeldEnd { ownerless: active.record.is_none(), quiet: active.quiet, ending, failure, cancelled, remote_cancel, has_activity: active.has_activity, abort_waiters: active.abort_waiters };
+        let end = HeldEnd { ownerless: active.record.is_none(), quiet: active.quiet, ending, failure, cancelled, preflight_cancelled: active.preflight_cancelled, remote_cancel, has_activity: active.has_activity, abort_waiters: active.abort_waiters };
         if self.hold_through && end.ownerless {
             // 이어가기 사이의 끝은 버리고 마지막 것만 남긴다(맨 끝에 하나만 나간다).
             self.trailing_end = Some(end);
@@ -989,7 +1034,7 @@ impl State {
 
     /// 실행의 끝을 낸다: 턴 결과를 종료로 기록하고(기록 시각은 낸 때) `agent_failed`·`agent_end`를 내고 멈춤을 기다리던 요청에 답한다.
     fn publish_end(&mut self, end: HeldEnd) {
-        let HeldEnd { ownerless, quiet, ending, failure, cancelled, remote_cancel, has_activity, abort_waiters } = end;
+        let HeldEnd { ownerless, quiet, ending, failure, cancelled, preflight_cancelled, remote_cancel, has_activity, abort_waiters } = end;
         // 결과 글과 그것을 보고할 수 있는가(공백뿐이면 없다고 본다).
         let content_of = |answer: Option<&AssistantMessage>| {
             let content = answer.map(|a| result_content(&a.text()));
@@ -1030,7 +1075,8 @@ impl State {
                 }
                 None => {
                     let outcome = if cancelled && !remote_cancel {
-                        json!({"kind": "stopped", "reason": "cancelled", "provenance": "client_cancel"})
+                        let reason = if preflight_cancelled { "preflight_cancelled" } else { "cancelled" };
+                        json!({"kind": "stopped", "reason": reason, "provenance": "client_cancel"})
                     } else {
                         json!({"kind": "stopped", "reason": "end_turn", "provenance": "agent"})
                     };
@@ -1038,12 +1084,24 @@ impl State {
                 }
             };
             if let Some(record) = self.records.get_mut(index) {
+                let ended_at = now_ms();
                 record.status = status;
-                record.terminal_at = Some(now_ms());
+                record.terminal_at = Some(ended_at);
                 record.receipt = if reportable { "present" } else { "missing" };
                 record.outcome = Some(record_outcome);
                 record.content = content;
+                let failed_before_start = matches!(status, Status::Failed) && !started;
+                let fail_code = error
+                    .as_ref()
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("prompt_failed")
+                    .to_string();
+                let (kind, cref) = (record.kind, record.client_ref.clone());
                 record.error = error;
+                if failed_before_start {
+                    self.controls.preflight.rejected(kind, cref.as_deref(), &fail_code, ended_at);
+                }
             }
             let mut end = object(correlation);
             end.insert("outcome".into(), event_outcome);
@@ -1064,14 +1122,17 @@ impl State {
                 let _ = tx.send(hello.to_string());
                 self.reverse.connect(&conn, tx.clone());
                 self.conns.insert(conn, Conn { tx, caps: HashSet::new(), greeted: false });
+                self.sync_attached_clients();
             }
             Incoming::Closed { conn } => {
                 self.conns.remove(&conn);
                 self.images.disconnect(&conn);
                 self.reverse.disconnect(&conn);
+                self.sync_attached_clients();
             }
             Incoming::Text { conn, text } => {
-                let Ok(Value::Object(frame)) = serde_json::from_str::<Value>(&text) else { return };
+                let sanitized = gjc_sdk::surrogates::replace_lone_surrogate_escapes(text);
+                let Ok(Value::Object(frame)) = serde_json::from_str::<Value>(&sanitized) else { return };
                 self.on_frame(&conn, &frame);
             }
             Incoming::Bash { key, conn, request_id, command, result } => self.bash_done(key, &conn, &request_id, &command, &result),
@@ -1082,13 +1143,56 @@ impl State {
                 };
                 self.send(&conn, &response);
             }
+            Incoming::OperatorChunk { op_id, text } => self.controls.operator.on_chunk(&op_id, &text),
+            Incoming::OperatorDone { op_id, output, exit_code, signal, cancelled, truncated, failed } => {
+                self.controls.operator.on_done(&op_id, output, exit_code, signal, cancelled, truncated, failed);
+            }
+            Incoming::SideDelta { conversation_id, turn_id, text } => self.on_side_delta(&conversation_id, &turn_id, &text),
+            Incoming::SideDone { conversation_id, turn_id, question, reply, cancelled } => {
+                self.on_side_done(&conversation_id, &turn_id, &question, reply, cancelled);
+            }
         }
     }
 
     fn on_frame(&mut self, conn: &str, frame: &Map<String, Value>) {
         let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
         self.negotiate(conn, kind, frame);
+        if kind == "query_request" && frame.contains_key("operation") {
+            let id = frame.get("id").and_then(Value::as_str).unwrap_or("");
+            return self.send(conn, &query_err(id, "invalid_input", "Ambiguous query routing fields."));
+        }
+        let sensitive = gjc_sdk::secure_local::secure_local_frame_operation(frame).is_some();
+        if sensitive {
+            let id = frame.get("id").and_then(Value::as_str).unwrap_or("");
+            let conn_ok = !conn.is_empty() && frame.get("connectionId").and_then(Value::as_str) == Some(conn);
+            let verified = conn_ok
+                && self
+                    .secure_local_authority
+                    .as_deref()
+                    .is_some_and(|auth| gjc_sdk::secure_local::verify_secure_local_frame(auth, &self.meta.token, frame));
+            let verdict = if verified {
+                self.secure_local_grants.consume(frame)
+            } else {
+                gjc_sdk::secure_local::ReplayVerdict::Rejected
+            };
+            if verdict != gjc_sdk::secure_local::ReplayVerdict::Accepted {
+                let (code, msg) = if verdict == gjc_sdk::secure_local::ReplayVerdict::Capacity {
+                    ("unavailable", "Too many recent secure-local SDK requests; retry later.")
+                } else {
+                    ("operation_prohibited", "This operation requires an exact secure-local SDK grant.")
+                };
+                let resp = if kind == "query_request" { query_err(id, code, msg) } else { control_err(id, code, msg) };
+                return self.send(conn, &resp);
+            }
+            if kind == "control_request" && frame.get("idempotencyKey").is_some_and(|v| !v.is_null()) {
+                return self.send(conn, &control_err(id, "invalid_input", "Authorization controls do not accept idempotency keys."));
+            }
+        }
         match kind {
+            "ping" => match frame.get("nonce").and_then(Value::as_str) {
+                Some(nonce) => self.send(conn, &json!({"type": "pong", "nonce": nonce})),
+                None => self.send(conn, &Self::invalid_frame(conn, frame, "ping nonce must be a string.")),
+            },
             "event_replay" => match self.replay(frame) {
                 Ok(result) => self.send(conn, &result),
                 Err(message) => self.send(conn, &Self::invalid_frame(conn, frame, &message)),
@@ -1150,6 +1254,7 @@ impl State {
             c.greeted = true;
         }
         c.caps.extend(listed);
+        self.sync_attached_clients();
     }
 
     /// 알려진 종류의 프레임이 틀렸을 때의 오류 프레임(원본 `errorFrame`: 제어가 아니면 `reverse_response` 모양이다).
@@ -1184,6 +1289,12 @@ impl State {
             self.meta.deferred.push((conn.to_string(), id.to_string(), frame.clone()));
             return;
         }
+        if self.controls_control(conn, id, operation, frame) {
+            return;
+        }
+        if let Some(refusal) = self.check_live_session_refusal(id, operation) {
+            return self.send(conn, &refusal);
+        }
         match operation {
             "turn.prompt" => {
                 // 원본 차례: 글·이미지 검사(`validateRequiredPromptText`) → 교환(`redeem`) → 기록.
@@ -1208,6 +1319,12 @@ impl State {
                 let blocks: Vec<ImageContent> = blocks.into_iter().map(|(data, mime_type)| ImageContent { data, mime_type }).collect();
                 let client_ref = input.and_then(|i| i.get("clientRef")).and_then(Value::as_str).map(str::to_string);
                 let record = self.new_record(client_ref);
+                let (cmd_id, turn_id, cref) = (
+                    self.records[record].command_id.clone(),
+                    self.records[record].turn_id.clone(),
+                    self.records[record].client_ref.clone(),
+                );
+                self.controls.preflight.admitted("prompt", cref.as_deref(), &cmd_id, &turn_id);
                 let message = user_message(text.to_string(), blocks);
                 let Some(active) = self.active.as_mut() else {
                     return self.queue.push_back(Pending { conn: conn.to_string(), request_id: id.to_string(), message, record: Some(record), responded: false, volatile: true });
@@ -1529,7 +1646,7 @@ impl State {
             "bash.execute" | "bash.abort" => self.bash_control(conn, id, operation, input),
             flow_op if flow::CONTROLS.contains(&flow_op) => self.flow_control(conn, id, flow_op, frame),
             meta_op if meta::CONTROLS.contains(&meta_op) => self.meta_control(conn, id, meta_op, frame),
-            known if KNOWN_CONTROLS.contains(&known) => {
+            known if is_known_control(known) => {
                 self.send(conn, &control_err(id, "operation_not_session_owned", &format!("{known} is not installed for this session.")));
             }
             unknown => self.send(conn, &control_err(id, "unknown_operation", &format!("Unknown control operation: {unknown}."))),
@@ -1538,9 +1655,9 @@ impl State {
 
     /// 원본 `dispatch`의 직렬 사슬에 태워야 하는 순서 있는 제어를 도는 실행이 쉴 때까지 미뤄야 하는가. 실행 중의 `model.set`이
     /// 사슬을 막고(`withSdkControlMutation`), 이미 막혀 있으면 뒤의 순서 있는 제어가 줄을 선다. 사슬을 타지 않는 것(`turn.abort`·
-    /// `turn.steer`·`retry.now`·`bash.*`·`btw.ask`·`session.new`·`queue.message.move`·허락 제어)은 늘 바로 간다.
+    /// `turn.steer`·`ask.answer`(`#7757`)·`retry.now`·`fast_lane` 연산·`session.new`·`queue.message.move`·허락 제어)은 늘 바로 간다.
     fn defers(&self, operation: &str) -> bool {
-        if self.active.is_none() || !KNOWN_CONTROLS.contains(&operation) {
+        if self.active.is_none() || !is_known_control(operation) {
             return false;
         }
         // 프로필 선택은 직렬 사슬은 아니지만 `waitForIdle`을 먼저 기다려, 도는 실행이 끝난 뒤에 적용하고 응답한다(실측 p16).
@@ -1549,9 +1666,19 @@ impl State {
         }
         let unchained = matches!(
             operation,
-            "turn.abort" | "turn.steer" | "retry.now" | "bash.execute" | "bash.abort" | "bash.background" | "btw.ask"
-                | "session.new" | "queue.message.move" | "permission.channel.set" | "permission.respond"
-        );
+            "turn.abort"
+                | "turn.steer"
+                | "ask.answer"
+                | "retry.now"
+                | "bash.execute"
+                | "bash.abort"
+                | "bash.background"
+                | "btw.ask"
+                | "session.new"
+                | "queue.message.move"
+                | "permission.channel.set"
+                | "permission.respond"
+        ) || gjc_sdk::protocol::is_fast_lane_control(operation);
         !unchained && (operation == "model.set" || !self.meta.deferred.is_empty())
     }
 
@@ -1638,7 +1765,12 @@ impl State {
                 self.listing_query(id, frame, name)
             }
             meta_query if meta::owns_query(meta_query, self.meta.broker) => self.meta_query(id, frame, meta_query),
-            other => query_err(id, "operation_not_session_owned", &format!("{other} is not installed for this session.")),
+            other => {
+                if let Some(resp) = self.controls_query(id, frame, other) {
+                    return resp;
+                }
+                query_err(id, "operation_not_session_owned", &format!("{other} is not installed for this session."))
+            }
         }
     }
 
@@ -1775,6 +1907,11 @@ impl State {
                 }
         });
         let Some(record) = found else {
+            if let Some(kind_str) = kind
+                && let Some(preflight) = self.controls.preflight.lookup(kind_str, client_ref, pair)
+            {
+                return json!({"type": "query_response", "id": id, "ok": true, "result": preflight});
+            }
             return json!({"type": "query_response", "id": id, "ok": true, "result": {"status": "unknown", "receiptState": "unknown"}});
         };
         let mut result = object(json!({"kind": kind, "status": record.status.as_str()}));
@@ -2249,6 +2386,17 @@ fn apply_runtime_ops(rt: &mut Runtime, ops: Vec<RuntimeOp>, api_key: Option<&str
                 rt.record_user_bash(message);
                 None
             }
+            RuntimeOp::RestoreLeaf(leaf) => {
+                if let Some(session) = rt.session.as_mut() {
+                    match leaf {
+                        Some(id) => {
+                            let _ = session.branch(&id);
+                        }
+                        None => session.reset_leaf(),
+                    }
+                }
+                None
+            }
         };
         if let Some(Err(e)) = written {
             eprintln!("Warning: failed to persist session entry: {e}");
@@ -2303,10 +2451,32 @@ pub async fn run_host_mode(mut args: Args, paths: Paths, cwd: PathBuf) -> Result
     if lifecycle.as_ref().is_some_and(host_lifecycle::Lifecycle::deferred) {
         return Err(fail_start(&mut args, "Existing-thread preparation requires a configured Slack notification target for this session to prove the existing-thread binding.".into()));
     }
-    let selection = match Selection::resolve(&args, &paths, &cwd) {
+    gjc_session::ownership::set_session_owner_surface(gjc_session::ownership::SessionOwnerBaseSurface::SdkHost);
+    gjc_session::ownership::set_session_owner_gjc_version(crate::VERSION);
+    let mut selection = match Selection::resolve(&args, &paths, &cwd) {
         Ok(selection) => selection,
         Err(message) => return Err(fail_start(&mut args, message)),
     };
+    if let Some(session) = selection.session.as_mut()
+        && !session.is_memory()
+    {
+        let ownership = gjc_session::claim_set::resolve_session_ownership(
+            gjc_session::claim_set::SessionOwnershipDecision::Claim {
+                surface: gjc_session::ownership::SessionOwnerBaseSurface::SdkHost.into(),
+                mode: None,
+            },
+        );
+        session.set_ownership(ownership);
+        let sid = session.session_id().to_string();
+        session.claim_set().bind(&sid);
+        if let Err(refusal) = session.claim_set().claim(&sid).await {
+            let msg = match refusal {
+                gjc_session::claim_set::ClaimRefusalError::Held(err) => err.operator_message,
+                gjc_session::claim_set::ClaimRefusalError::Ownership(err) => err.operator_message,
+            };
+            return Err(fail_start(&mut args, msg));
+        }
+    }
     let registry = gjc_session::ModelRegistry::load(&paths)?;
     // 암묵 로컬 provider(ollama·llama.cpp·lm-studio·omlx)를 기다리지 않고 찾는다(원본 `refreshInBackground("online-if-uncached")`,
     // `main.ts:748`·`sdk/session.ts:767`). 브로커가 띄운 호스트는 시작 중에 찾지 않는다(원본 `startOptionalModelRefresh`의 `deferred`).
@@ -2340,18 +2510,32 @@ pub async fn run_host_mode(mut args: Args, paths: Paths, cwd: PathBuf) -> Result
     let mut core = HostCore::open(&mut rt, &args, &paths, &cwd, registry, discovery, None).await?;
     // 확장 `session_start`(원본 `runtime-init`의 호스트 세션: 화면이 없다).
     rt.start_extensions(false).await;
-    // endpoint·색인 등록·`session_ready`가 모두 선 뒤에 준비 표지를 올린다(원본 `writeSessionLifecycleReady`).
+    // endpoint·색인 등록·`session_ready`가 모두 선 뒤에 준비·커밋 표지를 올린다(원본 `writeSessionLifecycleReady` + `publishCommit`).
     if let Some(lifecycle) = &lifecycle {
         lifecycle.publish_ready()?;
+        if let Err(e) = lifecycle.publish_commit() {
+            eprintln!("Warning: lifecycle commit marker publication failed: {e}");
+        }
     }
     // 브로커가 10분 없거나 클라이언트가 오래 없으면 SIGTERM과 같은 정리로 끝낸다(원본 `runSessionHost` 끝의 두 감시).
+    // `#7998` 활성 작업 임대 중에는 대체 브로커 종료를 면제하며, 옵저버 전용 연결은 `attached_clients()`에서 제외한다(`#8161`).
     let watched = core.state.clone();
+    let watched_broker = core.state.clone();
     let agent_dir = paths.agent_dir().to_path_buf();
     let reap = async {
         if lifecycle.is_some() {
             tokio::select! {
-                _ = host_lifecycle::broker_gone(agent_dir) => {}
-                _ = host_lifecycle::clients_gone(|| Some(watched.borrow().conns.len()), || { let st = watched.borrow(); st.active.is_some() || !st.queue.is_empty() }) => {}
+                _ = host_lifecycle::broker_gone_with_work_lease(agent_dir, move || {
+                    let st = watched_broker.borrow();
+                    st.active.is_some() || !st.queue.is_empty() || st.controls.operator.is_running() || st.meta.bash.is_running()
+                }) => {}
+                _ = host_lifecycle::clients_gone(
+                    || Some(watched.borrow().attached_clients()),
+                    || {
+                        let st = watched.borrow();
+                        st.active.is_some() || !st.queue.is_empty() || st.controls.operator.is_running() || st.meta.bash.is_running()
+                    },
+                ) => {}
             }
         } else {
             std::future::pending::<()>().await;
@@ -2401,6 +2585,10 @@ pub async fn run_host_mode(mut args: Args, paths: Paths, cwd: PathBuf) -> Result
     }
     rt.shutdown_extensions().await;
     core.close(&mut rt).await;
+    if let Some(s) = rt.session.as_mut() {
+        s.claim_set().release_all();
+    }
+    gjc_session::ownership::persist_session_ownership_counters(true, crate::VERSION);
     if let Some(lifecycle) = &lifecycle {
         lifecycle.retract_ready();
     }
@@ -2527,6 +2715,9 @@ mod tests {
             flow: Flow::default(),
             meta: Meta::default(),
             master_verify: None,
+            controls: controls::ControlsState::default(),
+            secure_local_authority: None,
+            secure_local_grants: gjc_sdk::secure_local::SecureLocalGrantReplayFence::new(),
         };
         (st, rx)
     }
@@ -2561,7 +2752,9 @@ mod tests {
             ],
             "제어 응답이 실측과 다릅니다(모르는 프레임에는 답하지 않습니다)"
         );
-        assert_eq!(KNOWN_CONTROLS.len(), 60, "원본 레지스트리의 제어 연산은 60개입니다");
+        let control_count = gjc_sdk::protocol::OPERATIONS.iter().filter(|op| op.kind == gjc_sdk::protocol::OperationKind::Control).count();
+        assert_eq!(control_count, 89, "원본 v0.22.5 레지스트리의 제어 연산은 89개입니다(C01..C92, C71/C88/C89 공석)");
+        assert!(is_known_control("session.revise") && is_known_control("provider.endpoint.set"));
     }
 
     #[test]
@@ -2590,6 +2783,7 @@ mod tests {
             held: Vec::new(),
             cancel: Cancel::new(),
             client_cancel: false,
+            preflight_cancelled: false,
             abort_waiters: Vec::new(),
             has_activity: false,
             attached: Vec::new(),
@@ -2703,6 +2897,7 @@ mod tests {
             held: Vec::new(),
             cancel: Cancel::new(),
             client_cancel: false,
+            preflight_cancelled: false,
             abort_waiters: Vec::new(),
             has_activity: false,
             attached: Vec::new(),
@@ -2765,6 +2960,7 @@ mod tests {
             held: Vec::new(),
             cancel: Cancel::new(),
             client_cancel: false,
+            preflight_cancelled: false,
             abort_waiters: Vec::new(),
             has_activity: false,
             attached: Vec::new(),
@@ -2884,6 +3080,7 @@ mod tests {
             held: Vec::new(),
             cancel: Cancel::new(),
             client_cancel: false,
+            preflight_cancelled: false,
             abort_waiters: Vec::new(),
             has_activity: false,
             attached: Vec::new(),
@@ -3147,6 +3344,7 @@ mod tests {
             held: Vec::new(),
             cancel: Cancel::new(),
             client_cancel: false,
+            preflight_cancelled: false,
             abort_waiters: Vec::new(),
             has_activity: false,
             attached: Vec::new(),
@@ -3393,6 +3591,7 @@ mod tests {
             held: Vec::new(),
             cancel: Cancel::new(),
             client_cancel: false,
+            preflight_cancelled: false,
             abort_waiters: Vec::new(),
             has_activity: false,
             attached: Vec::new(),
@@ -3803,6 +4002,281 @@ mod tests {
         assert!(!st.meta.reload && st.conns.is_empty(), "연결이 모두 끊겨야 합니다");
         assert_eq!(st.meta.token, "새토큰");
         assert_eq!(st.ring.frames.len(), 1, "새 링은 session_ready 하나로 시작합니다");
+    }
+
+    #[test]
+    fn wave2_ping_pong_ambiguous_query_and_lone_surrogate_sanitization() {
+        let (mut st, mut rx) = state();
+        assert!(HOST_CAPABILITIES.contains(&"client_ping_pong"));
+        st.on_frame("c1", &frame(r#"{"type":"ping","nonce":"n-42"}"#));
+        assert_eq!(sent(&mut rx), vec![json!({"type": "pong", "nonce": "n-42"})]);
+        st.on_frame("c1", &frame(r#"{"type":"ping","nonce":123}"#));
+        assert_eq!(sent(&mut rx)[0]["error"]["message"], json!("ping nonce must be a string."));
+        // Ambiguous query_request with "operation" field
+        st.on_frame("c1", &frame(r#"{"type":"query_request","id":"q1","query":"Q36","operation":"auth.providers.status"}"#));
+        let ambig = sent(&mut rx);
+        assert_eq!(ambig[0]["error"], json!({"code": "invalid_input", "message": "Ambiguous query routing fields."}));
+        // Lone surrogate escape sanitized on Incoming::Text
+        st.on_incoming(Incoming::Text {
+            conn: "c1".into(),
+            text: r#"{"type":"ping","nonce":"hi\ud800there"}"#.into(),
+        });
+        let pong = sent(&mut rx);
+        assert_eq!(pong[0]["type"], json!("pong"));
+        assert_eq!(pong[0]["nonce"], json!("hi\u{fffd}there"));
+    }
+
+    #[test]
+    fn wave2_secure_local_gate_enforces_hmac_replay_fence_and_no_idempotency_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_agent_dir(tmp.path().join("agent"));
+        let (mut st, mut rx) = state();
+        st.meta.paths = Some(paths.clone());
+        st.meta.token = "tok-sec".into();
+        let authority = gjc_sdk::secure_local::get_secure_local_authority(paths.agent_dir()).unwrap();
+        st.secure_local_authority = Some(authority.clone());
+
+        // runtime.capabilities separates secureLocalOperations (17 ops incl. auth.login) from operations
+        // and gates mcp.* on mcp_manager_bound (matching upstream session-client-controls.ts:70-80)
+        let caps = st.query("q", &frame(r#"{"type":"query_request","id":"q","query":"runtime.capabilities","input":{}}"#));
+        let cap_obj = &caps["page"]["items"][0];
+        let ops: Vec<&str> = cap_obj["operations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!ops.contains(&"auth.login"));
+        assert!(!ops.contains(&"auth.providers.status"));
+        assert!(!ops.contains(&"provider.endpoint.set"));
+        assert!(!ops.contains(&"mcp.snapshot"));
+        assert!(!ops.contains(&"mcp.suspend"));
+        assert!(!ops.contains(&"mcp.resume"));
+        assert!(!ops.contains(&"mcp.reconnect"));
+        let sec_ops: Vec<&str> = cap_obj["secureLocalOperations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(sec_ops.len(), 17);
+        assert!(sec_ops.contains(&"auth.login"));
+        assert!(sec_ops.contains(&"auth.providers.status"));
+        assert!(sec_ops.contains(&"provider.endpoint.set"));
+        // With MCP manager bound, all 4 mcp.* operations appear
+        st.meta.mcp_manager_bound = true;
+        let caps_mcp = st.query("q_mcp", &frame(r#"{"type":"query_request","id":"q_mcp","query":"runtime.capabilities","input":{}}"#));
+        let ops_mcp: Vec<&str> = caps_mcp["page"]["items"][0]["operations"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(ops_mcp.len(), ops.len() + 4);
+        assert!(ops_mcp.contains(&"mcp.snapshot"));
+        assert!(ops_mcp.contains(&"mcp.suspend"));
+        assert!(ops_mcp.contains(&"mcp.resume"));
+        assert!(ops_mcp.contains(&"mcp.reconnect"));
+        st.meta.mcp_manager_bound = false;
+
+        // Unsigned secure-local request is rejected
+        st.on_frame("c1", &frame(r#"{"type":"query_request","id":"q1","connectionId":"c1","query":"auth.providers.status","input":{}}"#));
+        assert_eq!(sent(&mut rx)[0]["error"]["code"], json!("operation_prohibited"));
+
+        // Properly signed query succeeds once, replay is rejected
+        let mut qframe = frame(r#"{"type":"query_request","id":"q2","connectionId":"c1","query":"auth.providers.status","input":{}}"#);
+        let proof = gjc_sdk::secure_local::sign_secure_local_frame(&authority, "tok-sec", &qframe).unwrap();
+        qframe.insert(gjc_sdk::secure_local::SECURE_LOCAL_PROOF_FIELD.into(), json!(proof));
+        st.on_frame("c1", &qframe);
+        let ok_resp = sent(&mut rx);
+        assert_eq!(ok_resp[0]["ok"], json!(true));
+        assert!(ok_resp[0]["result"].as_array().is_some_and(|a| !a.is_empty()));
+        // Replay rejected
+        st.on_frame("c1", &qframe);
+        assert_eq!(sent(&mut rx)[0]["error"]["code"], json!("operation_prohibited"));
+
+        // Signed control_request with idempotencyKey is rejected with invalid_input
+        let mut cframe = frame(r#"{"type":"control_request","id":"c1","connectionId":"c1","operation":"auth.apiKey.store","idempotencyKey":"k1","input":{"provider":"openai","apiKey":"sk-test"}}"#);
+        let proof2 = gjc_sdk::secure_local::sign_secure_local_frame(&authority, "tok-sec", &cframe).unwrap();
+        cframe.insert(gjc_sdk::secure_local::SECURE_LOCAL_PROOF_FIELD.into(), json!(proof2));
+        st.on_frame("c1", &cframe);
+        let idemp_err = sent(&mut rx);
+        assert_eq!(idemp_err[0]["error"], json!({"code": "invalid_input", "message": "Authorization controls do not accept idempotency keys."}));
+    }
+
+    #[test]
+    fn wave2_ask_answer_unchained_and_attached_clients_exclude_observer() {
+        let (mut st, mut rx) = state();
+        st.active = Some(active_of(None, "c1"));
+        // model.set defers behind active turn
+        st.on_frame("c1", &frame(r#"{"type":"control_request","id":"m1","operation":"model.set","input":{"id":"mock/r"}}"#));
+        assert_eq!(st.meta.deferred.len(), 1);
+        // ask.answer bypasses deferred chain (#7757)
+        st.on_frame("c1", &frame(r#"{"type":"control_request","id":"a1","operation":"ask.answer","input":{"id":"missing","answer":"yes"}}"#));
+        assert_eq!(st.meta.deferred.len(), 1);
+        assert_eq!(sent(&mut rx)[0]["error"]["code"], json!("stale_request"));
+
+        // Observer capability excluded from attached_clients (#8161)
+        assert_eq!(st.attached_clients(), 1);
+        st.on_frame("c1", &frame(r#"{"type":"hello","protocolVersion":3,"capabilities":["session_host_observer_v1"]}"#));
+        assert_eq!(st.attached_clients(), 0);
+    }
+
+    #[test]
+    fn wave2_session_close_if_idle_and_live_session_and_revise() {
+        let (mut st, mut rx) = state();
+        st.meta.close_capability = Some("cap-close".into());
+        st.meta.revise_capability = Some("cap-revise".into());
+        // Busy session rejects session.close with ifIdle: true
+        st.active = Some(active_of(None, "c1"));
+        let busy_close = ask(&mut st, &mut rx, "c1", "cl1", "session.close", json!({"__gjcBrokerCloseCapability": "cap-close", "ifIdle": true}));
+        assert_eq!(busy_close["error"]["code"], json!("busy"));
+        assert!(!st.meta.close_requested);
+        st.active = None;
+        let ok_close = ask(&mut st, &mut rx, "c1", "cl2", "session.close", json!({"__gjcBrokerCloseCapability": "cap-close", "ifIdle": true}));
+        assert_eq!(ok_close["result"], json!({"closing": true}));
+        assert!(st.meta.close_requested);
+
+        // live_session refusal on declared live_session control
+        st.controls.held_owner = Some(gjc_sdk::client_controls::SessionHolder { surface: "terminal".into(), pid: 4321 });
+        let held = ask(&mut st, &mut rx, "c1", "ls1", "thinking.set", json!({"level": "high"}));
+        assert_eq!(held["error"]["code"], json!("live_session"));
+        assert_eq!(held["error"]["holder"], json!({"surface": "terminal", "pid": 4321}));
+        st.controls.held_owner = None;
+
+        // session.revise requires revise capability
+        let unauth = ask(&mut st, &mut rx, "c1", "rv0", "session.revise", json!({"sessionId": "s", "entryId": "u1", "action": "select"}));
+        assert_eq!(unauth["error"]["code"], json!("operation_prohibited"));
+        // Seed entries and select branch without regeneration (#7793)
+        {
+            let mut entries = st.meta.entries.lock().unwrap();
+            entries.push(Arc::new(json!({"type": "message", "id": "u1", "parentId": null, "timestamp": "2026-01-01T00:00:00Z", "message": {"role": "user", "content": "hi"}})));
+            entries.push(Arc::new(json!({"type": "message", "id": "a1", "parentId": "u1", "timestamp": "2026-01-01T00:00:01Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}})));
+        }
+        let sel = ask(&mut st, &mut rx, "c1", "rv1", "session.revise", json!({"__gjcBrokerReviseCapability": "cap-revise", "sessionId": "s", "entryId": "u1", "action": "select"}));
+        assert_eq!(sel["result"], json!({"selected": true, "status": "selected", "sessionId": "s", "entryId": "u1", "leafEntryId": "a1"}));
+    }
+
+    #[test]
+    fn wave2_diff_composer_side_activity_and_preferences_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("hello.txt"), "one\n").unwrap();
+        git(dir, &["add", "hello.txt"]);
+        git(dir, &["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("hello.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join(".env"), "API_KEY=supersecretvalue123456\n").unwrap();
+
+        let (mut st, mut rx) = state();
+        st.session_cwd = dir.display().to_string();
+        st.cwd = dir.display().to_string();
+
+        // diff.scopes / diff.summary / diff.file with .env withholding
+        let scopes = query_response(&mut st, "diff.scopes", r#","input":{}"#);
+        assert_eq!(scopes["result"]["scopes"][0]["id"], json!("working-tree"));
+        let summary = query_response(&mut st, "diff.summary", r#","input":{"scope":"working-tree"}"#);
+        let files = summary["result"]["files"].as_array().unwrap();
+        let env_row = files.iter().find(|f| f["path"] == ".env").unwrap();
+        assert_eq!(env_row["withheld"], json!(true));
+        let hello_row = files.iter().find(|f| f["path"] == "hello.txt").unwrap();
+        let hello_ref = hello_row["ref"].as_str().unwrap();
+        let detail = query_response(&mut st, "diff.file", &format!(r#","input":{{"ref":"{hello_ref}"}}"#));
+        assert!(detail["result"]["body"].as_str().unwrap().contains("+two"));
+        assert_eq!(query_response(&mut st, "diff.file", r#","input":{"ref":"stale"}"#)["error"]["code"], json!("stale_ref"));
+
+        // composer.catalog / composer.complete / session.info
+        let cat = query_response(&mut st, "composer.catalog", r#","input":{}"#);
+        assert!(cat["result"]["commands"].as_array().is_some_and(|c| !c.is_empty()));
+        let comp = query_response(&mut st, "composer.complete", r#","input":{"text":"/mo","cursor":3}"#);
+        assert!(comp["result"]["items"].as_array().unwrap().iter().any(|i| i["value"] == "model"));
+        let bad_cur = query_response(&mut st, "composer.complete", r#","input":{"text":"a😀b","cursor":2}"#);
+        assert_eq!(bad_cur["error"]["code"], json!("invalid_input"));
+        let info = query_response(&mut st, "session.info", r#","input":{}"#);
+        assert_eq!(info["result"]["sessionId"], json!("s"));
+        assert_eq!(info["result"]["run"]["state"], json!("idle"));
+
+        // btw.open / btw.read / btw.close
+        let opened = ask(&mut st, &mut rx, "c1", "b1", "btw.open", json!({}));
+        let cid = opened["result"]["id"].as_str().unwrap().to_string();
+        let read_btw = query_response(&mut st, "btw.read", &format!(r#","input":{{"conversationId":"{cid}"}}"#));
+        assert_eq!(read_btw["result"]["id"], json!(cid));
+        let closed = ask(&mut st, &mut rx, "c1", "b2", "btw.close", json!({"conversationId": cid}));
+        assert_eq!(closed["result"], json!({"closed": true}));
+
+        // activity.snapshot + single-use acknowledge CAS + mcp.snapshot
+        let act = query_response(&mut st, "activity.snapshot", r#","input":{}"#);
+        let ack_ref = act["result"]["ref"].as_str().unwrap();
+        assert_eq!(ask(&mut st, &mut rx, "c1", "ac1", "activity.acknowledge", json!({"ref": ack_ref}))["result"], json!({"acknowledged": true}));
+        assert_eq!(ask(&mut st, &mut rx, "c1", "ac2", "activity.acknowledge", json!({"ref": ack_ref}))["error"]["code"], json!("not_found"));
+        assert_eq!(query_response(&mut st, "mcp.snapshot", r#","input":{}"#)["result"]["scope"], json!("factory_manager_may_be_shared"));
+
+        // model.roles.get / model.role.set / config.write secret rejection
+        let roles = query_response(&mut st, "model.roles.get", r#","input":{}"#);
+        assert_eq!(roles["result"]["roles"].as_array().unwrap().len(), 4);
+        let set_role = ask(&mut st, &mut rx, "c1", "mr1", "model.role.set", json!({"role": "planner", "modelId": "mock/r"}));
+        assert_eq!(set_role["result"]["applied"], json!(true));
+        let bad_sec = ask(&mut st, &mut rx, "c1", "cw1", "config.write", json!({"scope": "session", "patch": {"apiKey": "x"}}));
+        assert_eq!(bad_sec["error"]["code"], json!("secret_field_forbidden"));
+        let bad_own = ask(&mut st, &mut rx, "c1", "cw2", "config.write", json!({"scope": "session", "patch": {"session.ownership": "off"}}));
+        assert_eq!(bad_own["error"]["code"], json!("invalid_input"));
+    }
+
+    #[test]
+    fn wave2_secure_local_auth_and_provider_setup_controls_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::with_agent_dir(tmp.path().join("agent"));
+        let (mut st, mut rx) = state();
+        st.meta.paths = Some(paths.clone());
+        st.meta.token = "tok-p".into();
+        let authority = gjc_sdk::secure_local::get_secure_local_authority(paths.agent_dir()).unwrap();
+        st.secure_local_authority = Some(authority.clone());
+
+        let sign_and_send = |st: &mut State, rx: &mut UnboundedReceiver<String>, mut f: Map<String, Value>| -> Value {
+            let proof = gjc_sdk::secure_local::sign_secure_local_frame(&authority, "tok-p", &f).unwrap();
+            f.insert(gjc_sdk::secure_local::SECURE_LOCAL_PROOF_FIELD.into(), json!(proof));
+            st.on_frame("c1", &f);
+            sent(rx).pop().unwrap()
+        };
+
+        // provider.presets.list returns all 18 presets
+        let presets = sign_and_send(
+            &mut st,
+            &mut rx,
+            frame(r#"{"type":"query_request","id":"p1","connectionId":"c1","query":"provider.presets.list","input":{}}"#),
+        );
+        assert_eq!(presets["ok"], json!(true));
+        assert_eq!(presets["result"].as_array().unwrap().len(), 18);
+
+        // provider.endpoint.get & set for ollama (keyless local server)
+        let ep_get = sign_and_send(
+            &mut st,
+            &mut rx,
+            frame(r#"{"type":"query_request","id":"p2","connectionId":"c1","query":"provider.endpoint.get","input":{"provider":"ollama"}}"#),
+        );
+        assert_eq!(ep_get["result"]["provider"], json!("ollama"));
+        assert_eq!(ep_get["result"]["values"]["baseUrl"], json!("http://127.0.0.1:11434"));
+
+        let ep_set = sign_and_send(
+            &mut st,
+            &mut rx,
+            frame(r#"{"type":"control_request","id":"p3","connectionId":"c1","operation":"provider.endpoint.set","input":{"provider":"ollama","values":{"baseUrl":"http://127.0.0.1:11435"}}}"#),
+        );
+        assert_eq!(ep_set["result"]["saved"], json!(true));
+        let ep_after = sign_and_send(
+            &mut st,
+            &mut rx,
+            frame(r#"{"type":"query_request","id":"p4","connectionId":"c1","query":"provider.endpoint.get","input":{"provider":"ollama"}}"#),
+        );
+        assert_eq!(ep_after["result"]["values"]["baseUrl"], json!("http://127.0.0.1:11435"));
+        assert_eq!(ep_after["result"]["keyless"], json!(true));
+
+        // Remote vllm endpoint without key rejected with credential_required
+        let vllm_remote = sign_and_send(
+            &mut st,
+            &mut rx,
+            frame(r#"{"type":"control_request","id":"p5","connectionId":"c1","operation":"provider.endpoint.set","input":{"provider":"vllm","values":{"baseUrl":"https://vllm.example.com/v1"}}}"#),
+        );
+        assert_eq!(vllm_remote["error"]["code"], json!("credential_required"));
+
+        // auth.apiKey.store rejects !command and non-Latin-1 header keys (#8267)
+        let bang = sign_and_send(
+            &mut st,
+            &mut rx,
+            frame(r#"{"type":"control_request","id":"a1","connectionId":"c1","operation":"auth.apiKey.store","input":{"provider":"openai","apiKey":"!echo hi"}}"#),
+        );
+        assert_eq!(bang["error"]["code"], json!("invalid_input"));
+        let non_latin1 = sign_and_send(
+            &mut st,
+            &mut rx,
+            frame(r#"{"type":"control_request","id":"a2","connectionId":"c1","operation":"auth.apiKey.store","input":{"provider":"openai","apiKey":"sk-한글키"}}"#),
+        );
+        assert_eq!(non_latin1["error"]["code"], json!("invalid_key"));
     }
 
 }

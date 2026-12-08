@@ -175,3 +175,62 @@ S3 자원: 최대 RSS 437 MiB 대 9 MiB, CPU user+sys 3.3초 대 0.01초.
 | stdout 닫힘(json) | 0 | 0 | |
 
 13개 사례에서 종료 코드가 같거나 gjcn만 끝까지 마쳤고, 1개(SIGINT)가 다르다. 패닉·멈춤은 없었다. 각 사례는 한 번씩만 돌렸다.
+
+---
+
+## upstream/dev (`0.22.5`, `253a42a859`) 동기화 대조 및 재측정 (2026-12-08)
+
+대상: upstream `Yeachan-Heo/gajae-code` `dev` (`253a42a8593c3b126661ab70f760f98f7d3a91c7`, v0.20.0 대비 +1,472커밋)에서 빌드한 `gjc-dev` (`gjc/0.22.5`, 174 MB) 대 동기화 릴리스 `gjcn` (`gjcn/0.22.5`, 103 MB).
+
+### 1. 신규 `v0.20 -> dev` 대조 탐침 (6/6 통과, 32/32 항목 차이 0)
+
+| 탐침 | 검증 범위 | 결과 |
+|---|---|---|
+| `parity/session_ownership_probe.py` | `owners-missing`, `protocol-newer`, `protocol-unreadable`, `config-mode`, `held-resume-refusal` (`error: session <id8> is open for writing in a gjc -p run ...`) | **5/5** |
+| `parity/edit_no_hashline_probe.py` | `hashline-removed-minimax`, `config-rejects-hashline`, `bash-retention-meta`, `keenable-cli`, `mcp-config-symlink` | **5/5** |
+| `parity/providers_dev_probe.py` | `setup-presets` (18종), `catalog-models` (Fable 5.2 / GPT-6.2 Astra+Sol / Gemini 4 Carbon / Google OAuth 제거), `fable-wire-restrictions`, `stale-credential-pin`, `codex-workspace-accounts` | **5/5** |
+| `parity/agy_acp_probe.py` | `cold-text-turn`, `bridge-tool-yield` (Inverted MCP Tool-Yield ACP Bridge), `agent-mode` | **3/3** |
+| `parity/sdk_dev_controls_probe.py` | `ownerSessionClose: 1`, `session.revise`, `body`→`invalid_input`, `client_ping_pong`+`pong`, Q18 108/108 non-MCP + 17/17 `secureLocalOperations` (`auth.login`, `btw.open`, `session.close ifIdle`) | **12/12** |
+| `parity/compaction_dev_probe.py` | `legacy-thinking-scrub` (#8253), `gemini-header-runaway` (#7926) | **2/2** |
+
+### 2. 기존 대조 회귀 스위트 (Before v0.20 → After 0.22.5 개선)
+
+- `setup`: **18/18** *(Before 12/18)* | `edit_mode`: **23/23 (차이 0)** *(Before 실패)* | `read_summary`: **47/47 (차이 0)** *(Before 33/47 차이)* | `file_mention`: **11/11 (기존 HOME, 차이 0)** *(Before 9 차이)* | `tool_details`: **144/145 (details 0, isError 0, webp-vs-jpeg 1)** *(Before 53/145 차이)* | `web_search_cli`: **21/21** *(Before 20/21)* | `print_json`: **13/14 장면 차이 0** *(Before 48 차이)*.
+- 기존 완전 일치 유지: `broker` (예기치 않은 차이 0), `notify_cli` 27/27, `subcmd_config_session` 0, `migrate` 15/15, `compaction_tiny` · `compaction_handoff`, `import_session`, `list_models` 107/107, `local_provider` 44/44, `anthropic_replay` 7/7, `codex_error` 13/13, `reasoning_summary` 9/9, `cost` 20/20, `responses_tools_wire` 13/13, `service_tier_wire` 18/18, `remote_compaction` 24/24, `bash_budget` 0, `todo` 24/24, `malformed_breaker` 4/4, `mode_disposition`.
+- Rust 워크스페이스 단위·통합 테스트: **3,472+ 통과** (v0.20 기준선 3,091 대비 +381, 회귀 0; 남은 10건은 기존 호스트/픽스처 제약: `sqlite3` CLI 부재 2, `/root/tmp/` 3, gitignore 픽스처 5).
+- 비차단 환경 참고 2건: (1) `di_ask`에서 릴리스 `gjcn`이 `bash` 쓰기를 ~10ms 만에 끝내 `250ms` `SETTLE` 타이머 이전에 완료되어 `applied_revision`이 1 대 2로 갈림(스키마·줄 수 1139·ask 거절은 100% 일치); (2) 존재하지 않는 `HOME`에서는 `gjc-dev`가 Bun 부트스트랩 중 `$HOME/.gjc/natives`를 먼저 만드는 반면 `gjcn`은 네이티브 추출을 하지 않음(기존 `HOME`에서 `file_mention` 11/11 일치).
+
+### 3. 헤드리스 재측정 (`appclone/bench/{before,after}-dev-{orig,gjcn}.json`, 유휴 호스트, 7회 중앙값)
+
+| 시나리오 | 항목 | `gjc-dev` 0.22.5 | `gjcn` v0.20 (Before) | **`gjcn` 0.22.5 (After)** | **`gjc-dev ÷ gjcn`** |
+|---|---|---:|---:|---:|---:|
+| **S1 단일 응답** | 벽시계 | 7,224.8 ms | 614.1 ms | **606.9 ms** | **11.9×** |
+| | 시작→첫 요청 | 6,406.2 ms | 571.6 ms | **563.2 ms** | **11.4×** |
+| | 첫 요청 바이트 | 51,521 B | 54,517 B | **51,501 B** | *#8103 일치 복원* |
+| **S2 도구 1회** | 벽시계 | 7,676.5 ms | 625.4 ms | **635.1 ms** | **12.1×** |
+| | 도구 왕복 | 246.7 ms | 6.8 ms | **7.0 ms** | **35.2×** |
+| **S3 도구 8회** | 벽시계 | 7,726.7 ms | 732.3 ms | **752.1 ms** | **10.3×** |
+| | 도구 왕복 | 84.3 ms | 6.4 ms | **6.0 ms** | **14.1×** |
+| | 최대 RSS | 580.8 MB | 72.8 MB | **76.1 MB** | **7.6×** |
+| | 총 CPU | 6.99 s | 0.41 s | **0.90 s** | **7.8×** |
+| **S4 도구 8회·2만 줄** | 벽시계 | 8,127.3 ms | 785.4 ms | **754.9 ms** | **10.8×** |
+| | 도구 왕복 | 145.4 ms | 11.4 ms | **9.8 ms** | **14.8×** |
+
+### 4. TUI 재측정 (`appclone/bench/tui/{before,after}-dev/`, 유휴 호스트, 3회 중앙값, 미표시 델타 0)
+
+| 시나리오 | 항목 | `gjc-dev` 0.22.5 | `gjcn` v0.20 (Before) | **`gjcn` 0.22.5 (After)** | **`gjc-dev ÷ gjcn`** |
+|---|---|---:|---:|---:|---:|
+| **`20ps-x200`** | 첫 프레임 / Δ→표시 p95 | 4,280.3 / 158.7 ms | 453.4 / 90.2 ms | **269.6 / 70.5 ms** | **15.9× / 2.3×** |
+| | CPU (1코어) / RSS | 49% / 467 MB | 24% / 95 MB | **18% / 96 MB** | **2.7× / 4.9×** |
+| **`50ps-x400`** | 첫 프레임 / Δ→표시 p95 | 5,185.5 / 320.3 ms | 541.2 / 90.2 ms | **278.0 / 75.1 ms** | **18.7× / 4.3×** |
+| | CPU / RSS | 67% / 477 MB | 25% / 92 MB | **20% / 99 MB** | **3.4× / 4.8×** |
+| **`500ps-x2000`** | 첫 프레임 / Δ→표시 p95 | 4,667.2 / 603.2 ms | 585.2 / 105.6 ms | **219.6 / 81.5 ms** | **21.3× / 7.4×** |
+| | CPU / RSS | 149% / 536 MB | 49% / 91 MB | **36% / 96 MB** | **4.1× / 5.6×** |
+| **`1000ps-x6000`** | 첫 프레임 / 스트림 키 p95 | 7,087.6 / 1,237.0 ms (4 miss) | 330.6 / 40.3 ms (0) | **291.6 / 21.8 ms (0 miss)** | **24.3× / 56.7×** |
+| | Δ→표시 p95 / 최대 공백 | 3,794.7 / 3,113.9 ms | 100.2 / 99 ms | **82.8 / 50.5 ms** | **45.8× / 61.7×** |
+| | FPS / CPU / RSS | 6.3 / 183% / 910 MB | 53.3 / 68% / 91 MB | **42.7 / 54% / 94 MB** | **6.8× / 3.4× / 9.7×** |
+| **`500ps-x2000-sdk2`** | 첫 프레임 / Δ→표시 p95 | 4,723.0 / 966.0 ms | 361.3 / 106.5 ms | **249.3 / 80.7 ms** | **18.9× / 12.0×** |
+| | 스트림 키 p95 / CPU / RSS | 33.5 ms / 161% / 561 MB | — / 70% / 92 MB | **10.8 ms / 42% / 101 MB** | **3.1× / 3.8× / 5.6×** |
+| **`1000ps-x6000-sdk2`** | 첫 프레임 / 스트림 키 p95 | 4,645.3 / 987.4 ms (8 miss) | 288.6 / 29.6 ms (0) | **258.6 / 17.6 ms (0 miss)** | **18.0× / 56.1×** |
+| | Δ→표시 p95 / 최대 공백 | 7,435.1 / 6,025.4 ms | 302.9 / 91 ms | **83.7 / 50.5 ms** | **88.8× / 119.3×** |
+| | FPS / CPU / RSS | 1.3 / 236% / 1,348 MB | 55.0 / 145% / 106 MB | **42.0 / 113% / 108 MB** | **32.3× / 2.1× / 12.5×** |

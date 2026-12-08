@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::discovery::{BrokerDiscovery, read_discovery};
+use crate::lock_refusal::{BrokerLockRefusalCode, BrokerLockRefusedError};
 use crate::{hex, now_ms};
 
 /// 잠금 안의 소유자 기록 파일 이름(원본 `BROKER_LOCK_RECORD`).
@@ -287,52 +288,89 @@ fn wait_for_discovery(agent_dir: &Path, ttl_ms: u64) -> Result<Option<BrokerDisc
     read_discovery(agent_dir, ttl_ms)
 }
 
-/// 다른 소유자 때문에 기동을 거절할 때 쓰는 오류 문구(원본 4390-4411).
-fn refusal_message(current: &LockSnapshot, host_id: &str) -> String {
-    match current.owner_host_id.as_deref() {
-        None => format!(
-            "Broker lock owner is host-unqualified (pid {}); refusing automatic recovery because its host cannot be verified. Stop every broker using this agent directory on all hosts and follow https://github.com/Yeachan-Heo/gajae-code/blob/dev/docs/sdk.md#recovering-legacy-broker-locks",
-            current.pid
-        ),
-        Some(other) if other != host_id => format!("Broker lock owner is attributed to a different host (pid {}); refusing automatic recovery because its liveness cannot be verified from this host.", current.pid),
-        Some(_) => format!("Broker lock is held by a live owner (pid {})", current.pid),
+/// 소유 잠금 획득 실패 사유: 잠금 거절(`BrokerLockRefusedError`)과 일반 오류를 구분한다.
+#[derive(Clone, Debug)]
+pub enum AcquireError {
+    LockRefused(BrokerLockRefusedError),
+    Other(String),
+}
+
+impl AcquireError {
+    pub fn message(&self) -> &str {
+        match self {
+            AcquireError::LockRefused(e) => &e.message,
+            AcquireError::Other(m) => m,
+        }
     }
 }
 
-/// 원본 `start()`의 잠금 획득 루프(4352-4414). 잠금을 얻거나, 살아 있는 소유자에게 양보하거나, 거절 오류를 낸다.
-pub fn acquire_ownership(agent_dir: &Path, owner_id: &str, ttl_ms: u64) -> Result<Acquired, String> {
+/// 다른 소유자 때문에 기동을 거절할 때 쓰는 구조화 거절 오류(원본 4390-4411 + `lock-refusal.ts`).
+fn refusal_error(lock: &Path, current: &LockSnapshot, host_id: &str) -> BrokerLockRefusedError {
+    let (code, message) = match current.owner_host_id.as_deref() {
+        None => (
+            BrokerLockRefusalCode::HostUnqualified,
+            format!(
+                "Broker lock owner is host-unqualified (pid {}); refusing automatic recovery because its host cannot be verified. Stop every broker using this agent directory on all hosts and follow https://github.com/Yeachan-Heo/gajae-code/blob/dev/docs/sdk.md#recovering-legacy-broker-locks",
+                current.pid
+            ),
+        ),
+        Some(other) if other != host_id => (
+            BrokerLockRefusalCode::ForeignHost,
+            format!("Broker lock owner is attributed to a different host (pid {}); refusing automatic recovery because its liveness cannot be verified from this host.", current.pid),
+        ),
+        Some(_) => (
+            BrokerLockRefusalCode::LiveOwner,
+            format!("Broker lock is held by a live owner (pid {})", current.pid),
+        ),
+    };
+    BrokerLockRefusedError {
+        message,
+        lock_path: lock.display().to_string(),
+        code,
+        owner_pid: current.pid,
+    }
+}
+
+/// 원본 `start()`의 잠금 획득 루프(4352-4414): 잠금 거절 시 구조화된 [`BrokerLockRefusedError`]를 돌려준다.
+pub fn acquire_ownership_detailed(agent_dir: &Path, owner_id: &str, ttl_ms: u64) -> Result<Acquired, AcquireError> {
     let lock = lock_path(agent_dir);
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(lock.parent().ok_or("broker lock has no parent")?).map_err(|e| e.to_string())?;
+    let parent = lock.parent().ok_or_else(|| AcquireError::Other("broker lock has no parent".into()))?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| AcquireError::Other(e.to_string()))?;
     loop {
-        match with_reclaim_guard(agent_dir, || create_lock_inside_guard(agent_dir, &lock, owner_id))? {
+        match with_reclaim_guard(agent_dir, || create_lock_inside_guard(agent_dir, &lock, owner_id)).map_err(AcquireError::Other)? {
             Ok(owned) => return Ok(Acquired::Owned(owned)),
             Err(CreateError::Exists) => {}
-            Err(CreateError::Other(e)) => return Err(e),
+            Err(CreateError::Other(e)) => return Err(AcquireError::Other(e)),
         }
-        if let Some(live) = read_discovery(agent_dir, ttl_ms)? {
+        if let Some(live) = read_discovery(agent_dir, ttl_ms).map_err(AcquireError::Other)? {
             crate::log_info(&format!("sdk broker: lock contention, yielding to the live broker owner (ownerId={}, pid={}); this process exits without owning discovery", live.owner_id, live.pid));
             return Ok(Acquired::Yielded(live));
         }
-        let Some(snapshot) = read_lock(&lock)? else { continue };
-        let host = broker_lock_host_identity(agent_dir)?;
+        let Some(snapshot) = read_lock(&lock).map_err(AcquireError::Other)? else { continue };
+        let host = broker_lock_host_identity(agent_dir).map_err(AcquireError::Other)?;
         if owner_alive(&snapshot, Some(&host.owner_host_id)) {
-            if let Some(starting) = wait_for_discovery(agent_dir, ttl_ms)? {
+            if let Some(starting) = wait_for_discovery(agent_dir, ttl_ms).map_err(AcquireError::Other)? {
                 crate::log_info(&format!("sdk broker: lock contention, yielding to the broker that just started (ownerId={}, pid={}); this process exits without owning discovery", starting.owner_id, starting.pid));
                 return Ok(Acquired::Yielded(starting));
             }
-            match read_lock(&lock)? {
+            match read_lock(&lock).map_err(AcquireError::Other)? {
                 Some(current) if current.identity == snapshot.identity && owner_alive(&current, Some(&host.owner_host_id)) => {
-                    let message = refusal_message(&current, &host.owner_host_id);
+                    let err = refusal_error(&lock, &current, &host.owner_host_id);
                     crate::log_warn(&format!("sdk broker: lock contention, refusing to start because {} is held by pid {}", lock.display(), current.pid));
-                    return Err(message);
+                    return Err(AcquireError::LockRefused(err));
                 }
                 _ => continue,
             }
         }
-        if let Some(owned) = reclaim_stale_lock(agent_dir, &lock, owner_id, &snapshot)? {
+        if let Some(owned) = reclaim_stale_lock(agent_dir, &lock, owner_id, &snapshot).map_err(AcquireError::Other)? {
             return Ok(Acquired::Owned(owned));
         }
     }
+}
+
+/// 원본 `start()`의 잠금 획득 루프(문자열 오류 래퍼).
+pub fn acquire_ownership(agent_dir: &Path, owner_id: &str, ttl_ms: u64) -> Result<Acquired, String> {
+    acquire_ownership_detailed(agent_dir, owner_id, ttl_ms).map_err(|e| e.message().to_string())
 }
 
 /// 원본 `#hasCanonicalLockOwnership`: 내 잠금이 그대로 내 것인가.

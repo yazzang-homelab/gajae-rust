@@ -6,9 +6,10 @@
 
 use crate::catalog::ListedModel;
 use fancy_regex::Regex;
+use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// canonical 표의 한 줄(`list-models.ts`의 `CanonicalRow`).
 #[derive(Debug, Clone, PartialEq)]
@@ -438,18 +439,130 @@ fn preferred_fallback(model_id: &str, candidates: &[String]) -> Option<String> {
     select_best(&clean)
 }
 
+fn normalize_selector_key(selector: &str) -> String {
+    selector.trim().to_lowercase()
+}
+
+/// 컴파일된 모델 동등성(`models.yml` `equivalence`) 설정과 `(provider, id)` 해상도 캐시.
+///
+/// 원본 `#7709`(b4029cb80e): 카탈로그를 다시 만들 때마다 새 모델 객체가 들어오므로 객체 정체성이 아닌
+/// `(provider, id)`로 결과를 기억해 재빌드마다 정규화 계산을 반복하지 않는다.
+/// 원본 `#7972`(54a635d0ad): 같은 내용의 `models.yml`을 다시 읽을 때 직전 컴파일 인스턴스(`Arc`)를
+/// 그대로 돌려줘 해상도 캐시를 유지한다.
+type ResolutionCache = HashMap<String, HashMap<String, (String, u8)>>;
+type LastCompiledEquivalence = Mutex<Option<(String, Arc<CompiledEquivalenceConfig>)>>;
+
+#[derive(Debug)]
+pub struct CompiledEquivalenceConfig {
+    overrides: HashMap<String, String>,
+    exclude: HashSet<String>,
+    resolution_cache: Mutex<ResolutionCache>,
+}
+
+impl CompiledEquivalenceConfig {
+    fn empty() -> Self {
+        Self { overrides: HashMap::new(), exclude: HashSet::new(), resolution_cache: Mutex::new(HashMap::new()) }
+    }
+
+    /// `(provider, model_id)`의 `(canonical_id, source_rank)`를 푼다.
+    /// source_rank: `0` = override, `1` = bundled, `2` = heuristic, `3` = fallback.
+    pub fn resolve(&self, provider: &str, model_id: &str) -> (String, u8) {
+        if let Some(hit) = self
+            .resolution_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(provider)
+            .and_then(|by_id| by_id.get(model_id))
+        {
+            return hit.clone();
+        }
+        let resolved = self.resolve_uncached(provider, model_id);
+        let mut cache = self.resolution_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .entry(provider.to_string())
+            .or_default()
+            .insert(model_id.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn resolve_uncached(&self, provider: &str, model_id: &str) -> (String, u8) {
+        let normalized_selector = normalize_selector_key(&format!("{provider}/{model_id}"));
+        if let Some(target) = self.overrides.get(&normalized_selector) {
+            return (target.clone(), 0);
+        }
+        if self.exclude.contains(&normalized_selector) {
+            return (model_id.to_string(), 3);
+        }
+        let (official, official_list) = official_ids();
+        resolve_canonical_id(model_id, official, official_list)
+    }
+
+    #[cfg(test)]
+    fn cache_entry_count(&self) -> usize {
+        self.resolution_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(HashMap::len)
+            .sum()
+    }
+}
+
+fn empty_compiled_equivalence() -> Arc<CompiledEquivalenceConfig> {
+    static EMPTY: OnceLock<Arc<CompiledEquivalenceConfig>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(CompiledEquivalenceConfig::empty())).clone()
+}
+
+/// 원본 `compileEquivalenceConfig`(#7972): 비어 있으면 공유 빈 인스턴스, 비어 있지 않으면 정규화 내용 키가
+/// 직전과 같을 때 같은 `Arc<CompiledEquivalenceConfig>`를 재사용해 `(provider, id)` 해상도 캐시를 유지한다.
+pub fn compile_equivalence_config(raw: Option<&Value>) -> Arc<CompiledEquivalenceConfig> {
+    let mut ordered_overrides: BTreeMap<String, String> = BTreeMap::new();
+    let mut ordered_exclude: BTreeSet<String> = BTreeSet::new();
+    if let Some(obj) = raw.and_then(Value::as_object) {
+        if let Some(ov) = obj.get("overrides").and_then(Value::as_object) {
+            for (selector, target) in ov {
+                let norm_sel = normalize_selector_key(selector);
+                let norm_target = target.as_str().map(str::trim).unwrap_or("");
+                if !norm_sel.is_empty() && !norm_target.is_empty() {
+                    ordered_overrides.insert(norm_sel, norm_target.to_string());
+                }
+            }
+        }
+        if let Some(ex) = obj.get("exclude").and_then(Value::as_array) {
+            for item in ex {
+                if let Some(sel) = item.as_str() {
+                    let norm = normalize_selector_key(sel);
+                    if !norm.is_empty() {
+                        ordered_exclude.insert(norm);
+                    }
+                }
+            }
+        }
+    }
+    if ordered_overrides.is_empty() && ordered_exclude.is_empty() {
+        return empty_compiled_equivalence();
+    }
+    let key = serde_json::to_string(&(&ordered_overrides, &ordered_exclude)).unwrap_or_default();
+    static LAST: OnceLock<LastCompiledEquivalence> = OnceLock::new();
+    let mut guard = LAST.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((last_key, compiled)) = guard.as_ref()
+        && *last_key == key
+    {
+        return compiled.clone();
+    }
+    let compiled = Arc::new(CompiledEquivalenceConfig {
+        overrides: ordered_overrides.into_iter().collect(),
+        exclude: ordered_exclude.into_iter().collect(),
+        resolution_cache: Mutex::new(HashMap::new()),
+    });
+    *guard = Some((key, compiled.clone()));
+    compiled
+}
+
 /// 번들 기준 데이터([`official_ids`])로 푼 [`resolve_canonical_id`]를 id별로 기억한다. 기준 데이터가 바뀌지 않으므로 결과도 바뀌지 않는다.
 /// 번들 카탈로그 전체(수천 개)를 한 번에 푸는 `canonical_labels`가 `/model`을 열 때마다 다시 돌지 않게 한다.
 pub(crate) fn canonical_id_of(model_id: &str) -> (String, u8) {
-    static MEMO: OnceLock<std::sync::Mutex<HashMap<String, (String, u8)>>> = OnceLock::new();
-    let memo = MEMO.get_or_init(Default::default);
-    if let Some(hit) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(model_id) {
-        return hit.clone();
-    }
-    let (official, official_list) = official_ids();
-    let resolved = resolve_canonical_id(model_id, official, official_list);
-    memo.lock().unwrap_or_else(|e| e.into_inner()).insert(model_id.to_string(), resolved.clone());
-    resolved
+    empty_compiled_equivalence().resolve("", model_id)
 }
 
 /// 원본 `resolveCanonicalIdForModel`: (canonical id, 출처 순위 1=bundled 2=heuristic 3=fallback).
@@ -531,9 +644,15 @@ struct Variant<'a> {
 /// 원본 `buildCanonicalModelIndex(this.#models)`의 레코드 id: 레지스트리 전체 목록(가용 여부와 무관)에서 그 정규 키를 처음 가진
 /// 모델의 정규 id다. 소문자 정규 키 → 표시 id. `all`은 레지스트리 전체 차례(`ModelRegistry::host_listing`).
 pub fn canonical_labels(all: &[ListedModel]) -> HashMap<String, String> {
+    canonical_labels_with_equivalence(all, None)
+}
+
+/// 동등성(`models.yml` `equivalence`) 설정을 적용한 [`canonical_labels`].
+pub fn canonical_labels_with_equivalence(all: &[ListedModel], equivalence: Option<&Value>) -> HashMap<String, String> {
+    let compiled = compile_equivalence_config(equivalence);
     let mut labels = HashMap::new();
     for m in all {
-        let (canonical, _) = canonical_id_of(&m.id);
+        let (canonical, _) = compiled.resolve(&m.provider, &m.id);
         labels.entry(canonical.trim().to_lowercase()).or_insert(canonical);
     }
     labels
@@ -545,10 +664,22 @@ pub fn canonical_labels(all: &[ListedModel]) -> HashMap<String, String> {
 /// `catalog_order`는 선택자(`provider/id`) → 레지스트리 전체 목록의 첫 자리(원본 `#catalogModelOrder`, 후보 순서가 아니다). 모르면 `usize::MAX`.
 /// `labels`는 [`canonical_labels`]의 결과(표의 canonical 열). 없는 키는 그 후보의 정규 id를 쓴다.
 pub fn canonical_rows(models: &[&ListedModel], provider_rank: &dyn Fn(&str) -> usize, catalog_order: &dyn Fn(&str) -> usize, labels: &HashMap<String, String>) -> Vec<CanonicalRow> {
+    canonical_rows_with_equivalence(models, provider_rank, catalog_order, labels, None)
+}
+
+/// 동등성(`models.yml` `equivalence`) 설정을 적용한 [`canonical_rows`].
+pub fn canonical_rows_with_equivalence(
+    models: &[&ListedModel],
+    provider_rank: &dyn Fn(&str) -> usize,
+    catalog_order: &dyn Fn(&str) -> usize,
+    labels: &HashMap<String, String>,
+    equivalence: Option<&Value>,
+) -> Vec<CanonicalRow> {
+    let compiled = compile_equivalence_config(equivalence);
     let mut index: Vec<(String, Vec<Variant>)> = Vec::new();
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for model in models {
-        let (canonical, source) = canonical_id_of(&model.id);
+        let (canonical, source) = compiled.resolve(&model.provider, &model.id);
         let selector = format!("{}/{}", model.provider, model.id);
         let order = catalog_order(&selector);
         let key = canonical.trim().to_lowercase();
@@ -621,5 +752,32 @@ mod tests {
     fn 표는_canonical_id로_정렬된다() {
         let rows = rows_for("anthropic");
         assert!(rows.windows(2).all(|w| locale_compare(&w[0].canonical, &w[1].canonical) != Ordering::Greater));
+    }
+
+    #[test]
+    fn 동일_동등성_설정은_재로드에도_컴파일_인스턴스와_캐시를_재사용한다() {
+        let cfg1 = serde_json::json!({
+            "overrides": {"anthropic/claude-haiku-4-5": "custom-haiku"},
+            "exclude": ["openai/gpt-6.2-sol"]
+        });
+        let cfg2 = serde_json::json!({
+            "overrides": {"ANTHROPIC/CLAUDE-HAIKU-4-5": " custom-haiku "},
+            "exclude": ["OPENAI/GPT-6.2-SOL"]
+        });
+        let c1 = compile_equivalence_config(Some(&cfg1));
+        assert_eq!(c1.resolve("anthropic", "claude-haiku-4-5"), ("custom-haiku".to_string(), 0));
+        assert_eq!(c1.resolve("openai", "gpt-6.2-sol"), ("gpt-6.2-sol".to_string(), 3));
+        assert_eq!(c1.cache_entry_count(), 2);
+
+        let c2 = compile_equivalence_config(Some(&cfg2));
+        assert!(Arc::ptr_eq(&c1, &c2), "같은 내용의 재로드 설정은 같은 컴파일 객체를 재사용해야 한다");
+        assert_eq!(c2.cache_entry_count(), 2, "해상도 캐시가 유지되어야 한다");
+
+        let cfg3 = serde_json::json!({
+            "overrides": {"anthropic/claude-haiku-4-5": "other-haiku"}
+        });
+        let c3 = compile_equivalence_config(Some(&cfg3));
+        assert!(!Arc::ptr_eq(&c1, &c3));
+        assert_eq!(c3.resolve("anthropic", "claude-haiku-4-5"), ("other-haiku".to_string(), 0));
     }
 }

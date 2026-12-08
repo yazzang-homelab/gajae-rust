@@ -3,9 +3,18 @@
 //!
 //! 도구 인자·결과·경로는 싣지 않는다. 공개 칸은 닫힌 어휘의 도구 이름, 단계, 시각뿐이다.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+
+/// JS `Number.MAX_SAFE_INTEGER` (`2^53 - 1`, 원본 `session-state-sidecar.ts` 시퀀스·경과 상한).
+pub const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+
+fn next_seq(previous: u64) -> u64 {
+    if previous < MAX_SAFE_INTEGER { previous + 1 } else { previous }
+}
 
 /// 공개 표시에 허용하는 도구 이름: `custom`과 내장 도구 설명자 이름(원본 `TOOL_CATALOG` 키).
 const LABELS: [&str; 42] = [
@@ -95,15 +104,29 @@ fn valid_in_flight(value: &Value) -> Option<InFlight> {
     if !exact_keys(object, &["digest", "tool", "started_at"]) {
         return None;
     }
-    let digest = object["digest"].as_str()?;
-    let tool = object["tool"].as_str()?;
-    let started_at = object["started_at"].as_str()?;
+    let digest = object.get("digest").and_then(Value::as_str)?;
+    let tool = object.get("tool").and_then(Value::as_str)?;
+    let started_at = object.get("started_at").and_then(Value::as_str)?;
     let hex = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     (hex && is_safe_label(tool) && is_canonical_iso(started_at)).then(|| InFlight { digest: digest.into(), tool: tool.into(), started_at: started_at.into() })
 }
 
 fn valid_public_tool(value: &Value) -> bool {
-    value.as_object().is_some_and(|o| exact_keys(o, &["tool", "started_at"]) && o["tool"].as_str().is_some_and(is_safe_label) && o["started_at"].as_str().is_some_and(is_canonical_iso))
+    value.as_object().is_some_and(|o| {
+        exact_keys(o, &["tool", "started_at"])
+            && o.get("tool").and_then(Value::as_str).is_some_and(is_safe_label)
+            && o.get("started_at").and_then(Value::as_str).is_some_and(is_canonical_iso)
+    })
+}
+
+fn projected_active_tools(in_flight: &[InFlight]) -> Vec<Value> {
+    let tail = in_flight.len().saturating_sub(MAX_ACTIVE);
+    in_flight
+        .get(tail..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|e| json!({"tool": e.tool, "started_at": e.started_at}))
+        .collect()
 }
 
 /// 디스크에서 읽은 스냅숏을 다시 검증한다. 없음과 망가짐은 다르다: 없으면 1번부터 새로 심고, 망가졌으면 낮은 번호로 덮지 않는다.
@@ -113,43 +136,90 @@ pub fn classify(value: Option<&Value>) -> Readout {
     if !exact_keys(object, &["seq", "last_activity_at", "tool", "phase", "outcome", "elapsed_ms", "active_tool_count", "active_tools", "in_flight"]) {
         return Readout::Malformed;
     }
-    let Some(seq) = object["seq"].as_u64().filter(|s| (1..=(1u64 << 53)).contains(s)) else { return Readout::Malformed };
-    let (Some(at), Some(tool)) = (object["last_activity_at"].as_str().filter(|t| is_canonical_iso(t)), object["tool"].as_str().filter(|t| is_safe_label(t))) else { return Readout::Malformed };
-    let started = match object["phase"].as_str() {
+    let Some(seq) = object.get("seq").and_then(Value::as_u64).filter(|s| (1..=MAX_SAFE_INTEGER).contains(s)) else {
+        return Readout::Malformed;
+    };
+    let (Some(at), Some(tool)) = (
+        object.get("last_activity_at").and_then(Value::as_str).filter(|t| is_canonical_iso(t)),
+        object.get("tool").and_then(Value::as_str).filter(|t| is_safe_label(t)),
+    ) else {
+        return Readout::Malformed;
+    };
+    let started = match object.get("phase").and_then(Value::as_str) {
         Some("started") => true,
         Some("finished") => false,
         _ => return Readout::Malformed,
     };
-    let outcome = object["outcome"].as_str();
-    let elapsed = &object["elapsed_ms"];
+    let Some(outcome_val) = object.get("outcome") else { return Readout::Malformed };
+    let Some(elapsed) = object.get("elapsed_ms") else { return Readout::Malformed };
+    let outcome = outcome_val.as_str();
     if started {
-        if !object["outcome"].is_null() || !elapsed.is_null() {
+        if !outcome_val.is_null() || !elapsed.is_null() {
             return Readout::Malformed;
         }
     } else {
         if !matches!(outcome, Some("success" | "failure" | "cancelled")) {
             return Readout::Malformed;
         }
-        if !elapsed.is_null() && (outcome == Some("cancelled") || elapsed.as_u64().is_none()) {
+        if !elapsed.is_null() && (outcome == Some("cancelled") || !elapsed.as_u64().is_some_and(|ms| ms <= MAX_SAFE_INTEGER)) {
             return Readout::Malformed;
         }
     }
-    let Some(rows) = object["in_flight"].as_array() else { return Readout::Malformed };
+    let Some(rows) = object.get("in_flight").and_then(Value::as_array) else { return Readout::Malformed };
     let in_flight: Vec<InFlight> = rows.iter().filter_map(valid_in_flight).collect();
     if in_flight.len() != rows.len() {
         return Readout::Malformed;
     }
-    if !object["active_tools"].as_array().is_some_and(|rows| rows.iter().all(valid_public_tool)) {
+    let mut seen_digests = HashSet::with_capacity(in_flight.len());
+    if !in_flight.iter().all(|entry| seen_digests.insert(entry.digest.as_str())) {
+        return Readout::Malformed;
+    }
+    if outcome == Some("cancelled") && !in_flight.is_empty() {
+        return Readout::Malformed;
+    }
+    let Some(active_rows) = object.get("active_tools").and_then(Value::as_array) else { return Readout::Malformed };
+    if !active_rows.iter().all(valid_public_tool) {
+        return Readout::Malformed;
+    }
+    if object.get("active_tool_count").and_then(Value::as_u64) != Some(in_flight.len() as u64) {
+        return Readout::Malformed;
+    }
+    let expected_active = projected_active_tools(&in_flight);
+    if active_rows != &expected_active {
         return Readout::Malformed;
     }
     Readout::Valid(Activity { seq, last_activity_at: at.into(), tool: tool.into(), started, outcome: outcome.map(str::to_string), elapsed_ms: elapsed.as_u64(), in_flight })
 }
 
+/// 원본 `publicRuntimeToolActivity` + `activityMatchesLifecycle`:
+/// 비공개 `in_flight` 상관 다이제스트를 떼어내고, 생애 주기 상태와 모순되는 스냅숏은 공개하지 않는다.
+#[allow(dead_code)]
+pub fn public_activity(value: Option<&Value>, lifecycle_state: Option<&str>) -> Option<Value> {
+    let Readout::Valid(activity) = classify(value) else { return None };
+    let matches_lifecycle = if matches!(lifecycle_state, Some("completed" | "errored")) {
+        !activity.started && activity.in_flight.is_empty()
+    } else {
+        activity.outcome.as_deref() != Some("cancelled")
+    };
+    if !matches_lifecycle {
+        return None;
+    }
+    Some(json!({
+        "seq": activity.seq,
+        "last_activity_at": activity.last_activity_at,
+        "tool": activity.tool,
+        "phase": if activity.started { "started" } else { "finished" },
+        "outcome": activity.outcome,
+        "elapsed_ms": activity.elapsed_ms,
+        "active_tool_count": activity.in_flight.len(),
+        "active_tools": projected_active_tools(&activity.in_flight),
+    }))
+}
+
 impl Activity {
     /// 파일에 적는 모양. 공개 칸(`active_tool_count`·`active_tools`)은 진행 중 표에서 매번 다시 만든다.
     pub fn to_value(&self) -> Value {
-        let tail = self.in_flight.len().saturating_sub(MAX_ACTIVE);
-        let active: Vec<Value> = self.in_flight[tail..].iter().map(|e| json!({"tool": e.tool, "started_at": e.started_at})).collect();
+        let active = projected_active_tools(&self.in_flight);
         let in_flight: Vec<Value> = self.in_flight.iter().map(|e| json!({"digest": e.digest, "tool": e.tool, "started_at": e.started_at})).collect();
         json!({
             "seq": self.seq,
@@ -192,11 +262,11 @@ pub fn next(previous: Option<&Activity>, obs: &Observation) -> Activity {
         Some(digest) => prior.into_iter().filter(|e| &e.digest != digest).collect(),
     };
     let elapsed_ms = match (started_ms, millis(&obs.observed_at)) {
-        (Some(start), Some(end)) if end >= start => Some((end - start) as u64),
+        (Some(start), Some(end)) if end >= start => u64::try_from(end - start).ok().filter(|ms| *ms <= MAX_SAFE_INTEGER),
         _ => None,
     };
     Activity {
-        seq: previous.map_or(0, |p| p.seq) + 1,
+        seq: next_seq(previous.map_or(0, |p| p.seq)),
         last_activity_at: obs.observed_at.clone(),
         tool,
         started: obs.started,
@@ -218,7 +288,7 @@ pub fn settle_terminal(readout: Readout, observed_at: &str) -> Readout {
         _ => false,
     };
     Readout::Valid(Activity {
-        seq: previous.seq + 1,
+        seq: next_seq(previous.seq),
         last_activity_at: if is_canonical_iso(observed_at) && later { observed_at.to_string() } else { previous.last_activity_at.clone() },
         tool: previous.tool,
         started: false,
@@ -295,5 +365,73 @@ mod tests {
         hash.update([0, 0, 0, 1, 0, b's', 0, 0, 0, 1, 0, b'c']);
         assert_eq!(digest, super::super::lock::hex(&hash.finalize()));
         assert!(call_digest("s", " \t").is_none());
+    }
+
+    #[test]
+    fn classify_enforces_safe_integer_bounds_uniqueness_and_projection_parity() {
+        let a = next(None, &obs(true, "c1", "2026-01-01T00:00:00.000Z", false));
+        let valid = a.to_value();
+
+        // seq above MAX_SAFE_INTEGER is malformed.
+        let mut over_seq = valid.clone();
+        over_seq["seq"] = json!(MAX_SAFE_INTEGER + 1);
+        assert_eq!(classify(Some(&over_seq)), Readout::Malformed);
+
+        // seq saturates at MAX_SAFE_INTEGER on next() and settle_terminal().
+        let mut at_ceiling = a.clone();
+        at_ceiling.seq = MAX_SAFE_INTEGER;
+        assert_eq!(classify(Some(&at_ceiling.to_value())), Readout::Valid(at_ceiling.clone()));
+        let next_at_ceiling = next(Some(&at_ceiling), &obs(false, "c1", "2026-01-01T00:00:01.000Z", false));
+        assert_eq!(next_at_ceiling.seq, MAX_SAFE_INTEGER);
+        let Readout::Valid(settled_at_ceiling) = settle_terminal(Readout::Valid(at_ceiling), "2026-01-01T00:00:02.000Z") else { panic!() };
+        assert_eq!(settled_at_ceiling.seq, MAX_SAFE_INTEGER);
+
+        // Duplicate in_flight digests are rejected.
+        let mut dup = valid.clone();
+        let entry = dup["in_flight"][0].clone();
+        dup["in_flight"] = json!([entry.clone(), entry]);
+        dup["active_tool_count"] = json!(2);
+        dup["active_tools"] = json!([{"tool": "bash", "started_at": "2026-01-01T00:00:00.000Z"}, {"tool": "bash", "started_at": "2026-01-01T00:00:00.000Z"}]);
+        assert_eq!(classify(Some(&dup)), Readout::Malformed);
+
+        // Mismatched active_tool_count or active_tools projection is rejected.
+        let mut bad_count = valid.clone();
+        bad_count["active_tool_count"] = json!(0);
+        assert_eq!(classify(Some(&bad_count)), Readout::Malformed);
+        let mut bad_proj = valid.clone();
+        bad_proj["active_tools"] = json!([]);
+        assert_eq!(classify(Some(&bad_proj)), Readout::Malformed);
+
+        // Cancelled outcome with live in_flight calls is rejected.
+        let mut cancelled_live = valid.clone();
+        cancelled_live["phase"] = json!("finished");
+        cancelled_live["outcome"] = json!("cancelled");
+        assert_eq!(classify(Some(&cancelled_live)), Readout::Malformed);
+
+        // elapsed_ms above MAX_SAFE_INTEGER is rejected.
+        let mut finished = next(Some(&a), &obs(false, "c1", "2026-01-01T00:00:01.000Z", false)).to_value();
+        finished["elapsed_ms"] = json!(MAX_SAFE_INTEGER + 1);
+        assert_eq!(classify(Some(&finished)), Readout::Malformed);
+    }
+
+    #[test]
+    fn public_activity_strips_in_flight_and_checks_lifecycle_consistency() {
+        let started = next(None, &obs(true, "c1", "2026-01-01T00:00:00.000Z", false));
+        let started_val = started.to_value();
+        let pub_running = public_activity(Some(&started_val), Some("running")).unwrap();
+        assert!(pub_running.get("in_flight").is_none());
+        assert_eq!(pub_running["active_tool_count"], 1);
+        // Contradiction: terminal lifecycle with started/in_flight activity is withheld.
+        assert!(public_activity(Some(&started_val), Some("completed")).is_none());
+        assert!(public_activity(Some(&started_val), Some("errored")).is_none());
+
+        let Readout::Valid(settled) = settle_terminal(Readout::Valid(started), "2026-01-01T00:00:05.000Z") else { panic!() };
+        let settled_val = settled.to_value();
+        // Contradiction: live lifecycle with cancelled activity is withheld.
+        assert!(public_activity(Some(&settled_val), Some("running")).is_none());
+        // Terminal lifecycle with cancelled settled activity is publishable.
+        let pub_done = public_activity(Some(&settled_val), Some("completed")).unwrap();
+        assert_eq!(pub_done["outcome"], "cancelled");
+        assert!(pub_done.get("in_flight").is_none());
     }
 }

@@ -17,6 +17,29 @@ use gjc_tools::rules::Rule;
 const SAFE_REGEX_WINDOW_CAP: usize = 4096;
 const SAFE_REGEX_WINDOW_MULTIPLIER: usize = 4;
 
+/// JS `String.prototype.trim` whitespace set (kept local so `ttsr` has no dependency on removed `hashline`).
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\t' | '\n'
+                | '\u{b}'
+                | '\u{c}'
+                | '\r'
+                | ' '
+                | '\u{a0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+        )
+    })
+}
+
 /// 원본 `TtsrMatchSource`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchSource {
@@ -216,7 +239,7 @@ fn build_scope(rule: &Rule) -> Scope {
     };
     let mut scope = Scope { allow_text: false, allow_thinking: false, allow_any_tool: false, tool_scopes: Vec::new() };
     for raw in tokens {
-        let token = gjc_tools::hashline::js_trim(raw);
+        let token = js_trim(raw);
         if token.is_empty() {
             continue;
         }
@@ -255,7 +278,7 @@ fn compile_entry(rule: &Rule) -> Option<Entry> {
         .globs
         .iter()
         .flatten()
-        .map(|g| gjc_tools::hashline::js_trim(g))
+        .map(|g| js_trim(g))
         .filter(|g| !g.is_empty())
         .filter_map(compile_glob)
         .collect();
@@ -466,15 +489,7 @@ impl TtsrManager {
         matches
     }
 
-    /// 원본 `checkDelta`: 조각을 범위별 버퍼에 이어 붙이고 걸린 규칙을 등록 순서로 돌려준다.
-    pub fn check_delta(&mut self, delta: &str, ctx: &MatchContext) -> Vec<Rule> {
-        if !self.settings.enabled {
-            return Vec::new();
-        }
-        let key = Self::buffer_key(ctx);
-        let buffer = self.buffers.entry(key).or_default();
-        buffer.push_str(delta);
-        let buffer = buffer.clone();
+    fn collect_matches(&self, buffer: &str, ctx: &MatchContext, complete: bool) -> Vec<Rule> {
         let mut matches = Vec::new();
         for entry in &self.rules {
             if !self.can_trigger(&entry.rule.name) || !Self::matches_scope(entry, ctx) {
@@ -485,8 +500,9 @@ impl TtsrManager {
             }
             let hit = entry.conditions.iter().zip(&entry.windows).any(|(re, window)| {
                 let target = match window {
-                    None => buffer.as_str(),
-                    Some(w) => last_chars(&buffer, *w),
+                    _ if complete => buffer,
+                    None => buffer,
+                    Some(w) => last_chars(buffer, *w),
                 };
                 re.is_match(target).unwrap_or(false)
             });
@@ -497,17 +513,44 @@ impl TtsrManager {
         matches
     }
 
+    /// 원본 `checkDelta`: 조각을 범위별 버퍼에 이어 붙이고 걸린 규칙을 등록 순서로 돌려준다.
+    pub fn check_delta(&mut self, delta: &str, ctx: &MatchContext) -> Vec<Rule> {
+        if !self.settings.enabled {
+            return Vec::new();
+        }
+        let key = Self::buffer_key(ctx);
+        let buffer = self.buffers.entry(key).or_default();
+        buffer.push_str(delta);
+        let buffer = buffer.clone();
+        self.collect_matches(&buffer, ctx, false)
+    }
+
+    /// 원본 `checkSnapshot`: 완성된 스냅샷(예: 확정된 도구 인자) 전체를 대상으로 모든 규칙을 검사한다.
+    /// `check_delta`와 달리 꼬리 창(`conditionWindow`)으로 자르지 않고 전체 문자열을 훑으며,
+    /// 스트림 버퍼를 읽거나 쓰지 않는다.
+    pub fn check_snapshot(&self, snapshot: &str, ctx: &MatchContext) -> Vec<Rule> {
+        if !self.settings.enabled {
+            return Vec::new();
+        }
+        self.collect_matches(snapshot, ctx, true)
+    }
+
     /// 원본 `markInjectedByNames`.
     pub fn mark_injected_by_names(&mut self, names: &[String]) {
+        self.mark_injected_by_names_at(names, self.message_count);
+    }
+
+    /// 원본 `markInjectedByNamesAt`: 지정한 메시지 수(`message_count`) 시점에 주입된 것으로 기록한다(복구·조정용).
+    pub fn mark_injected_by_names_at(&mut self, names: &[String], message_count: u64) {
         for raw in names {
-            let name = gjc_tools::hashline::js_trim(raw);
+            let name = js_trim(raw);
             if name.is_empty() {
                 continue;
             }
             let entry = self.rules.iter().find(|e| e.rule.name == name);
             let record = InjectionRecord {
                 name: name.to_string(),
-                last_injected_at: self.message_count,
+                last_injected_at: message_count,
                 repeat_mode: Some(entry.and_then(|e| e.rule.repeat_mode.clone()).unwrap_or_else(|| self.settings.repeat_mode.clone())),
                 repeat_gap: Some(entry.and_then(|e| e.rule.repeat_gap).unwrap_or(self.settings.repeat_gap)),
             };
@@ -517,7 +560,7 @@ impl TtsrManager {
 
     /// 원본 `releaseInjected`: 잠정으로 건 주입 표시를 이전 기록으로 되돌린다(없었으면 지운다).
     pub fn release_injected(&mut self, name: &str, previous: Option<InjectionRecord>) {
-        let name = gjc_tools::hashline::js_trim(name);
+        let name = js_trim(name);
         if name.is_empty() {
             return;
         }
@@ -549,6 +592,14 @@ impl TtsrManager {
 
     pub fn message_count(&self) -> u64 {
         self.message_count
+    }
+
+    /// 원본 `restoreMessageCount`: 세션 재개 시 메시지 카운터를 복원한다.
+    pub fn restore_message_count(&mut self, message_count: u64) {
+        if !self.settings.enabled {
+            return;
+        }
+        self.message_count = message_count;
     }
 }
 
@@ -690,5 +741,28 @@ mod tests {
         ok.add_rule(&ast_rule("fine", "foo($A)"));
         ok.check_ast_snapshot("foo(1);\nlet = ;", &tool_ctx("edit", "a.ts", "k1"), &live);
         assert!(ok.ast_condition_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn check_snapshot_scans_full_text_without_touching_buffers_and_mark_at_sets_turn() {
+        let mut m = TtsrManager::new(TtsrSettings::default());
+        let mut r = rule("early", "NEEDLE");
+        r.repeat_mode = Some("after-gap".into());
+        r.repeat_gap = Some(5);
+        m.add_rule(&r);
+
+        // Long trailing suffix exceeds the safe regex tail window (4 * 6 = 24 chars),
+        // so `check_delta` alone misses an early match if pushed in one big chunk, while
+        // `check_snapshot` scans the full snapshot and does not pollute stream buffers.
+        let big = format!("NEEDLE{}", "x".repeat(200));
+        assert!(m.check_delta(&big, &MatchContext::text()).is_empty());
+        assert_eq!(m.check_snapshot(&big, &MatchContext::text()).len(), 1);
+
+        // `mark_injected_by_names_at` records the explicit turn count.
+        m.restore_message_count(10);
+        m.mark_injected_by_names_at(&["early".into()], 6);
+        assert!(m.check_snapshot(&big, &MatchContext::text()).is_empty(), "gap 4 < 5");
+        m.increment_message_count(); // 11 -> gap 5 >= 5
+        assert_eq!(m.check_snapshot(&big, &MatchContext::text()).len(), 1);
     }
 }

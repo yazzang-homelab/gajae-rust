@@ -228,7 +228,7 @@ pub(crate) fn open_session(args: &Args, paths: &Paths, cwd: &Path) -> Result<Opt
         if !file.exists() {
             return Err(format!("ENOENT: no such file or directory, stat '{sel}'"));
         }
-        let source = SessionManager::open(&file).map_err(|e| format!("cannot open session {sel}: {e}"))?;
+        let source = SessionManager::open_read_only_snapshot(&file).map_err(|e| format!("cannot open session {sel}: {e}"))?;
         return fork_session(&source, dir.as_deref(), paths, cwd, sel).map(Some);
     }
     // 원본 `--no-session`은 세션이 없는 것이 아니라 메모리 세션(`SessionManager.inMemory()`, `main.ts` 1427)이다: 압축·전환 같은 세션 관리는 그대로 돈다.
@@ -920,9 +920,79 @@ fn pending_input(text: String, images: Vec<ImageContent>, skills: &[crate::inter
     Ok(PendingInput::Prompt { message: Box::new(prompt_message(text, images, skills, files)?), command })
 }
 
+/// CLI refusal message for a session held by another live process (upstream `main.ts:1027-1033`).
+fn session_held_cli_message(err: &gjc_session::ownership::SessionHeldError, print: bool, args: &Args, cwd: &Path) -> String {
+    let holder = gjc_session::ownership::session_owner_holder_phrase(err.holder.as_ref());
+    let source = args
+        .resume
+        .as_deref()
+        .filter(|s| is_session_path(s))
+        .map(|s| cwd.join(s).to_string_lossy().into_owned());
+    let session_dir = args.session_dir.as_deref().map(|d| cwd.join(d).to_string_lossy().into_owned());
+    let opts = gjc_session::ownership::ForkCommandOptions {
+        print,
+        source: source.as_deref(),
+        session_dir: session_dir.as_deref(),
+    };
+    match gjc_session::ownership::session_held_fork_command(&err.session_id, opts) {
+        Some(command) => {
+            let short_id = err.session_id.get(..8).unwrap_or(&err.session_id);
+            format!(
+                "error: session {short_id} is open for writing in {holder}.\nOnly one process can write a session at a time. Close it there, or continue in a copy:\n  {command}"
+            )
+        }
+        None => format!(
+            "error: this session is open for writing in {holder}.\nOnly one process can write a session at a time. Close it there, or fork it to continue in a copy."
+        ),
+    }
+}
+
 pub async fn run_print_mode(args: Args, paths: Paths, cwd: PathBuf, piped: Option<String>, out: &mut Out) -> Result<u8, String> {
     let json_mode = args.mode.as_deref() == Some("json");
-    let selection = Selection::resolve(&args, &paths, &cwd)?;
+    gjc_session::ownership::set_session_owner_surface(gjc_session::ownership::SessionOwnerBaseSurface::Print);
+    gjc_session::ownership::set_session_owner_gjc_version(crate::VERSION);
+    let mut selection = Selection::resolve(&args, &paths, &cwd)?;
+    if let Some(session) = selection.session.as_mut()
+        && !session.is_memory()
+    {
+        let ownership = gjc_session::claim_set::resolve_session_ownership(
+            gjc_session::claim_set::SessionOwnershipDecision::Claim {
+                surface: gjc_session::ownership::SessionOwnerBaseSurface::Print.into(),
+                mode: None,
+            },
+        );
+        session.set_ownership(ownership);
+        let sid = session.session_id().to_string();
+        session.claim_set().bind(&sid);
+        match session.claim_set().claim(&sid).await {
+            Ok(_) => {}
+            Err(gjc_session::claim_set::ClaimRefusalError::Held(err)) => {
+                if args.continue_recent && args.resume.is_none() && args.fork.is_none() {
+                    let holder = gjc_session::ownership::session_owner_holder_phrase(err.holder.as_ref());
+                    eprintln!("Your most recent session is open in {holder}, so a new session was started. Run gjc --resume to pick a session.");
+                    let mut fresh = match args.session_dir.as_deref() {
+                        Some(d) => SessionManager::create_in(Path::new(d), &cwd),
+                        None => SessionManager::create(&paths, &cwd),
+                    };
+                    fresh.set_ownership(ownership);
+                    let fresh_id = fresh.session_id().to_string();
+                    fresh.claim_set().bind(&fresh_id);
+                    if let Err(refusal) = fresh.claim_set().claim(&fresh_id).await {
+                        return Err(match refusal {
+                            gjc_session::claim_set::ClaimRefusalError::Held(e) => session_held_cli_message(&e, true, &args, &cwd),
+                            gjc_session::claim_set::ClaimRefusalError::Ownership(e) => e.operator_message,
+                        });
+                    }
+                    *session = fresh;
+                } else {
+                    return Err(session_held_cli_message(&err, true, &args, &cwd));
+                }
+            }
+            Err(gjc_session::claim_set::ClaimRefusalError::Ownership(err)) => {
+                return Err(err.operator_message);
+            }
+        }
+    }
 
     // 초기 메시지 (계약 §3.8 buildInitialMessage).
     let (file_text, file_images) = process_file_args(&args.file_args, &cwd, paths.home(), selection.settings.get_bool("images.autoResize").unwrap_or(true))?;
@@ -1109,6 +1179,10 @@ pub async fn run_print_mode(args: Args, paths: Paths, cwd: PathBuf, piped: Optio
     rt.flush();
     // 원본 dispose의 `session_shutdown`: 처리기가 끝날 때까지 기다린 뒤 호스트를 닫는다.
     rt.shutdown_extensions().await;
+    if let Some(s) = rt.session.as_mut() {
+        s.claim_set().release_all();
+    }
+    gjc_session::ownership::persist_session_ownership_counters(true, crate::VERSION);
 
     // 종결 판정 (계약 §4.2-7).
     let mut exit: u8 = command_exit.unwrap_or(0);

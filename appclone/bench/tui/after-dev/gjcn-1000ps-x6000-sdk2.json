@@ -1,0 +1,545 @@
+{
+  "tool": "tuibench 0.1.0",
+  "binary": {
+    "path": "/home/leesy/projects/gajae-rust/.orig/gjcn-dev-release",
+    "size_bytes": 107171944
+  },
+  "args": [],
+  "terminal": {
+    "rows": 50,
+    "cols": 160
+  },
+  "runs": 3,
+  "summary_median": {
+    "startup.first_byte_ms": 5.9,
+    "startup.first_frame_ms": 258.6,
+    "startup.input_ready_ms": 258.6,
+    "startup.settled_ms": 4180.2,
+    "startup.cpu_s": 1.49,
+    "startup.rss_mb": 96.0,
+    "keys_idle.median_ms": 4.2,
+    "keys_idle.p95_ms": 4.5,
+    "streaming.enter_to_request_ms": 67.6,
+    "streaming.enter_to_first_token_painted_ms": 89.8,
+    "streaming.delta_to_paint.median_ms": 46.6,
+    "streaming.delta_to_paint.p95_ms": 83.7,
+    "streaming.delta_to_paint.max_ms": 141.9,
+    "streaming.max_output_gap_ms": 50.5,
+    "streaming.fps": 42.0,
+    "streaming.cpu_pct_of_one_core": 113.0,
+    "keys_while_streaming.median_ms": 9.9,
+    "exit.ms": 843.6
+  },
+  "per_run": [
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 6.9,
+        "first_frame_ms": 296.0,
+        "input_ready_ms": 296.0,
+        "settled_ms": 4204.9,
+        "bytes": 701143,
+        "frames": 129,
+        "cpu_s": 1.49,
+        "rss_mb": 92.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 4.0,
+        "p95_ms": 4.4,
+        "max_ms": 4.4
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "tool_cmd": null,
+        "tool_roundtrip_ms": null,
+        "turn_ms": 6879.5,
+        "enter_to_request_ms": 64.0,
+        "enter_to_first_token_painted_ms": 86.3,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 47.5,
+        "output_gaps_over_200ms": [],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 46.6,
+          "p95_ms": 83.7,
+          "max_ms": 141.9
+        },
+        "frames": 250,
+        "fps": 41.7,
+        "pty_bytes": 1077928,
+        "bytes_per_frame": 4311,
+        "cpu_s": 6.46,
+        "cpu_pct_of_one_core": 108.0,
+        "rss_mb": 95.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 13.8% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.9,
+        "p95_ms": 3.6,
+        "max_ms": 3.6
+      },
+      "after_turn_idle": {
+        "span_s": 1.17,
+        "cpu_pct_of_one_core": 7.0,
+        "max_output_gap_ms": 152.8
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 10.4,
+        "p95_ms": 17.6,
+        "max_ms": 21.7
+      },
+      "exit": {
+        "ms": 843.6,
+        "forced_kill": false
+      },
+      "total_rss_mb": 95.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 7.9,
+            "error": null,
+            "frames": 11781,
+            "bytes": 724155649,
+            "avg_frame_bytes": 61468,
+            "max_frame_bytes": 186261,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 11766,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"83a49a9c-f90f-4693-b7d8-6ee33de65f40\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\",\"generation\":1796712178517,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1796712178517,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712178517,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712178517,\"seq\":3}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\n<workspace-tree>\\nWorking directory layout (sorted by mtime, recent first; depth ≤ 3):\\n.\\n</workspace-tree>\\nToday is 2026-12-08 (Tue), the local time is 15:",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"zqjqzxjkvwyqzxjkvwypfgh\"}],\"attribution\":\"user\",\"timestamp\":1796712185223},\"scope\":{\"attemptId\":\"f93b6cdb-7546-44b2-ba16-15a39e4d7509\",\"generation\":1,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r1w00000. r1w00001. r1w00002. r1w00003. r1w00004. r1w00005. r1w00006. r1w00007. r1w00008. r1w00009. r1w00010. r1w00011.\\nr1w00012. r1w00013. r1w00014. r1w00015. r1w00016. r1w00017. r1w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712178517,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712178517,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712178517,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712178517,\"seq\":7}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\nToday is 2026-12-08 (Tue), the local time is 15:43 UTC+09:00 (Asia/Seoul), and the current working directory is '~/work'.\\nTimestamps in files, logs, git hist",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"jzqvjkqxzwypfghvjkq\"}],\"attribution\":\"user\",\"timestamp\":1796712195246},\"scope\":{\"attemptId\":\"3996145a-1a79-4469-a6cb-8bc66006069f\",\"generation\":2,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r2w00000. r2w00001. r2w00002. r2w00003. r2w00004. r2w00005. r2w00006. r2w00007. r2w00008. r2w00009. r2w00010. r2w00011.\\nr2w00012. r2w00013. r2w00014. r2w00015. r2w00016. r2w00017. r2w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712178517,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712178517,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 0.8,
+              "p95_ms": 6.7,
+              "max_ms": 61.5
+            }
+          },
+          {
+            "connect_ms": 10.3,
+            "error": null,
+            "frames": 11781,
+            "bytes": 724155649,
+            "avg_frame_bytes": 61468,
+            "max_frame_bytes": 186261,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 11766,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"c232654c-fcfa-4a56-8532-7674214edf74\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\",\"generation\":1796712178517,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1796712178517,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712178517,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712178517,\"seq\":3}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\n<workspace-tree>\\nWorking directory layout (sorted by mtime, recent first; depth ≤ 3):\\n.\\n</workspace-tree>\\nToday is 2026-12-08 (Tue), the local time is 15:",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"zqjqzxjkvwyqzxjkvwypfgh\"}],\"attribution\":\"user\",\"timestamp\":1796712185223},\"scope\":{\"attemptId\":\"f93b6cdb-7546-44b2-ba16-15a39e4d7509\",\"generation\":1,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r1w00000. r1w00001. r1w00002. r1w00003. r1w00004. r1w00005. r1w00006. r1w00007. r1w00008. r1w00009. r1w00010. r1w00011.\\nr1w00012. r1w00013. r1w00014. r1w00015. r1w00016. r1w00017. r1w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712178517,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712178517,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712178517,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712178517,\"seq\":7}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\nToday is 2026-12-08 (Tue), the local time is 15:43 UTC+09:00 (Asia/Seoul), and the current working directory is '~/work'.\\nTimestamps in files, logs, git hist",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"jzqvjkqxzwypfghvjkq\"}],\"attribution\":\"user\",\"timestamp\":1796712195246},\"scope\":{\"attemptId\":\"3996145a-1a79-4469-a6cb-8bc66006069f\",\"generation\":2,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r2w00000. r2w00001. r2w00002. r2w00003. r2w00004. r2w00005. r2w00006. r2w00007. r2w00008. r2w00009. r2w00010. r2w00011.\\nr2w00012. r2w00013. r2w00014. r2w00015. r2w00016. r2w00017. r2w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712178517,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25464-22c9-7232-8e34-c3dce42ee59a\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712178517,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 0.8,
+              "p95_ms": 6.8,
+              "max_ms": 61.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 5.8,
+        "first_frame_ms": 227.5,
+        "input_ready_ms": 227.5,
+        "settled_ms": 4171.4,
+        "bytes": 664787,
+        "frames": 122,
+        "cpu_s": 1.49,
+        "rss_mb": 96.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 4.2,
+        "p95_ms": 4.5,
+        "max_ms": 4.6
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "tool_cmd": null,
+        "tool_roundtrip_ms": null,
+        "turn_ms": 7023.6,
+        "enter_to_request_ms": 86.8,
+        "enter_to_first_token_painted_ms": 108.7,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 57.9,
+        "output_gaps_over_200ms": [],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 46.0,
+          "p95_ms": 83.1,
+          "max_ms": 109.7
+        },
+        "frames": 252,
+        "fps": 42.0,
+        "pty_bytes": 1117303,
+        "bytes_per_frame": 4433,
+        "cpu_s": 6.8,
+        "cpu_pct_of_one_core": 113.0,
+        "rss_mb": 105.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 13.8% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 2.8,
+        "p95_ms": 3.1,
+        "max_ms": 3.1
+      },
+      "after_turn_idle": {
+        "span_s": 1.16,
+        "cpu_pct_of_one_core": 5.0,
+        "max_output_gap_ms": 153.3
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 9.9,
+        "p95_ms": 20.0,
+        "max_ms": 20.3
+      },
+      "exit": {
+        "ms": 849.9,
+        "forced_kill": false
+      },
+      "total_rss_mb": 108.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 6.3,
+            "error": null,
+            "frames": 11824,
+            "bytes": 729319155,
+            "avg_frame_bytes": 61681,
+            "max_frame_bytes": 186261,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 11809,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"51848259-9e2d-43ad-a9a1-6599db25515f\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\",\"generation\":1796712211645,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1796712211645,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712211645,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712211645,\"seq\":3}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\n<workspace-tree>\\nWorking directory layout (sorted by mtime, recent first; depth ≤ 3):\\n.\\n</workspace-tree>\\nToday is 2026-12-08 (Tue), the local time is 15:",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"zqjqzxjkvwyqzxjkvwypfgh\"}],\"attribution\":\"user\",\"timestamp\":1796712218362},\"scope\":{\"attemptId\":\"0d696245-3db9-4c33-a3bc-63d9ffbc3690\",\"generation\":1,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r1w00000. r1w00001. r1w00002. r1w00003. r1w00004. r1w00005. r1w00006. r1w00007. r1w00008. r1w00009. r1w00010. r1w00011.\\nr1w00012. r1w00013. r1w00014. r1w00015. r1w00016. r1w00017. r1w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712211645,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712211645,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712211645,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712211645,\"seq\":7}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\nToday is 2026-12-08 (Tue), the local time is 15:43 UTC+09:00 (Asia/Seoul), and the current working directory is '~/work'.\\nTimestamps in files, logs, git hist",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"jzqvjkqxzwypfghvjkq\"}],\"attribution\":\"user\",\"timestamp\":1796712228370},\"scope\":{\"attemptId\":\"d2494b32-f52d-4371-9f32-55bd06985bb6\",\"generation\":2,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r2w00000. r2w00001. r2w00002. r2w00003. r2w00004. r2w00005. r2w00006. r2w00007. r2w00008. r2w00009. r2w00010. r2w00011.\\nr2w00012. r2w00013. r2w00014. r2w00015. r2w00016. r2w00017. r2w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712211645,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712211645,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 0.8,
+              "p95_ms": 5.7,
+              "max_ms": 39.9
+            }
+          },
+          {
+            "connect_ms": 10.2,
+            "error": null,
+            "frames": 11824,
+            "bytes": 729319155,
+            "avg_frame_bytes": 61681,
+            "max_frame_bytes": 186261,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 11809,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"f9fb8594-ddc5-47cb-85a1-ddd3f530f71d\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\",\"generation\":1796712211645,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1796712211645,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712211645,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712211645,\"seq\":3}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\n<workspace-tree>\\nWorking directory layout (sorted by mtime, recent first; depth ≤ 3):\\n.\\n</workspace-tree>\\nToday is 2026-12-08 (Tue), the local time is 15:",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"zqjqzxjkvwyqzxjkvwypfgh\"}],\"attribution\":\"user\",\"timestamp\":1796712218362},\"scope\":{\"attemptId\":\"0d696245-3db9-4c33-a3bc-63d9ffbc3690\",\"generation\":1,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r1w00000. r1w00001. r1w00002. r1w00003. r1w00004. r1w00005. r1w00006. r1w00007. r1w00008. r1w00009. r1w00010. r1w00011.\\nr1w00012. r1w00013. r1w00014. r1w00015. r1w00016. r1w00017. r1w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712211645,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712211645,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712211645,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712211645,\"seq\":7}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\nToday is 2026-12-08 (Tue), the local time is 15:43 UTC+09:00 (Asia/Seoul), and the current working directory is '~/work'.\\nTimestamps in files, logs, git hist",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"jzqvjkqxzwypfghvjkq\"}],\"attribution\":\"user\",\"timestamp\":1796712228370},\"scope\":{\"attemptId\":\"d2494b32-f52d-4371-9f32-55bd06985bb6\",\"generation\":2,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r2w00000. r2w00001. r2w00002. r2w00003. r2w00004. r2w00005. r2w00006. r2w00007. r2w00008. r2w00009. r2w00010. r2w00011.\\nr2w00012. r2w00013. r2w00014. r2w00015. r2w00016. r2w00017. r2w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712211645,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25464-a44c-7393-8c91-d8de269e0e55\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712211645,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 0.8,
+              "p95_ms": 5.8,
+              "max_ms": 35.9
+            }
+          }
+        ]
+      }
+    },
+    {
+      "prep_run_dialogs_closed": 2,
+      "startup": {
+        "first_byte_ms": 5.9,
+        "first_frame_ms": 258.6,
+        "input_ready_ms": 258.6,
+        "settled_ms": 4180.2,
+        "bytes": 680492,
+        "frames": 125,
+        "cpu_s": 1.52,
+        "rss_mb": 96.0,
+        "queries_seen": [
+          "kitty 키보드(답하지 않음)",
+          "배경색(OSC 11)",
+          "장치 속성(DA1)"
+        ],
+        "screen_tail": "│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "dialogs_closed_in_measured_run": 0,
+      "screen_before_typing": "│                                                                              │                                                                              │\n╰──────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────────────────────────────────────────────╯\n ⬢ m · 6.0% / 📁 ~/work ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
+      "keys_idle": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 4.3,
+        "p95_ms": 4.7,
+        "max_ms": 4.9
+      },
+      "streaming": {
+        "requests_after_enter": 2,
+        "tool_cmd": null,
+        "tool_roundtrip_ms": null,
+        "turn_ms": 7956.2,
+        "enter_to_request_ms": 67.6,
+        "enter_to_first_token_painted_ms": 89.8,
+        "deltas": 6000,
+        "delta_gap_ms": 1,
+        "shape": "Mixed",
+        "stream_s": 6.0,
+        "completed": true,
+        "max_output_gap_ms": 50.5,
+        "output_gaps_over_200ms": [],
+        "delta_to_paint": {
+          "samples": 6000,
+          "misses": 0,
+          "median_ms": 50.4,
+          "p95_ms": 91.0,
+          "max_ms": 214.6
+        },
+        "frames": 280,
+        "fps": 46.7,
+        "pty_bytes": 1221342,
+        "bytes_per_frame": 4361,
+        "cpu_s": 7.4,
+        "cpu_pct_of_one_core": 123.0,
+        "rss_mb": 108.0,
+        "screen_tail": " - r1w05980. r1w05981. r1w05982. r1w05983. r1w05984. r1w05985. r1w05986. r1w05987. r1w05988. r1w05989.\n - r1w05990. r1w05991. r1w05992. r1w05993. r1w05994. r1w05995. r1w05996. r1w05997. r1w05998. r1w05999.\n ⬢ m · 13.8% / 📁 ~/work ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── v0.22.5\n╭─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮\n│ > Type your message... Alt+Enter: Queue (busy) · Shift+Tab: Thinking · Ctrl+L: Model · Ctrl+R: History · Shift+Enter/Ctrl+J: New line · Ctrl+C: Clear       │\n╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+      },
+      "keys_after_turn": {
+        "samples": 16,
+        "misses": 0,
+        "median_ms": 3.4,
+        "p95_ms": 6.5,
+        "max_ms": 6.5
+      },
+      "after_turn_idle": {
+        "span_s": 1.18,
+        "cpu_pct_of_one_core": 7.0,
+        "max_output_gap_ms": 154.1
+      },
+      "keys_while_streaming": {
+        "samples": 20,
+        "misses": 0,
+        "median_ms": 9.4,
+        "p95_ms": 17.0,
+        "max_ms": 45.4
+      },
+      "exit": {
+        "ms": 841.9,
+        "forced_kill": false
+      },
+      "total_rss_mb": 109.0,
+      "sdk": {
+        "endpoint_found": true,
+        "discovery_errors": [],
+        "clients": [
+          {
+            "connect_ms": 5.5,
+            "error": null,
+            "frames": 11614,
+            "bytes": 704464599,
+            "avg_frame_bytes": 60656,
+            "max_frame_bytes": 186261,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 11599,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"c78f7352-f209-4196-ac71-b0c1c2b44507\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\",\"generation\":1796712244796,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1796712244796,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712244796,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712244796,\"seq\":3}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\n<workspace-tree>\\nWorking directory layout (sorted by mtime, recent first; depth ≤ 3):\\n.\\n</workspace-tree>\\nToday is 2026-12-08 (Tue), the local time is 15:",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"zqjqzxjkvwyqzxjkvwypfgh\"}],\"attribution\":\"user\",\"timestamp\":1796712251507},\"scope\":{\"attemptId\":\"db48f125-f576-48a1-9b40-bd256771f0c4\",\"generation\":1,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r1w00000. r1w00001. r1w00002. r1w00003. r1w00004. r1w00005. r1w00006. r1w00007. r1w00008. r1w00009. r1w00010. r1w00011.\\nr1w00012. r1w00013. r1w00014. r1w00015. r1w00016. r1w00017. r1w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712244796,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712244796,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712244796,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712244796,\"seq\":7}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\nToday is 2026-12-08 (Tue), the local time is 15:44 UTC+09:00 (Asia/Seoul), and the current working directory is '~/work'.\\nTimestamps in files, logs, git hist",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"jzqvjkqxzwypfghvjkq\"}],\"attribution\":\"user\",\"timestamp\":1796712263567},\"scope\":{\"attemptId\":\"1e8b5fb6-0293-417e-b1c8-99fe2ef9c26c\",\"generation\":2,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r2w00000. r2w00001. r2w00002. r2w00003. r2w00004. r2w00005. r2w00006. r2w00007. r2w00008. r2w00009. r2w00010. r2w00011.\\nr2w00012. r2w00013. r2w00014. r2w00015. r2w00016. r2w00017. r2w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712244796,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712244796,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 1.7,
+              "p95_ms": 31.6,
+              "max_ms": 142.6
+            }
+          },
+          {
+            "connect_ms": 10.5,
+            "error": null,
+            "frames": 11614,
+            "bytes": 704464599,
+            "avg_frame_bytes": 60656,
+            "max_frame_bytes": 186261,
+            "frame_kinds": {
+              "agent_end": 2,
+              "agent_start": 2,
+              "event_replay_result": 1,
+              "message_end": 6,
+              "message_update": 11599,
+              "turn_end": 2,
+              "turn_start": 2
+            },
+            "frame_samples": [
+              "{\"type\":\"event_replay_result\",\"id\":\"6950a467-876c-4f5c-85a4-61a0930e6edd\",\"ok\":true,\"events\":[{\"name\":\"session_ready\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\",\"generation\":1796712244796,\"type\":\"event\",\"revision\":0,\"seq\":1}],\"generation\":1796712244796,\"lastSeq\":1}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712244796,\"seq\":2}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":0,\"generation\":1796712244796,\"seq\":3}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\n<workspace-tree>\\nWorking directory layout (sorted by mtime, recent first; depth ≤ 3):\\n.\\n</workspace-tree>\\nToday is 2026-12-08 (Tue), the local time is 15:",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"zqjqzxjkvwyqzxjkvwypfgh\"}],\"attribution\":\"user\",\"timestamp\":1796712251507},\"scope\":{\"attemptId\":\"db48f125-f576-48a1-9b40-bd256771f0c4\",\"generation\":1,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r1w00000. r1w00001. r1w00002. r1w00003. r1w00004. r1w00005. r1w00006. r1w00007. r1w00008. r1w00009. r1w00010. r1w00011.\\nr1w00012. r1w00013. r1w00014. r1w00015. r1w00016. r1w00017. r1w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712244796,\"seq\":4}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712244796,\"seq\":5}",
+              "{\"kind\":\"agent_start\",\"payload\":{\"type\":\"agent_start\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712244796,\"seq\":6}",
+              "{\"kind\":\"turn_start\",\"payload\":{\"type\":\"turn_start\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":2,\"generation\":1796712244796,\"seq\":7}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"custom\",\"customType\":\"volatile-project-context\",\"content\":\"<system-reminder>\\nToday is 2026-12-08 (Tue), the local time is 15:44 UTC+09:00 (Asia/Seoul), and the current working directory is '~/work'.\\nTimestamps in files, logs, git hist",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"jzqvjkqxzwypfghvjkq\"}],\"attribution\":\"user\",\"timestamp\":1796712263567},\"scope\":{\"attemptId\":\"1e8b5fb6-0293-417e-b1c8-99fe2ef9c26c\",\"generation\":2,\"lineage\":\"main\"}}}}",
+              "{\"type\":\"event\",\"kind\":\"message_end\",\"payload\":{\"event_type\":\"message_end\",\"event\":{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"r2w00000. r2w00001. r2w00002. r2w00003. r2w00004. r2w00005. r2w00006. r2w00007. r2w00008. r2w00009. r2w00010. r2w00011.\\nr2w00012. r2w00013. r2w00014. r2w00015. r2w00016. r2w00017. r2w00018. ",
+              "{\"kind\":\"turn_end\",\"payload\":{\"type\":\"turn_end\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712244796,\"seq\":8}",
+              "{\"kind\":\"agent_end\",\"payload\":{\"type\":\"agent_end\",\"sessionId\":\"01a25465-25c5-7234-ab78-1b12670e62da\"},\"type\":\"event\",\"revision\":4,\"generation\":1796712244796,\"seq\":9}"
+            ],
+            "delta_to_client": {
+              "samples": 6000,
+              "misses": 0,
+              "median_ms": 1.6,
+              "p95_ms": 31.3,
+              "max_ms": 141.3
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

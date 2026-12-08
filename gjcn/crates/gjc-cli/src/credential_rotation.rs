@@ -25,6 +25,24 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// 원본 `#markFailedCredential` + `9839141c3a` 동시성 `Retry-After` 마감 강제:
+/// 같은 선택자에 아직 지나지 않은 동시성 `Retry-After` 마감이 있으면 자격 회전을 건너뛰고
+/// 호출자가 다음 후보로 넘어가도록 `CredentialMark::Unchanged`를 돌려준다.
+#[allow(dead_code)]
+pub fn mark_failed_credential_with_concurrency_deadline(
+    registry: &ModelRegistry,
+    model: &Model,
+    class: TriggerClass,
+    retry_after_ms: Option<u64>,
+    concurrency: &gjc_ai::session_retry::ConcurrencyWaitTracker,
+    selector: &str,
+) -> CredentialMark {
+    if concurrency.is_before_retry_after_deadline(selector, now_ms()) {
+        return CredentialMark::Unchanged;
+    }
+    mark_failed_credential(registry, model, class, retry_after_ms)
+}
+
 /// 원본 `#markFailedCredential`(사용 한도·속도 제한 갈래, 같은 턴 행 추적 없음).
 pub fn mark_failed_credential(registry: &ModelRegistry, model: &Model, class: TriggerClass, retry_after_ms: Option<u64>) -> CredentialMark {
     if !matches!(class, TriggerClass::Quota | TriggerClass::RateLimit) {
@@ -80,6 +98,19 @@ pub fn rotate_compaction_credential(
     retry_after_ms: Option<u64>,
     failed_rows: &mut std::collections::HashSet<i64>,
 ) -> Option<String> {
+    rotate_compaction_credential_with_id(registry, session_provider, candidate, api_key, retry_after_ms, failed_rows).map(|(key, _)| key)
+}
+
+/// `#8100` 행 id까지 함께 돌려주는 압축 자격 회전 변형.
+#[allow(dead_code)]
+pub fn rotate_compaction_credential_with_id(
+    registry: &ModelRegistry,
+    session_provider: &str,
+    candidate: &Model,
+    api_key: &str,
+    retry_after_ms: Option<u64>,
+    failed_rows: &mut std::collections::HashSet<i64>,
+) -> Option<(String, i64)> {
     if candidate.provider != session_provider {
         return None;
     }
@@ -118,7 +149,7 @@ pub fn rotate_compaction_credential(
             auth_store::mark_blocked(storage, &kind, peer.id, until, Some(&candidate.id));
             continue;
         }
-        return Some(key);
+        return Some((key, peer.id));
     }
     None
 }

@@ -771,20 +771,26 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
                 }
             }
             Message::Assistant(assistant) => {
-                let (mut text, mut thinking, mut calls) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut reasoning_summary, mut text, mut calls) = (Vec::new(), Vec::new(), Vec::new());
+                // #8205/#8253: 사고 원문과 redactedThinking은 요약 요청에 넣지 않는다(Anthropic reasoning_extraction 거절 방지).
+                // OpenAI Responses 프로토콜의 공급자 게시 추론 요약(`provenance: "summary" | "mixed"`)만 유지한다.
                 for block in &assistant.content {
                     match block {
+                        AssistantContent::Thinking(t) => {
+                            if let Some(summary) = gjc_ai::remote_compaction::provider_reasoning_summary(t, &assistant.api) {
+                                reasoning_summary.push(summary);
+                            }
+                        }
+                        AssistantContent::RedactedThinking { .. } => {}
                         AssistantContent::Text(t) => text.push(t.text.as_str()),
-                        AssistantContent::Thinking(t) => thinking.push(t.thinking.as_str()),
                         AssistantContent::ToolCall(call) => {
                             let args = call.arguments.as_object().map(|o| o.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")).unwrap_or_default();
                             calls.push(format!("{}({args})", call.name));
                         }
-                        AssistantContent::RedactedThinking { .. } => {}
                     }
                 }
-                if !thinking.is_empty() {
-                    parts.push(format!("[Assistant thinking]: {}", thinking.join("\n")));
+                if !reasoning_summary.is_empty() {
+                    parts.push(format!("[Assistant reasoning summary]: {}", reasoning_summary.join("\n")));
                 }
                 if !text.is_empty() {
                     parts.push(format!("[Assistant]: {}", text.join("\n")));
@@ -901,7 +907,9 @@ pub fn summary_prompt(
     let conversation = clipped_summary_conversation(&serialize_conversation(messages), context_window, summary_max_tokens(settings));
     let mut text = format!("<conversation>\n{conversation}\n</conversation>\n\n");
     if let Some(previous) = previous_summary.filter(|p| !p.is_empty()) {
-        let framed = format!("{SUMMARY_FENCE_OPEN}{}{SUMMARY_FENCE_CLOSE}", escape_summary_fence_closers(previous));
+        // #8253: 예전 직렬화기가 남긴 `[Assistant thinking]:` 이후 조각을 송신본에서만 걷어 낸다.
+        let scrubbed = gjc_ai::remote_compaction::strip_legacy_thinking_parts(previous);
+        let framed = format!("{SUMMARY_FENCE_OPEN}{}{SUMMARY_FENCE_CLOSE}", escape_summary_fence_closers(&scrubbed));
         text.push_str(&format!("<previous-summary>\n{framed}\n</previous-summary>\n\n"));
     }
     if !extra_context.is_empty() {
@@ -965,9 +973,21 @@ fn escape_summary_markup(value: &str) -> String {
     out
 }
 
-/// 원본 `renderFencedSummary`의 `summary` 값: 무력화한 요약을 `<untrusted-content>`로 감싼 글.
+/// 원본 `renderFencedSummary`의 `summary` 값(#8253): 예전 `[Assistant thinking]:` 조각을 떼어 내고 무력화한 요약을 `<untrusted-content>`로 감싼 글.
 pub fn fenced_summary(summary: &str) -> String {
-    format!("<untrusted-content>\n{}\n</untrusted-content>", escape_summary_markup(summary))
+    let scrubbed = gjc_ai::remote_compaction::strip_legacy_thinking_parts(summary);
+    format!("<untrusted-content>\n{}\n</untrusted-content>", escape_summary_markup(&scrubbed))
+}
+
+/// 원본 `markKeptTurnThinking`(#8258): 압축 뒤에 남긴 Anthropic assistant 턴에 서명된 사고 블록이 있으면
+/// 메모리 복사본에만 `thinking_prefix_invalidated` 표지를 달아 다음 요청에서 서명 불일치 400을 피한다.
+pub fn mark_kept_turn_thinking(message: &mut Message) {
+    if let Message::Assistant(assistant) = message
+        && assistant.api == "anthropic-messages"
+        && assistant.content.iter().any(|b| matches!(b, AssistantContent::Thinking(_) | AssistantContent::RedactedThinking { .. }))
+    {
+        assistant.mark_thinking_prefix_invalidated();
+    }
 }
 
 // ───────────────────────── 핸드오프 문서 ─────────────────────────
@@ -1570,10 +1590,39 @@ mod tests {
             Message::ToolResult(ToolResultMessage { tool_call_id: "1".into(), tool_name: "read".into(), content: vec![UserContentBlock::text("가".repeat(2003))], details: None, is_error: false, timestamp: 0 }),
         ];
         let expected = format!(
-            "[User]: 해 줘\n\n[Assistant thinking]: 생각\n\n[Assistant]: 답\n\n[Assistant tool calls]: read(path=\"a.rs\", n=3, deep={{\"k\":[1,\"둘\"]}}); bash()\n\n[Tool result]: {}\n\n[... 3 more characters truncated]",
+            "[User]: 해 줘\n\n[Assistant]: 답\n\n[Assistant tool calls]: read(path=\"a.rs\", n=3, deep={{\"k\":[1,\"둘\"]}}); bash()\n\n[Tool result]: {}\n\n[... 3 more characters truncated]",
             "가".repeat(2000)
         );
         assert_eq!(serialize_conversation(&messages), expected);
+        // #8253: OpenAI Responses summary provenance thinking IS serialized as [Assistant reasoning summary],
+        // while Anthropic summary provenance thinking and legacy thinking parts are omitted/scrubbed.
+        let mut resp_assistant = AssistantMessage::empty("openai-responses", "openai", "gpt-6.2-astra");
+        resp_assistant.content = vec![
+            AssistantContent::Thinking(gjc_core::ThinkingContent {
+                thinking: "raw".into(),
+                provenance: Some("summary".into()),
+                summary_text: Some("Checked the auth store first.".into()),
+                raw_text: Some("internal raw".into()),
+                ..Default::default()
+            }),
+            AssistantContent::Text(TextContent { text: "Done.".into(), text_signature: None }),
+        ];
+        assert_eq!(
+            serialize_conversation(&[Message::Assistant(resp_assistant)]),
+            "[Assistant reasoning summary]: Checked the auth store first.\n\n[Assistant]: Done."
+        );
+        assert_eq!(
+            fenced_summary("Kept summary\n\n[Assistant thinking]: leaked reasoning\nmore"),
+            "<untrusted-content>\nKept summary\n\n</untrusted-content>"
+        );
+        // #8258: mark_kept_turn_thinking marks Anthropic assistant turns with thinking, leaves OpenAI untouched.
+        let mut ant = Message::Assistant(AssistantMessage {
+            api: "anthropic-messages".into(),
+            content: vec![AssistantContent::Thinking(gjc_core::ThinkingContent { thinking: "t".into(), ..Default::default() })],
+            ..AssistantMessage::empty("anthropic-messages", "anthropic", "claude-fable-5-2")
+        });
+        mark_kept_turn_thinking(&mut ant);
+        assert!(matches!(&ant, Message::Assistant(a) if a.is_thinking_prefix_invalidated()));
     }
 
     #[test]

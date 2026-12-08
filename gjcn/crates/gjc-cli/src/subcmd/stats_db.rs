@@ -87,6 +87,10 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 ";
 
+/// How long `gjc stats` waits for another process's write before giving up
+/// (upstream `packages/stats/src/db.ts` `STATS_DB_BUSY_TIMEOUT_MS`).
+pub const STATS_DB_BUSY_TIMEOUT_MS: u64 = 5_000;
+
 pub struct StatsDb {
     path: PathBuf,
 }
@@ -173,6 +177,67 @@ impl StatsDb {
         StatsDb { path }
     }
 
+    #[cfg(test)]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Session ownership counter totals since `cutoff_ms` (0 for all time); `None` when none were recorded.
+    pub fn session_ownership_stats(&self, cutoff_ms: i64) -> Option<gjc_session::ownership_stats::SessionOwnershipStats> {
+        gjc_session::ownership_stats::read_session_ownership_stats(&self.path, cutoff_ms)
+    }
+
+    fn sqlite_python(&self, json: bool, sql: &str) -> Result<String, String> {
+        const SCRIPT: &str = r#"
+import json, sqlite3, sys
+db_path, want_json, timeout_ms = sys.argv[1], sys.argv[2] == "1", int(sys.argv[3])
+sql = sys.stdin.read()
+conn = sqlite3.connect(db_path, timeout=max(0.001, timeout_ms / 1000.0), isolation_level=None)
+try:
+    conn.execute(f"PRAGMA busy_timeout = {timeout_ms}")
+    if not want_json:
+        conn.executescript(sql)
+    else:
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        rows = None
+        buf = ""
+        for line in sql.splitlines(True):
+            buf += line
+            if sqlite3.complete_statement(buf):
+                stmt = buf.strip()
+                buf = ""
+                if stmt:
+                    cur.execute(stmt)
+                    if cur.description is not None:
+                        rows = [dict(r) for r in cur.fetchall()]
+        if buf.strip():
+            cur.execute(buf.strip())
+            if cur.description is not None:
+                rows = [dict(r) for r in cur.fetchall()]
+        if rows:
+            sys.stdout.write(json.dumps(rows))
+finally:
+    conn.close()
+"#;
+        let mut cmd = Command::new("python3");
+        cmd.arg("-c")
+            .arg(SCRIPT)
+            .arg(&self.path)
+            .arg(if json { "1" } else { "0" })
+            .arg(STATS_DB_BUSY_TIMEOUT_MS.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("stats.db sqlite3(python3) 실행 실패: {e}"))?;
+        child.stdin.take().ok_or("python3 stdin")?.write_all(sql.as_bytes()).map_err(|e| format!("python3 입력: {e}"))?;
+        let out = child.wait_with_output().map_err(|e| format!("python3 실행: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("sqlite3 실패: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     fn sqlite(&self, json: bool, sql: &str) -> Result<String, String> {
         let mut cmd = Command::new("sqlite3");
         cmd.arg("-batch").arg("-bail");
@@ -180,8 +245,14 @@ impl StatsDb {
             cmd.arg("-json");
         }
         cmd.arg(&self.path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| format!("stats.db에는 sqlite3 실행 파일이 필요하다: {e}"))?;
-        let script = format!(".timeout 5000\n{sql}\n");
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.sqlite_python(json, sql),
+            Err(e) => return Err(format!("stats.db에는 sqlite3 실행 파일이 필요하다: {e}")),
+        };
+        // Other gjc processes write here when they exit (session ownership counters); wait for them
+        // rather than fail with "database is locked".
+        let script = format!(".timeout {STATS_DB_BUSY_TIMEOUT_MS}\nPRAGMA busy_timeout = {STATS_DB_BUSY_TIMEOUT_MS};\n{sql}\n");
         child.stdin.take().ok_or("sqlite3 stdin")?.write_all(script.as_bytes()).map_err(|e| format!("sqlite3 입력: {e}"))?;
         let out = child.wait_with_output().map_err(|e| format!("sqlite3 실행: {e}"))?;
         if !out.status.success() {

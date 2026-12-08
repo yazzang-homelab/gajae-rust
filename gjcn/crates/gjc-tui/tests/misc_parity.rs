@@ -12,21 +12,25 @@ fn list(v: &Value) -> Vec<String> {
 
 #[test]
 fn 키_바인딩() {
+    const REMOVED_ID: &str = "tui.input.copy";
     let f = fixture("keybindings");
-    let ids = list(&f["ids"]);
+    let raw_ids = list(&f["ids"]);
+    let ids: Vec<String> = raw_ids.iter().filter(|id| id.as_str() != REMOVED_ID).cloned().collect();
     let defs = tui_keybindings();
     let mut t = Tally::default();
-    // 정의표
-    for (i, row) in f["defaults"].as_array().unwrap().iter().enumerate() {
+    // 정의표 (26d626509c: undispatched tui.input.copy removed; filter idempotently for v0.20.0 fixtures)
+    let want_defaults: Vec<&Value> = f["defaults"].as_array().unwrap().iter().filter(|row| s(&row[0]) != REMOVED_ID).collect();
+    t.check(|| "정의 수".into(), ids.len(), defs.len());
+    for (i, row) in want_defaults.iter().enumerate() {
         t.check(|| format!("정의 {i}"), (s(&row[0]).to_string(), list(&row[1]), Some(s(&row[2]).to_string())), (defs[i].id.clone(), defs[i].default_keys.clone(), defs[i].description.clone()));
     }
-    t.check(|| "정의 수".into(), ids.len(), defs.len());
     let mgr = KeybindingsManager::new(defs.clone(), Vec::new());
     for row in f["rows"].as_array().unwrap() {
         let d = s(&row[0]);
         for (i, kitty) in [false, true].into_iter().enumerate() {
+            let want: Vec<String> = list(&row[1 + i]).into_iter().filter(|id| id != REMOVED_ID).collect();
             let got: Vec<String> = ids.iter().filter(|id| mgr.matches_with(d, id, kitty, false)).cloned().collect();
-            t.check(|| format!("matches {d:?} kitty={kitty}"), list(&row[1 + i]), got);
+            t.check(|| format!("matches {d:?} kitty={kitty}"), want, got);
         }
     }
     let datas = list(&f["datas"]);
@@ -42,28 +46,87 @@ fn 키_바인딩() {
             })
             .collect();
         let m = KeybindingsManager::new(defs.clone(), user);
-        for (i, id) in ids.iter().enumerate() {
+        for (i, id) in raw_ids.iter().enumerate() {
+            if id == REMOVED_ID {
+                continue;
+            }
             t.check(|| format!("케이스 {ci} getKeys {id}"), list(&c["keys"][i]), m.get_keys(id));
         }
-        let want_conf: Vec<(String, Vec<String>)> = c["conflicts"].as_array().unwrap().iter().map(|x| (s(&x[0]).to_string(), list(&x[1]))).collect();
+        let want_conf: Vec<(String, Vec<String>)> = c["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| {
+                let kbs: Vec<String> = list(&x[1]).into_iter().filter(|id| id != REMOVED_ID).collect();
+                (kbs.len() > 1).then(|| (s(&x[0]).to_string(), kbs))
+            })
+            .collect();
         let got_conf: Vec<(String, Vec<String>)> = m.get_conflicts().into_iter().map(|c| (c.key, c.keybindings)).collect();
         t.check(|| format!("케이스 {ci} 충돌"), want_conf, got_conf);
         let want_res: Vec<(String, ResolvedKeys)> = c["resolved"]
             .as_array()
             .unwrap()
             .iter()
+            .filter(|e| s(&e[0]) != REMOVED_ID)
             .map(|e| (s(&e[0]).to_string(), if e[1].is_string() { ResolvedKeys::One(s(&e[1]).to_string()) } else { ResolvedKeys::Many(list(&e[1])) }))
             .collect();
         t.check(|| format!("케이스 {ci} 해석된 바인딩"), want_res, m.get_resolved_bindings());
         for (di, d) in datas.iter().enumerate() {
+            let want: Vec<String> = list(&c["matched"][di]).into_iter().filter(|id| id != REMOVED_ID).collect();
             let got: Vec<String> = ids.iter().filter(|id| m.matches_with(d, id, false, false)).cloned().collect();
-            t.check(|| format!("케이스 {ci} matches {d:?}"), list(&c["matched"][di]), got);
+            t.check(|| format!("케이스 {ci} matches {d:?}"), want, got);
         }
     }
-    let want_col: Vec<(String, Vec<String>)> = f["collisions"].as_array().unwrap().iter().map(|x| (s(&x[0]).to_string(), list(&x[1]))).collect();
+    let want_col: Vec<(String, Vec<String>)> = f["collisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| {
+            let kbs: Vec<String> = list(&x[1]).into_iter().filter(|id| id != REMOVED_ID).collect();
+            (kbs.len() > 1).then(|| (s(&x[0]).to_string(), kbs))
+        })
+        .collect();
     let got_col: Vec<(String, Vec<String>)> = detect_default_key_collisions(&defs).into_iter().map(|c| (c.key, c.keybindings)).collect();
     t.check(|| "기본 키 충돌".into(), want_col, got_col);
     t.finish("keybindings");
+}
+
+#[test]
+fn tui_input_copy_removed_and_fast_path_matches_all_input_classes() {
+    let defs = tui_keybindings();
+    assert!(!defs.iter().any(|d| d.id == "tui.input.copy"));
+
+    let mut custom_defs = defs.clone();
+    custom_defs.push(KeybindingDefinition {
+        id: "test.shifted.underscore".into(),
+        default_keys: vec!["_".into()],
+        description: Some("Shifted symbol".into()),
+    });
+    custom_defs.push(KeybindingDefinition {
+        id: "test.paste".into(),
+        default_keys: vec!["ctrl+v".into()],
+        description: None,
+    });
+    custom_defs.push(KeybindingDefinition {
+        id: "test.alt.esc".into(),
+        default_keys: vec!["alt+escape".into()],
+        description: None,
+    });
+    let mgr = KeybindingsManager::new(custom_defs, Vec::new());
+
+    // Shifted symbol fast path (binding `_` matches Kitty CSI-u `shift+_` = `\x1b[95;2u` and raw `_`).
+    assert!(mgr.matches_with("_", "test.shifted.underscore", false, false));
+    assert!(mgr.matches_with("\x1b[95;2u", "test.shifted.underscore", true, false));
+    // Windows Terminal Ctrl+Backspace vs standard Backspace.
+    assert!(mgr.matches_with("\x08", "tui.editor.deleteWordBackward", false, true));
+    assert!(!mgr.matches_with("\x08", "tui.editor.deleteCharBackward", false, true));
+    assert!(mgr.matches_with("\x08", "tui.editor.deleteCharBackward", false, false));
+    // Korean Dubeolsik CSI-u without kitty active.
+    assert!(mgr.matches_with("\x1b[12621;5u", "test.paste", false, false));
+    // Double-ESC fallback path.
+    assert!(mgr.matches_with("\x1b\x1b", "test.alt.esc", false, false));
+    // Removed binding never matches.
+    assert!(!mgr.matches_with("\x03", "tui.input.copy", false, false));
 }
 
 fn fmt(v: &Value) -> Option<String> {

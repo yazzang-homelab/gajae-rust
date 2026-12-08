@@ -30,8 +30,28 @@ pub struct Outcome {
     pub aborted: bool,
     /// 첫 모델 요청 전의 설정 실패 요약(있으면 시놉시스가 그것을 싣는다).
     pub setup_failure: Option<String>,
+    /// 자동 재시도 실패: (시도 횟수, 선택적 failureClass, `#7798`).
+    pub retry_failure: Option<(u32, Option<String>)>,
     /// 자동 라우팅 증거: (티어, 실제로 돈 모델, 비고). 없으면 `<routing/>`을 내지 않는다.
     pub routing: Option<(String, String, String)>,
+}
+
+/// 원본 `modelFallbackLabel` (`task/provider-retry-status.ts`, `#7798`):
+/// `no_credentials` 또는 `/^[a-z][a-z_]{0,39}$/` 형식의 안전한 사유 토큰만 표시하고 자유 텍스트는 버린다.
+pub fn model_fallback_label(reason: Option<&str>) -> String {
+    let Some(r) = reason else { return "fell back".into() };
+    if r == "no_credentials" {
+        return "fell back — no credentials".into();
+    }
+    let bytes = r.as_bytes();
+    if !bytes.is_empty()
+        && bytes.len() <= 40
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..].iter().all(|b| b.is_ascii_lowercase() || *b == b'_')
+    {
+        return format!("fell back — {}", r.replace('_', " "));
+    }
+    "fell back".into()
 }
 
 /// 원본 `createSetupFailureSummary`의 정리·상한(280자·1024바이트, 넘으면 `…`). 비밀·경로 가리기는 이 재구현의 설정 실패 글(모델 선택자 문구)에
@@ -65,6 +85,12 @@ pub fn synopsis(o: &Outcome) -> String {
     if let Some(summary) = &o.setup_failure {
         // 시놉시스 틀은 `<`를 이스케이프하지 않으므로 먼저 바꾼다(원본 `escapeSynopsisText`).
         return format!("Task {status} during setup: {}", summary.replace('<', "&lt;"));
+    }
+    if let Some((attempt, failure_class)) = &o.retry_failure {
+        return match failure_class.as_deref().filter(|c| !c.is_empty()) {
+            Some(cls) => format!("Task {status}; retry stopped after attempt {attempt} ({cls})."),
+            None => format!("Task {status}; retry stopped after attempt {attempt}."),
+        };
     }
     if o.aborted {
         return format!("Task {status}; abort reason recorded.");
@@ -165,6 +191,7 @@ pub struct Snapshot {
     pub effective_model: Option<String>,
     pub requested_model: Option<String>,
     pub model_fell_back: bool,
+    pub model_fallback_reason: Option<String>,
     pub setup_failure: Option<String>,
     pub label: String,
 }
@@ -187,6 +214,7 @@ impl Snapshot {
             effective_model: None,
             requested_model: None,
             model_fell_back: false,
+            model_fallback_reason: None,
             setup_failure: None,
             label: "missing".into(),
         }
@@ -216,6 +244,7 @@ impl Snapshot {
             effective_model: Some(r.effective_model.clone()).filter(|m| !m.is_empty()),
             requested_model: r.requested_model.clone(),
             model_fell_back: r.model_fell_back,
+            model_fallback_reason: r.model_fallback_reason.clone(),
             setup_failure: r.setup_failure.as_deref().map(|f| sanitize_text(f, RECEIPT_PREVIEW_WIDTH)).filter(|f| !f.is_empty()),
             label: sanitize_text(&r.description, RECEIPT_PREVIEW_WIDTH),
         }
@@ -251,6 +280,9 @@ impl Snapshot {
             }
             if self.model_fell_back {
                 o.insert("modelFellBack".into(), json!(true));
+                if let Some(reason) = &self.model_fallback_reason {
+                    o.insert("modelFallbackReason".into(), json!(reason));
+                }
             }
         }
         if let Some(f) = &self.setup_failure {
@@ -268,7 +300,7 @@ pub fn snapshot_text(snapshots: &[Snapshot], title: &str) -> String {
         lines.push(format!("Agent: {} (bundled)", s.agent));
         if let Some(m) = &s.effective_model {
             lines.push(match s.requested_model.as_ref().filter(|_| s.model_fell_back) {
-                Some(from) => format!("Model: {m} (requested {from}, fell back — no credentials)"),
+                Some(from) => format!("Model: {m} (requested {from}, {})", model_fallback_label(s.model_fallback_reason.as_deref())),
                 None => format!("Model: {m}"),
             });
         }
@@ -311,7 +343,7 @@ mod tests {
 
     #[test]
     fn 요약은_원본_모양이다() {
-        let o = Outcome { id: "0-Probe".into(), agent: "executor".into(), status: "completed", output: Some((3, 94)), error: false, aborted: false, setup_failure: None, routing: None };
+        let o = Outcome { id: "0-Probe".into(), agent: "executor".into(), status: "completed", output: Some((3, 94)), error: false, aborted: false, setup_failure: None, retry_failure: None, routing: None };
         let text = task_summary(&[o], 1100);
         assert!(text.starts_with("<task-summary>\n<header>1/1 succeeded [1.1s]</header>\n\n<agent id=\"0-Probe\" agent=\"executor\">\n<status>completed</status>\n<meta lines=\"3\" size=\"94B\" />\n\n<synopsis ref=\"agent://0-Probe\">\nTask completed; output stored in agent://0-Probe (3 lines, 94 bytes).\n</synopsis>"), "{text}");
     }
@@ -323,8 +355,33 @@ mod tests {
         let capped = setup_failure_summary(&"가".repeat(400));
         assert_eq!(capped.chars().count(), 280);
         assert!(capped.ends_with('…'));
-        let o = Outcome { id: "0-P".into(), agent: "executor".into(), status: "failed", output: None, error: true, aborted: false, setup_failure: Some("x <y>".into()), routing: None };
+        let o = Outcome { id: "0-P".into(), agent: "executor".into(), status: "failed", output: None, error: true, aborted: false, setup_failure: Some("x <y>".into()), retry_failure: None, routing: None };
         assert_eq!(synopsis(&o), "Task failed during setup: x &lt;y>");
+    }
+
+    #[test]
+    fn model_fallback_label_and_retry_failure_class_synopsis() {
+        assert_eq!(model_fallback_label(Some("no_credentials")), "fell back — no credentials");
+        assert_eq!(model_fallback_label(Some("rate_limit")), "fell back — rate limit");
+        assert_eq!(model_fallback_label(Some("server")), "fell back — server");
+        assert_eq!(model_fallback_label(Some("free text with spaces")), "fell back");
+        assert_eq!(model_fallback_label(Some("UPPER")), "fell back");
+        assert_eq!(model_fallback_label(None), "fell back");
+
+        let o_cls = Outcome {
+            id: "0-R".into(),
+            agent: "executor".into(),
+            status: "failed",
+            output: None,
+            error: true,
+            aborted: false,
+            setup_failure: None,
+            retry_failure: Some((3, Some("rate_limit".into()))),
+            routing: None,
+        };
+        assert_eq!(synopsis(&o_cls), "Task failed; retry stopped after attempt 3 (rate_limit).");
+        let o_plain = Outcome { retry_failure: Some((2, None)), ..o_cls };
+        assert_eq!(synopsis(&o_plain), "Task failed; retry stopped after attempt 2.");
     }
 
     #[test]

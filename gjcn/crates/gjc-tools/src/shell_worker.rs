@@ -11,7 +11,7 @@
 //! macOS(Darwin 조상 추적·`libproc`)·Windows 경로는 옮기지 않았다(이 재구현은 Unix 전용이다). 고치기 어려운 합성 신호(SIGSEGV·SIGBUS·SIGFPE·SIGILL)는
 //! 감독자가 무시 처리기를 달지 않는다(달면 오류 명령이 무한 반복한다). 원본은 JS라 이 신호가 처리기로 가지 않는다.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,6 +84,14 @@ pub struct LedgerWire {
     pub token: String,
 }
 
+/// 원본 `ReleasedProcess` (`exec/bash-shell-release.ts`, #8102):
+/// 정상 종료된 명령이 실행되던 시점에 소유하고 있던 프로세스의 `(pid, incarnation)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasedProcess {
+    pub pid: i32,
+    pub incarnation: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Request {
@@ -98,6 +106,12 @@ pub enum Request {
     Run { token: String, id: u64, options: RunWire },
     Abort { token: String, id: u64 },
     Close { token: String, id: u64 },
+    /// 원본 `release` (#8102): 호스트가 정상 완료 뒤 보내면 감시자가 살아 있는 소유 프로세스를 고정해 감독자에게 넘긴다.
+    Release {
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        processes: Option<Vec<ReleasedProcess>>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,9 +262,194 @@ pub(crate) fn proc_pids() -> Vec<i32> {
     std::fs::read_dir("/proc").map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()).collect()).unwrap_or_default()
 }
 
-/// 이 프로세스의 직계 자식(감독자·감시자가 부분 재수확자라 고아가 여기로 온다)을 죽인다. 원본 `reapLinuxSubreaperChildren`.
-pub(crate) async fn reap_subreaper_children() {
+/// `getsid(2)`: `pid`의 세션 ID를 읽는다. 실패하면 `-1`.
+pub fn session_id_of(pid: i32) -> i32 {
+    if pid <= 0 {
+        return -1;
+    }
+    // SAFETY: `getsid`는 정수 pid만 받으며 메모리에 접근하지 않는다.
+    unsafe { libc::getsid(pid) }
+}
+
+/// 원본 `selectReleasedPids` (`exec/bash-shell-release.ts`, #8102):
+/// 셸 세션 밖에 있고 살아 있는 해제 프로세스(동일 incarnation)가 속한 세션의 후보 PID를 살려 둔다.
+/// 후보 세션을 먼저 읽은 뒤 해제 목록을 검사하고, 마지막에 후보의 incarnation을 다시 확인한다.
+pub fn select_released_pids(
+    candidates: &[ReleasedProcess],
+    released: &[ReleasedProcess],
+    shell_session_id: i32,
+    session_id_of: impl Fn(i32) -> i32,
+    incarnation_of: impl Fn(i32) -> Option<String>,
+) -> HashSet<i32> {
+    let mut detached: Vec<(&ReleasedProcess, i32)> = Vec::new();
+    for candidate in candidates {
+        let sid = session_id_of(candidate.pid);
+        if sid > 0 && sid != shell_session_id {
+            detached.push((candidate, sid));
+        }
+    }
+    let mut spared = HashSet::new();
+    if detached.is_empty() {
+        return spared;
+    }
+    let mut released_sessions = HashSet::new();
+    for member in released {
+        let sid = session_id_of(member.pid);
+        if sid <= 0 || sid == shell_session_id {
+            continue;
+        }
+        if incarnation_of(member.pid).as_deref() == Some(member.incarnation.as_str()) {
+            released_sessions.insert(sid);
+        }
+    }
+    for (candidate, sid) in detached {
+        if released_sessions.contains(&sid) && incarnation_of(candidate.pid).as_deref() == Some(candidate.incarnation.as_str()) {
+            spared.insert(candidate.pid);
+        }
+    }
+    spared
+}
+
+/// 원본 `signalOwnedProcessAlone` (#8102): 자손을 건드리지 않고 이 소유 프로세스 하나에만 SIGKILL을 보낸다.
+pub fn signal_owned_process_alone(owned: &Process) -> bool {
+    if owned.signal_root(libc::SIGKILL) {
+        return true;
+    }
+    let current = Process::from_pid(owned.pid()).map(|p| p.incarnation());
+    if current.as_deref() != Some(owned.incarnation().as_str()) {
+        return false;
+    }
+    // SAFETY: 같은 incarnation이 확인된 소유 프로세스에만 SIGKILL을 보낸다.
+    unsafe { libc::kill(owned.pid(), libc::SIGKILL) == 0 }
+}
+
+/// 원본 `sdkBrokerAgentDirFromArgs` (`exec/bash-shell-guardian.ts`, #7998):
+/// `... sdk broker-internal --agent-dir <dir>` 형태에서만 agent dir을 뽑는다.
+pub fn sdk_broker_agent_dir_from_args(args: &[String]) -> Option<&str> {
+    let index = args.iter().rposition(|a| a == "broker-internal")?;
+    if index < 1 || args.get(index - 1).map(String::as_str) != Some("sdk") || args.get(index + 1).map(String::as_str) != Some("--agent-dir") {
+        return None;
+    }
+    if args.len() != index + 3 {
+        return None;
+    }
+    args.get(index + 2).map(String::as_str).filter(|s| !s.is_empty())
+}
+
+/// 원본 `SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS` (#7998).
+pub const SPARED_SDK_BROKER_LOOKUP_TIMEOUT_MS: u64 = 1_000;
+
+/// 원본 `findSparedSdkBrokerPids` (#7998): 게시된 공유 SDK 브로커(pid + incarnation 일치)와 그 자손 PID를 수집한다.
+pub fn find_spared_sdk_broker_pids<D, L, I>(
+    owned: &[(i32, String, Vec<String>)],
+    read_discovery: D,
+    lineage: L,
+    incarnation_of: I,
+) -> HashSet<i32>
+where
+    D: Fn(&str) -> Option<(i32, String)>,
+    L: Fn(i32) -> Option<HashSet<i32>>,
+    I: Fn(i32) -> Option<String>,
+{
+    let mut spared = HashSet::new();
+    for (pid, incarnation, args) in owned {
+        let Some(agent_dir) = sdk_broker_agent_dir_from_args(args) else { continue };
+        let Some((disc_pid, disc_inc)) = read_discovery(agent_dir) else { continue };
+        if disc_pid != *pid || disc_inc != *incarnation {
+            continue;
+        }
+        let mut tree = lineage(*pid).unwrap_or_default();
+        tree.insert(*pid);
+        if incarnation_of(*pid).as_deref() != Some(incarnation.as_str()) {
+            continue;
+        }
+        spared.extend(tree);
+    }
+    spared
+}
+
+/// 게시된 SDK 브로커 discovery 파일(`<agent_dir>/sdk/broker.json`)에서 `(pid, incarnation)`을 읽는다.
+pub(crate) fn read_published_sdk_broker(agent_dir: &str) -> Option<(i32, String)> {
+    let path = std::path::Path::new(agent_dir).join("sdk").join("broker.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let pid = val.get("pid")?.as_i64().and_then(|p| i32::try_from(p).ok())?;
+    let inc = val.get("incarnation")?.as_str()?.to_string();
+    Some((pid, inc))
+}
+
+/// `/proc` 전체를 한 번 훑어 `root`와 그 모든 살아 있는 자손을 모은다.
+/// 커널에 `CONFIG_PROC_CHILDREN`이 없어 `/proc/<pid>/task/<tid>/children`이 비어 있어도 동작한다.
+pub(crate) fn process_subtree(root: Process) -> Vec<Process> {
+    let mut by_ppid: std::collections::HashMap<i32, Vec<(i32, u64)>> = std::collections::HashMap::new();
+    for pid in proc_pids() {
+        let Some(stat) = proc_stat(pid) else { continue };
+        by_ppid.entry(stat.ppid).or_default().push((pid, stat.start_time));
+    }
+    let mut visited = HashSet::new();
+    visited.insert(root.pid());
+    let mut tree = vec![root];
+    let mut idx = 0;
+    while idx < tree.len() {
+        let parent_pid = tree[idx].pid();
+        for child in tree[idx].children() {
+            if visited.insert(child.pid()) {
+                tree.push(child);
+            }
+        }
+        if let Some(children) = by_ppid.get(&parent_pid) {
+            for &(child_pid, start_time) in children {
+                if !visited.insert(child_pid) {
+                    continue;
+                }
+                let Some(again) = proc_stat(child_pid) else { continue };
+                if again.ppid != parent_pid || again.start_time != start_time {
+                    continue;
+                }
+                if let Some(child) = Process::from_pid(child_pid)
+                    && child.incarnation() == format!("linux:{start_time}")
+                {
+                    tree.push(child);
+                }
+            }
+        }
+        idx += 1;
+    }
+    tree
+}
+
+/// 이 프로세스의 직계 자식(감독자·감시자가 부분 재수확자라 고아가 여기로 온다)을 죽인다.
+/// 원본 `reapLinuxSubreaperChildren` (#8102): 해제된 세션의 살아 있는 프로세스는 살려 두고 나머지만 단독 종료한다.
+pub(crate) async fn reap_subreaper_children(released: &[ReleasedProcess]) {
     let me = std::process::id() as i32;
+    let shell_session_id = if released.is_empty() { -1 } else { session_id_of(me) };
+    let reap = |root: Process| {
+        if released.is_empty() || shell_session_id <= 0 {
+            root.kill_tree(Some(9));
+            return;
+        }
+        let tree = process_subtree(root);
+        let candidates: Vec<ReleasedProcess> = tree.iter().map(|p| ReleasedProcess { pid: p.pid(), incarnation: p.incarnation() }).collect();
+        let spared = select_released_pids(
+            &candidates,
+            released,
+            shell_session_id,
+            session_id_of,
+            |pid| Process::from_pid(pid).map(|p| p.incarnation()),
+        );
+        if spared.is_empty() {
+            if let Some(root) = tree.first() {
+                root.kill_tree(Some(9));
+            }
+            return;
+        }
+        for node in &tree {
+            if spared.contains(&node.pid()) {
+                continue;
+            }
+            signal_owned_process_alone(node);
+        }
+    };
     for wave in 0..3 {
         tokio::time::sleep(Duration::from_millis(if wave == 0 { 5 } else { 25 })).await;
         for pid in proc_pids() {
@@ -266,7 +465,7 @@ pub(crate) async fn reap_subreaper_children() {
             if let Some(owned) = Process::from_pid(pid)
                 && owned.incarnation() == format!("linux:{}", stat.start_time)
             {
-                owned.kill_tree(Some(9));
+                reap(owned);
             }
         }
     }
@@ -317,6 +516,12 @@ static TEST_WORKER_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::Onc
 /// `cargo build -p gjc-cli`(release면 `--release`)가 먼저 있어야 한다.
 pub fn test_sibling_gjcn() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
+    for ancestor in exe.ancestors().skip(1).take(6) {
+        let candidate = ancestor.join("gjcn");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
     let profile_dir = exe.parent().and_then(std::path::Path::parent).unwrap_or(std::path::Path::new("."));
     let path = profile_dir.join("gjcn");
     assert!(path.is_file(), "내장 셸 시험에는 같은 프로필의 gjcn이 필요하다: {} (cargo build -p gjc-cli 먼저)", path.display());
@@ -358,15 +563,28 @@ fn build_runtime() -> Option<tokio::runtime::Runtime> {
 }
 
 fn guardian_entry() -> u8 {
-    build_runtime().map_or(1, |rt| rt.block_on(crate::shell_chain::guardian_main()))
+    build_runtime().map_or(1, |rt| {
+        let code = rt.block_on(crate::shell_chain::guardian_main());
+        // `tokio::io::stdin()` 차단 스레드가 `Runtime::drop`을 영원히 붙잡지 않게 배경 종료한다.
+        rt.shutdown_background();
+        code
+    })
 }
 
 fn supervisor_entry() -> u8 {
-    build_runtime().map_or(1, |rt| rt.block_on(crate::shell_chain::supervisor_main()))
+    build_runtime().map_or(1, |rt| {
+        let code = rt.block_on(crate::shell_chain::supervisor_main());
+        rt.shutdown_background();
+        code
+    })
 }
 
 fn runtime_entry() -> u8 {
-    build_runtime().map_or(1, |rt| rt.block_on(runtime_main()))
+    build_runtime().map_or(1, |rt| {
+        let code = rt.block_on(runtime_main());
+        rt.shutdown_background();
+        code
+    })
 }
 
 // ─── 실행기(원본 bash-shell-worker.ts) ───
@@ -491,6 +709,11 @@ async fn runtime_main() -> u8 {
                     let _ = out.send(serde_json::to_string(&Response::Void { token: tk, id }).unwrap_or_default()).await;
                 });
             }
+            Request::Release { .. } => {
+                // 감독자가 소비하는 레코드다: 실행기에 도달해도 close로 빠지지 않게 오류로 거절한다(#8102).
+                send(&out_tx, &token, &|t| Response::Error { token: t, id: None, message: "Release records are not runtime requests.".into() }).await;
+                continue;
+            }
             Request::Close { token: t, id } => {
                 if token.as_deref() != Some(t.as_str()) {
                     send(&out_tx, &token, &|t| Response::Error { token: t, id: Some(id), message: "Invalid protocol token.".into() }).await;
@@ -513,4 +736,74 @@ async fn runtime_main() -> u8 {
         shell.close().await;
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_released_pids_spares_live_detached_sessions_and_drops_shell_or_recycled() {
+        let candidates = vec![
+            ReleasedProcess { pid: 100, incarnation: "linux:10".into() }, // 셸 세션 안 -> 차단
+            ReleasedProcess { pid: 200, incarnation: "linux:20".into() }, // 해제된 세션 200 -> 살림
+            ReleasedProcess { pid: 201, incarnation: "linux:21".into() }, // 같은 해제 세션 200의 자식 -> 살림
+            ReleasedProcess { pid: 300, incarnation: "linux:30".into() }, // 해제 멤버가 이미 죽어 incarnation 불일치 -> 차단
+            ReleasedProcess { pid: 400, incarnation: "linux:40".into() }, // 후보 자체가 재사용됨 -> 차단
+        ];
+        let released = vec![
+            ReleasedProcess { pid: 200, incarnation: "linux:20".into() },
+            ReleasedProcess { pid: 300, incarnation: "linux:30".into() },
+            ReleasedProcess { pid: 401, incarnation: "linux:41".into() },
+        ];
+        let sids = |pid: i32| match pid {
+            100 => 50,  // shell session
+            200 | 201 => 200,
+            300 => 300,
+            400 | 401 => 400,
+            _ => -1,
+        };
+        let incs = |pid: i32| match pid {
+            100 => Some("linux:10".into()),
+            200 => Some("linux:20".into()),
+            201 => Some("linux:21".into()),
+            300 => Some("linux:999".into()), // 재사용된 PID
+            400 => Some("linux:888".into()), // 후보 PID 재사용
+            401 => Some("linux:41".into()),
+            _ => None,
+        };
+        let spared = select_released_pids(&candidates, &released, 50, sids, incs);
+        assert!(spared.contains(&200) && spared.contains(&201), "{spared:?}");
+        assert!(!spared.contains(&100) && !spared.contains(&300) && !spared.contains(&400), "{spared:?}");
+    }
+
+    #[test]
+    fn sdk_broker_args_and_spared_lookup() {
+        let valid = vec!["gjcn".into(), "sdk".into(), "broker-internal".into(), "--agent-dir".into(), "/home/u/.gjc/agent".into()];
+        assert_eq!(sdk_broker_agent_dir_from_args(&valid), Some("/home/u/.gjc/agent"));
+        assert_eq!(sdk_broker_agent_dir_from_args(&["gjcn".into(), "sdk".into(), "broker-internal".into(), "--agent-dir".into(), "".into()]), None);
+        assert_eq!(sdk_broker_agent_dir_from_args(&["gjcn".into(), "sdk".into(), "broker-internal".into(), "--agent-dir".into(), "/a".into(), "--extra".into()]), None);
+        assert_eq!(sdk_broker_agent_dir_from_args(&["gjcn".into(), "other".into(), "broker-internal".into(), "--agent-dir".into(), "/a".into()]), None);
+
+        let owned = vec![
+            (500, "linux:50".into(), valid.clone()),
+            (501, "linux:51".into(), vec!["sleep".into(), "10".into()]),
+        ];
+        let spared = find_spared_sdk_broker_pids(
+            &owned,
+            |dir| (dir == "/home/u/.gjc/agent").then(|| (500, "linux:50".into())),
+            |pid| (pid == 500).then(|| HashSet::from([500, 502])),
+            |pid| (pid == 500).then(|| "linux:50".into()),
+        );
+        assert_eq!(spared, HashSet::from([500, 502]));
+
+        // incarnation이 달라지면(재사용된 PID) 살려 두지 않는다.
+        let recycled = find_spared_sdk_broker_pids(
+            &owned,
+            |_| Some((500, "linux:50".into())),
+            |_| Some(HashSet::from([500, 502])),
+            |_| Some("linux:other".into()),
+        );
+        assert!(recycled.is_empty());
+    }
 }

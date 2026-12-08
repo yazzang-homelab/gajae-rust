@@ -32,6 +32,18 @@ pub type ValueWriter = Rc<dyn Fn(&str, Value) -> Result<(), String>>;
 pub type ChangeHook = Rc<dyn Fn(&str, &Value)>;
 /// 테마 확정 콜백 `(경로, 테마, 이전 테마)`.
 pub type ThemeCommitHook = Rc<dyn Fn(&str, &str, &str) -> bool>;
+/// Result of delegating a `defaultThinkingLevel` selection to a session-owned control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThinkingCommitOutcome {
+    /// Committed synchronously; close the submenu and refresh immediately.
+    Committed,
+    /// In flight asynchronously; keep the submenu open until `SettingsSelector::finish_thinking_commit`.
+    Pending,
+    /// Rejected or failed; report error via `on_error` and keep the submenu open.
+    Failed(String),
+}
+/// Session-owned thinking level commit hook for `defaultThinkingLevel`.
+pub type ThinkingCommitHook = Rc<dyn Fn(&str) -> ThinkingCommitOutcome>;
 /// 문자열 하나를 받는 콜백.
 type StrHook = Box<dyn FnMut(&str)>;
 /// `(값, 편집 여부)`로 제출하는 콜백.
@@ -258,6 +270,12 @@ impl Component for SelectSubmenu {
 const STATUS_LINE_USAGE_MODE_ID: &str = "statusLine.usageMode";
 const APPEARANCE_ANCHORS: [&str; 6] = ["theme.dark", "theme.light", "ui.language", "symbolPreset", "colorBlindMode", "statusLine.preset"];
 
+struct PendingThinkingCommit {
+    submenu_id: u64,
+    value: String,
+    done: SubmenuDone,
+}
+
 /// 선택기가 공유하는 상태. 하위 메뉴·목록 콜백이 `Rc`로 붙잡는다.
 struct Shared {
     ctx: SettingsRuntimeContext,
@@ -269,6 +287,16 @@ struct Shared {
     text_input_active: Cell<bool>,
     /// UI 언어가 바뀌어 탭 막대를 다시 만들어야 한다.
     retab: Cell<bool>,
+    /// Optional session-owned commit hook for `defaultThinkingLevel`.
+    thinking_commit_hook: RefCell<Option<ThinkingCommitHook>>,
+    /// Optional render notification fired when an async thinking commit finishes.
+    on_render_requested: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Monotonic counter identifying each opened submenu instance.
+    next_submenu_id: Cell<u64>,
+    /// Currently open select submenu id (`None` once closed or cancelled).
+    active_submenu_id: Cell<Option<u64>>,
+    /// In-flight async thinking-level commit awaiting `finish_thinking_commit`.
+    pending_thinking_commit: RefCell<Option<PendingThinkingCommit>>,
 }
 
 impl Shared {
@@ -341,19 +369,60 @@ fn create_submenu(sh: &Rc<Shared>, def: SettingDef, current: String, done: Subme
     } else {
         None
     };
+    let submenu_id = sh.next_submenu_id.get().wrapping_add(1);
+    sh.next_submenu_id.set(submenu_id);
+    sh.active_submenu_id.set(Some(submenu_id));
     let before_theme = get_current_theme_name().unwrap_or_else(|| current.clone());
     let (s_sel, s_cancel) = (sh.clone(), sh.clone());
     let (done_sel, done_cancel) = (done.clone(), done);
     let current_for_commit = current.clone();
     let on_select = move |value: &str| {
         let sh = &s_sel;
+        if def.path == "defaultThinkingLevel" {
+            let hook = sh.thinking_commit_hook.borrow().clone();
+            if let Some(commit_hook) = hook {
+                if sh.pending_thinking_commit.borrow().as_ref().is_some_and(|p| p.submenu_id == submenu_id) {
+                    return;
+                }
+                // The session control owns admission, persistence, and publication.
+                // Keep the draft open until that transaction has succeeded.
+                match commit_hook(value) {
+                    ThinkingCommitOutcome::Committed => {
+                        if sh.active_submenu_id.get() == Some(submenu_id) {
+                            sh.active_submenu_id.set(None);
+                            done_sel(Some(value.to_string()), None);
+                            if let Some(req) = sh.on_render_requested.borrow().as_ref() {
+                                req();
+                            }
+                        }
+                    }
+                    ThinkingCommitOutcome::Pending => {
+                        *sh.pending_thinking_commit.borrow_mut() = Some(PendingThinkingCommit {
+                            submenu_id,
+                            value: value.to_string(),
+                            done: done_sel.clone(),
+                        });
+                    }
+                    ThinkingCommitOutcome::Failed(err) => {
+                        (sh.cb.on_error)(&err);
+                    }
+                }
+                return;
+            }
+        }
         if def.path == "modelProfile.default" {
+            if sh.active_submenu_id.get() == Some(submenu_id) {
+                sh.active_submenu_id.set(None);
+            }
             (sh.cb.on_change)(def.path, &Value::String(value.to_string()));
             done_sel(Some(value.to_string()), None);
             return;
         }
         if is_theme {
             if (sh.cb.on_theme_commit)(def.path, value, &current_for_commit) {
+                if sh.active_submenu_id.get() == Some(submenu_id) {
+                    sh.active_submenu_id.set(None);
+                }
                 done_sel(Some(value.to_string()), None);
             }
             return;
@@ -365,12 +434,18 @@ fn create_submenu(sh: &Rc<Shared>, def: SettingDef, current: String, done: Subme
                 if def.path == "ui.language" {
                     sh.retab.set(true);
                 }
+                if sh.active_submenu_id.get() == Some(submenu_id) {
+                    sh.active_submenu_id.set(None);
+                }
                 done_sel(Some(value.to_string()), None);
             }
             Err(e) => (sh.cb.on_error)(&e),
         }
     };
     let on_cancel = move || {
+        if s_cancel.active_submenu_id.get() == Some(submenu_id) {
+            s_cancel.active_submenu_id.set(None);
+        }
         if is_theme {
             (s_cancel.cb.on_theme_preview_cancel)(&before_theme);
         }
@@ -528,13 +603,62 @@ pub struct SettingsSelector {
 
 impl SettingsSelector {
     pub fn new(ctx: SettingsRuntimeContext, cb: SettingsCallbacks) -> Self {
-        let sh = Rc::new(Shared { ctx, cb, refresh: Cell::new(false), switch_to: Cell::new(None), text_input_active: Cell::new(false), retab: Cell::new(false) });
+        let sh = Rc::new(Shared {
+            ctx,
+            cb,
+            refresh: Cell::new(false),
+            switch_to: Cell::new(None),
+            text_input_active: Cell::new(false),
+            retab: Cell::new(false),
+            thinking_commit_hook: RefCell::new(None),
+            on_render_requested: RefCell::new(None),
+            next_submenu_id: Cell::new(0),
+            active_submenu_id: Cell::new(None),
+            pending_thinking_commit: RefCell::new(None),
+        });
         let tab_ids: Vec<&'static str> = SETTING_TABS.iter().map(|(id, _)| *id).filter(|id| *id != "notifications").collect();
         let tab_bar = Self::make_tab_bar(&sh, &tab_ids, 0);
         let list = Self::make_list(&sh, tab_ids[0]);
         let mut s = Self { container: Container::new(), sh, tab_ids, tab_bar, list, preview: None, tab_index: 0, initial_layout: true };
         s.layout();
         s
+    }
+
+    /// Delegate `defaultThinkingLevel` commits to a session-owned control (may complete async).
+    pub fn set_thinking_commit_hook(&mut self, hook: ThinkingCommitHook) {
+        *self.sh.thinking_commit_hook.borrow_mut() = Some(hook);
+    }
+
+    /// Register a callback invoked when an async thinking commit settles and requires a redraw.
+    pub fn set_on_render_requested(&mut self, hook: Rc<dyn Fn()>) {
+        *self.sh.on_render_requested.borrow_mut() = Some(hook);
+    }
+
+    /// Whether a `defaultThinkingLevel` commit is currently awaiting `finish_thinking_commit`.
+    pub fn is_thinking_commit_pending(&self) -> bool {
+        self.sh.pending_thinking_commit.borrow().is_some()
+    }
+
+    /// Complete an in-flight `defaultThinkingLevel` commit started via `ThinkingCommitOutcome::Pending`.
+    pub fn finish_thinking_commit(&mut self, result: Result<(), String>) {
+        let Some(pending) = self.sh.pending_thinking_commit.borrow_mut().take() else { return };
+        match result {
+            Err(err) => {
+                (self.sh.cb.on_error)(&err);
+            }
+            Ok(()) => {
+                if self.sh.active_submenu_id.get() != Some(pending.submenu_id) {
+                    return;
+                }
+                self.sh.active_submenu_id.set(None);
+                (pending.done)(Some(pending.value), None);
+                self.list.borrow_mut().flush_submenu_done();
+                self.apply_pending();
+                if let Some(req) = self.sh.on_render_requested.borrow().as_ref() {
+                    req();
+                }
+            }
+        }
     }
 
     fn make_tab_bar(sh: &Rc<Shared>, tab_ids: &[&'static str], initial: usize) -> Rc<RefCell<TabBar>> {
@@ -604,6 +728,7 @@ impl SettingsSelector {
         if let Some(index) = self.sh.switch_to.take() {
             self.tab_index = index.min(self.tab_ids.len() - 1);
             self.sh.text_input_active.set(false);
+            self.sh.active_submenu_id.set(None);
             self.list = Self::make_list(&self.sh, self.tab_ids[self.tab_index]);
             self.sh.refresh.set(false);
             self.initial_layout = false;

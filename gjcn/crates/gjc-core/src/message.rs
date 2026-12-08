@@ -67,6 +67,10 @@ pub struct ToolCall {
     /// 원본 `ToolCall.escapedUnicodeArgumentEvidence`: 이스케이프 증거. 저장·직렬화되지 않는 일시 값이다(원본은 열거되지 않는 속성).
     #[serde(skip)]
     pub escaped_unicode_argument_evidence: Option<UnicodeEscapeEvidence>,
+    /// 원본 `kProviderResolvedToolCall`(#7798, `antigravity-acp` agent 모드): 공급자 쪽에서 이미 실행을 마친 도구 호출.
+    /// 저장·직렬화되지 않으며 `gjc-agent`가 로컬에서 다시 실행하지 않도록 막는다.
+    #[serde(skip)]
+    pub provider_resolved: bool,
 }
 
 /// 원본 `UnicodeEscapePositionEvidence`. 문자와 경로는 프로세스 키로 섞은 태그로만 들고 다닌다(복원할 수 없다).
@@ -278,7 +282,15 @@ pub struct AssistantMessage {
     pub duration: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft: Option<u64>,
+    /// 이 응답을 만든 요청에 쓰인 저장 자격증명 행 ID(원본 `AssistantMessage.credentialId`, #8100).
+    /// 불투명한 비비밀 정수 ID만 저장하며 외부·환경변수 키일 때는 생략된다.
+    #[serde(rename = "credentialId", default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<i64>,
     pub timestamp: u64,
+    /// 원본 `thinkingPrefixInvalidated`(#8258): 압축 요약으로 앞 이력이 바뀌어 서명이 무효화된 유지 턴 표지.
+    /// 영구 저장되지 않으며 복제 시 그대로 따라간다.
+    #[serde(skip)]
+    pub thinking_prefix_invalidated: bool,
     /// 이 구현이 모르는 원본 필드(providerPayload 등)를 잃지 않고 왕복시킨다.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -299,9 +311,19 @@ impl AssistantMessage {
             error_status: None,
             duration: None,
             ttft: None,
+            credential_id: None,
             timestamp: now_ms(),
+            thinking_prefix_invalidated: false,
             extra: Default::default(),
         }
+    }
+    /// 원본 `markThinkingPrefixInvalidated`: 이 어시스턴트 메시지의 서명된 사고가 앞 대화 압축으로 무효화됐음을 표시한다.
+    pub fn mark_thinking_prefix_invalidated(&mut self) {
+        self.thinking_prefix_invalidated = true;
+    }
+    /// 원본 `isThinkingPrefixInvalidated`.
+    pub fn is_thinking_prefix_invalidated(&self) -> bool {
+        self.thinking_prefix_invalidated
     }
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
         self.content.iter().filter_map(|c| if let AssistantContent::ToolCall(t) = c { Some(t) } else { None })
@@ -386,5 +408,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.role(), "toolResult");
+    }
+
+    #[test]
+    fn credential_id_and_ephemeral_marks_serialization() {
+        let mut msg = AssistantMessage::empty("anthropic-messages", "anthropic", "claude-fable-5-2");
+        msg.credential_id = Some(42);
+        msg.mark_thinking_prefix_invalidated();
+        msg.content.push(AssistantContent::ToolCall(ToolCall {
+            id: "tc1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({}),
+            provider_resolved: true,
+            ..Default::default()
+        }));
+
+        let v = serde_json::to_value(&msg).unwrap();
+        assert_eq!(v["credentialId"], 42);
+        assert!(v.get("thinkingPrefixInvalidated").is_none());
+        assert!(v.get("thinking_prefix_invalidated").is_none());
+        assert!(v["content"][0].get("providerResolved").is_none());
+        assert!(v["content"][0].get("provider_resolved").is_none());
+
+        let cloned = msg.clone();
+        assert!(cloned.is_thinking_prefix_invalidated());
+        assert_eq!(cloned.credential_id, Some(42));
+        let AssistantContent::ToolCall(tc) = &cloned.content[0] else { panic!() };
+        assert!(tc.provider_resolved);
+
+        let decoded: AssistantMessage = serde_json::from_value(v).unwrap();
+        assert_eq!(decoded.credential_id, Some(42));
+        assert!(!decoded.is_thinking_prefix_invalidated());
+        let AssistantContent::ToolCall(tc_dec) = &decoded.content[0] else { panic!() };
+        assert!(!tc_dec.provider_resolved);
+
+        // Omitted when None
+        let empty = AssistantMessage::empty("antigravity-acp", "agy", "gemini-4-neon");
+        let empty_v = serde_json::to_value(&empty).unwrap();
+        assert!(empty_v.get("credentialId").is_none());
     }
 }

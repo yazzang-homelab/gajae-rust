@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use super::{SearchError, SearchParams, SearchResponse, compat, providers};
 
 /// 원본 `CONFIGURABLE_SEARCH_PROVIDER_IDS`.
-pub const CONFIGURABLE: [&str; 17] = [
-    "duckduckgo", "insane", "exa", "brave", "jina", "kimi", "zai", "anthropic", "perplexity", "gemini", "codex", "xai", "tavily", "parallel", "kagi", "synthetic", "searxng",
+pub const CONFIGURABLE: [&str; 18] = [
+    "duckduckgo", "insane", "exa", "brave", "jina", "kimi", "zai", "anthropic", "perplexity", "gemini", "codex", "xai", "tavily", "parallel", "kagi", "synthetic", "searxng", "keenable",
 ];
 
 /// 설정에서 읽은 검색 정책(원본 `searchPolicyFromSettings`).
@@ -38,6 +38,7 @@ pub struct ActiveModel {
 #[derive(Debug, Clone)]
 pub enum Provider {
     DuckDuckGo,
+    Keenable,
     OpenAiCompatible,
     Brave,
     Jina,
@@ -63,6 +64,7 @@ pub fn label_of(id: &str) -> String {
         "kagi" => "Kagi",
         "synthetic" => "Synthetic",
         "searxng" => "SearXNG",
+        "keenable" => "Keenable",
         "duckduckgo" => "DuckDuckGo",
         "insane" => "Insane",
         "openai-compatible" => "OpenAI-compatible",
@@ -75,6 +77,7 @@ impl Provider {
     pub fn id(&self) -> &str {
         match self {
             Self::DuckDuckGo => "duckduckgo",
+            Self::Keenable => "keenable",
             Self::OpenAiCompatible => "openai-compatible",
             Self::Brave => "brave",
             Self::Jina => "jina",
@@ -90,6 +93,7 @@ impl Provider {
     pub async fn search(&self, p: &SearchParams) -> Result<SearchResponse, SearchError> {
         match self {
             Self::DuckDuckGo => providers::duckduckgo(p).await,
+            Self::Keenable => providers::keenable(p).await,
             Self::OpenAiCompatible => compat::search(p).await,
             Self::Brave => providers::brave(p).await,
             Self::Jina => providers::jina(p).await,
@@ -101,6 +105,7 @@ impl Provider {
     fn from_id(id: &str) -> Self {
         match id {
             "duckduckgo" => Self::DuckDuckGo,
+            "keenable" => Self::Keenable,
             "openai-compatible" => Self::OpenAiCompatible,
             "brave" => Self::Brave,
             "jina" => Self::Jina,
@@ -121,7 +126,7 @@ fn env(name: &str) -> bool {
 /// 공급자가 지금 쓸 수 있는가(원본 `isAvailable`). 저장된 자격(`agent.db`)은 보지 않고 환경 변수만 본다.
 fn is_available(id: &str, settings_exa: bool) -> bool {
     match id {
-        "duckduckgo" | "insane" => true,
+        "duckduckgo" | "insane" | "keenable" => true,
         "brave" => env("BRAVE_API_KEY"),
         "jina" => env("JINA_API_KEY"),
         "tavily" => env("TAVILY_API_KEY"),
@@ -151,7 +156,7 @@ fn model_provider_to_search(provider: &str) -> Option<&'static str> {
         "openai" | "openai-codex" | "openai-responses" => "codex",
         "xai" => "xai",
         "anthropic" => "anthropic",
-        "google" | "google-gemini-cli" | "google-antigravity" | "gemini" => "gemini",
+        "google" | "gemini" => "gemini",
         "moonshot" | "kimi-code" | "kimi" => "kimi",
         "zai" => "zai",
         "perplexity" => "perplexity",
@@ -165,7 +170,7 @@ fn is_anthropic_wire(api: &str) -> bool {
 }
 
 fn is_google_wire(api: &str) -> bool {
-    matches!(api, "google-generative-ai" | "google-generative-language" | "gemini-wire" | "google-vertex" | "google-gemini-cli")
+    matches!(api, "google-generative-ai" | "google-generative-language" | "gemini-wire" | "google-vertex")
 }
 
 fn is_generative_language_wire(api: &str) -> bool {
@@ -207,7 +212,7 @@ fn is_official_gemini_base_url(base: &str) -> bool {
     if base.trim().is_empty() {
         return true;
     }
-    normalized_host(base).is_some_and(|h| ["cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "daily-cloudcode-pa.sandbox.googleapis.com", "generativelanguage.googleapis.com"].contains(&h.as_str()))
+    normalized_host(base).is_some_and(|h| h == "generativelanguage.googleapis.com")
 }
 
 fn is_official_xai_base_url(base: &str) -> bool {
