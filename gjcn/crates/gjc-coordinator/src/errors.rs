@@ -5,7 +5,7 @@ use gjc_sdk::SdkError;
 use serde_json::{Value, json};
 
 /// 원본 `PUBLIC_ERROR_MESSAGES`: 코드 → 공개 문구(표 순서 그대로).
-pub const PUBLIC_ERROR_MESSAGES: [(&str, &str); 70] = [
+pub const PUBLIC_ERROR_MESSAGES: [(&str, &str); 71] = [
     ("invalid_input", "Coordinator request input is invalid."),
     ("turn_not_active", "Feedback requires the selected active turn; no new coordinator turn was created."),
     ("invalid_request", "Coordinator request is invalid."),
@@ -39,6 +39,7 @@ pub const PUBLIC_ERROR_MESSAGES: [(&str, &str); 70] = [
     ("broker_discovery_unavailable", "SDK broker discovery is unavailable."),
     ("broker_request_unavailable", "SDK broker request is unavailable."),
     ("broker_transport_unavailable", "SDK broker transport is unavailable."),
+    ("legacy_lifecycle_ambiguous", "SDK broker refused lifecycle admission because legacy lifecycle history cannot prove this target is unrelated."),
     ("startup_admission_timeout", "SDK host startup was not admitted before the queue wait cutoff."),
     ("startup_admission_refused", "SDK host startup was refused because the broker no longer owns the session root."),
     ("worktree_in_use", "The requested worktree is already held by another live session."),
@@ -185,5 +186,60 @@ pub fn to_broker_error(stage: BrokerStage, error: &SdkError) -> Failure {
             }
         }
         BrokerStage::Connect | BrokerStage::Close => Failure::coded("broker_transport_unavailable", "SDK broker transport is unavailable."),
+    }
+}
+
+/// 원본 `isTransientDelegateAuthorityFailure`:
+/// A legacy-history fence is refused before broker admission, so it carries no
+/// effect and may clear once an operator reconciles the ledger. It stays
+/// retryable under its key exactly like the `unavailable` it used to collapse into.
+pub fn is_transient_delegate_authority_failure(response: &Value) -> bool {
+    if response.get("ok").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    matches!(response.pointer("/error/code").and_then(Value::as_str), Some("unavailable" | "legacy_lifecycle_ambiguous"))
+}
+
+/// 원본 `isRetirementRetryable`: retirement mutation 실패 응답을 동일 키로 재시도할 수 있는지.
+pub fn is_retirement_retryable(response: &Value) -> bool {
+    matches!(
+        response.pointer("/error/code").and_then(Value::as_str),
+        Some(
+            "protocol_error"
+                | "terminal_uncertain"
+                | "state_corrupt"
+                | "unavailable"
+                | "legacy_lifecycle_ambiguous"
+                | "broker_unavailable"
+                | "broker_request_unavailable"
+                | "broker_transport_unavailable"
+                | "endpoint_stale"
+                | "retirement_proof_stale"
+                | "not_found"
+                | "live_session"
+        )
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_lifecycle_ambiguous_is_public_and_retryable() {
+        assert_eq!(public_error_code("legacy_lifecycle_ambiguous"), "legacy_lifecycle_ambiguous");
+        assert_eq!(
+            public_message("legacy_lifecycle_ambiguous"),
+            "SDK broker refused lifecycle admission because legacy lifecycle history cannot prove this target is unrelated."
+        );
+        let resp = public_error(&Failure::coded("legacy_lifecycle_ambiguous", "raw detail"));
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["error"]["code"], "legacy_lifecycle_ambiguous");
+        assert!(is_transient_delegate_authority_failure(&resp));
+        assert!(is_retirement_retryable(&resp));
+        assert!(!is_transient_delegate_authority_failure(&json!({"ok": true})));
+        assert!(!is_transient_delegate_authority_failure(&json!({"ok": false, "error": {"code": "invalid_input"}})));
+        assert!(is_retirement_retryable(&json!({"ok": false, "error": {"code": "live_session"}})));
+        assert!(!is_retirement_retryable(&json!({"ok": false, "error": {"code": "invalid_input"}})));
     }
 }

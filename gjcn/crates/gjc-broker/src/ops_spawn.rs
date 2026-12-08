@@ -8,7 +8,7 @@
 //! 옮기지 않은 것(PROGRESS.md의 "spawn 권한" 절): tmux/psmux 기판(항상 headless), `modelPreset`(프로필 검증이 호스트 쪽 몫이라 `unavailable`로 거절),
 //! 관리형 작업 DAG(`task.dag`) 시도와의 충돌 검사(등록 색인 파일이 있으면 닫힌 채로 거절), 호스트의 시작 실패 산출물 읽기(실패 사유는 항상 시간 초과).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,22 +16,36 @@ use std::time::{Duration, Instant};
 
 use gjc_sdk::Client;
 use gjc_sdk_state::index::IndexedSession;
+use gjc_sdk_state::process::{ProcessObservation, observe_process};
 use serde_json::{Map, Value, json};
 
 use crate::ledger::{Metadata, canonical_json};
 use crate::lifecycle;
 use crate::ops_endpoint::is_canonical_session_id;
 use crate::ops_lifecycle::js_resolve;
-use crate::spawn_authority::{Decision, SpawnStore, Transition};
+use crate::spawn_authority::{Decision, SpawnStore, Transition, canonical_state_root_identity};
 use crate::spawn_substrate::{self, LaunchSpec, Launched, Verdict};
 use crate::{Broker, error_reply, now_ms, ok_reply};
 
 pub(crate) const MAX_IDEMPOTENCY_KEY_LENGTH: usize = 512;
 const REGISTRATION_POLL: Duration = Duration::from_millis(50);
+/// 초기 마감 직후 호스트가 등록을 마쳤을 때 재확인하는 유예(원본 `SPAWN_LATE_REGISTRATION_RECHECK_MS`, #7964/#7977).
+pub(crate) const SPAWN_LATE_REGISTRATION_RECHECK_MS: u64 = 20_000;
+/// 후기 재확인 한 번의 색인 읽기 시작 한도(원본 `SPAWN_LATE_RECHECK_PROBE_MS`).
+pub(crate) const SPAWN_LATE_RECHECK_PROBE_MS: u64 = 250;
 const PROMPT_EXCHANGE_TIMEOUT: Duration = Duration::from_millis(10_000);
 const CLOSE_EXCHANGE_TIMEOUT: Duration = Duration::from_millis(2_000);
 /// 원본 `BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD`.
 const CLOSE_CAPABILITY_FIELD: &str = "__gjcBrokerCloseCapability";
+
+/// 후기 등록 재확인 실패 분류(원본 `SpawnRegistrationMiss`, #7964/#7977/#8199).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpawnRegistrationMiss {
+    Absent,
+    Mismatch,
+    Inconclusive,
+    Unconfirmed,
+}
 
 /// 브로커가 들고 있는 spawn 상태: 권한 장부(시작 때 연다)와 진행 중 요청.
 #[derive(Default)]
@@ -438,6 +452,94 @@ fn registration_matches(row: &IndexedSession, child: &str, cwd: &str, state_root
         && same_path(&locator(row, "stateRoot"), state_root)
 }
 
+/// 특정 세션만 범위 제한하여 색인을 읽는다(원본 `refresh({ readStartDeadlineAt })` + `listSessionIdentities(undefined, sessionIds)`).
+fn scoped_identities_started_by(broker: &Broker, session_id: &str, read_start_deadline: Instant) -> Result<Vec<IndexedSession>, String> {
+    let mut guard = broker.query.index.lock().map_err(|_| "index mutex poisoned".to_string())?;
+    if guard.is_none() {
+        *guard = Some(gjc_sdk_state::index::SessionIndex::new(&broker.settings.agent_dir)?);
+    }
+    let index = guard.as_mut().ok_or("index missing")?;
+    index.refresh_started_by(read_start_deadline)?;
+    let filter: HashSet<String> = [session_id.to_string()].into_iter().collect();
+    Ok(index.list_session_identities_for(None, &filter))
+}
+
+type LateSpawnMiss = (SpawnRegistrationMiss, Option<Box<crate::startup_failure::Evidence>>);
+
+/// 원본 `#awaitLateSpawnHostVerdict`(#7964/#7977/#8199): 초기 마감 직후 호스트가 `.lifecycle.committed`/준비 표지를
+/// 남겼거나 실패 증거 없이 살아 있으면 유예 구간 동안 색인 재확인을 수행하고, 승격 중이라도 검증된 시작 실패 증거를 보존한다.
+fn await_late_spawn_host_verdict(
+    broker: &Broker,
+    child: &str,
+    cwd: &str,
+    state_root: &str,
+    owner: (u32, &str),
+    marker: &str,
+    recheck_window: Duration,
+) -> Result<(Pin, IndexedSession), LateSpawnMiss> {
+    let root_path = Path::new(state_root);
+    let mut observed_failure: Option<Box<crate::startup_failure::Evidence>> = None;
+    let recheck_deadline = Instant::now() + recheck_window;
+    let mut saw_index_error = false;
+    loop {
+        if observed_failure.is_none()
+            && let Some(ev) = crate::startup_failure::read(root_path, child, marker, owner.0, owner.1)
+        {
+            observed_failure = Some(Box::new(ev));
+        }
+        let slice_deadline = (Instant::now() + Duration::from_millis(SPAWN_LATE_RECHECK_PROBE_MS)).min(recheck_deadline);
+        match scoped_identities_started_by(broker, child, slice_deadline) {
+            Ok(rows) => {
+                if let Some(row) = rows.into_iter().find(|r| registration_matches(r, child, cwd, state_root, owner, marker))
+                    && let Some(incarnation) = recorded_incarnation(&row).map(str::to_string)
+                {
+                    let pin = Pin {
+                        session_id: row.session_id.clone(),
+                        endpoint_generation: row.endpoint_generation,
+                        pid: row.pid,
+                        incarnation,
+                        cwd: locator(&row, "cwd"),
+                        state_root: locator(&row, "stateRoot"),
+                    };
+                    return Ok((pin, row));
+                }
+            }
+            Err(_) => {
+                saw_index_error = true;
+            }
+        }
+        let committed = lifecycle::has_startup_commit(root_path, child, marker, owner.0, owner.1);
+        let ready = lifecycle::has_readiness_marker(root_path, child);
+        let has_failure = observed_failure.is_some() || lifecycle::has_failure_evidence(root_path, child, marker);
+        let proc_obs = observe_process(f64::from(owner.0), Some(owner.1));
+        // 커밋·준비 표지가 없고 실패 증거가 있거나 프로세스가 이미 종료됐으면 더 기다리지 않는다.
+        if !committed && !ready && (has_failure || proc_obs == ProcessObservation::Exited) {
+            let miss = if observed_failure.is_some() || has_failure {
+                SpawnRegistrationMiss::Absent
+            } else if saw_index_error {
+                SpawnRegistrationMiss::Unconfirmed
+            } else {
+                SpawnRegistrationMiss::Absent
+            };
+            return Err((miss, observed_failure));
+        }
+        if Instant::now() >= recheck_deadline {
+            let miss = if saw_index_error {
+                SpawnRegistrationMiss::Unconfirmed
+            } else if proc_obs == ProcessObservation::Uncertain {
+                SpawnRegistrationMiss::Inconclusive
+            } else if committed || ready {
+                SpawnRegistrationMiss::Mismatch
+            } else {
+                SpawnRegistrationMiss::Absent
+            };
+            return Err((miss, observed_failure));
+        }
+        let left = recheck_deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(REGISTRATION_POLL.min(left));
+    }
+}
+
 /// 원본 `#awaitSpawnHostRegistration`: 마감까지 50ms마다 색인에서 정확한 행을 찾는다.
 fn await_registration(broker: &Broker, child: &str, cwd: &str, state_root: &str, owner: (u32, &str), marker: &str, deadline_at: i64) -> Option<(Pin, IndexedSession)> {
     let past = || i64::try_from(now_ms()).unwrap_or(i64::MAX) >= deadline_at;
@@ -714,10 +816,29 @@ fn drive_steps(broker: &Arc<Broker>, store: &Arc<SpawnStore>, identity: &str, tr
             return Err("Lifecycle marker deadline expired".into());
         }
         let registration = await_registration(broker, &prep.id, &prep.cwd.to_string_lossy(), &prep.root.to_string_lossy(), (pid, &incarnation), &prep.effect_marker, prep.semantic_ready_deadline_at);
-        let Some((pin, _row)) = registration.filter(|_| i64::try_from(now_ms()).unwrap_or(i64::MAX) < prep.semantic_ready_deadline_at) else {
-            let release = release_unowned(track.launched.as_ref());
-            let failure = failure_of(&kind, "child_registration_timeout", "session.spawn child host did not register before the bounded admission deadline");
-            return reject_or_uncertain(store, identity, track, release, failure, "session.spawn child registration is uncertain (substrate release could not be proven)");
+        let registration = match registration.filter(|_| i64::try_from(now_ms()).unwrap_or(i64::MAX) < prep.semantic_ready_deadline_at) {
+            Some(found) => Ok(found),
+            None => await_late_spawn_host_verdict(
+                broker,
+                &prep.id,
+                &prep.cwd.to_string_lossy(),
+                &prep.root.to_string_lossy(),
+                (pid, &incarnation),
+                &prep.effect_marker,
+                Duration::from_millis(SPAWN_LATE_REGISTRATION_RECHECK_MS),
+            ),
+        };
+        let (pin, _row) = match registration {
+            Ok(found) => found,
+            Err((_miss, observed_failure)) => {
+                let release = release_unowned(track.launched.as_ref());
+                let (code, msg) = match observed_failure.as_ref().and_then(|ev| ev.artifact.get("message").and_then(Value::as_str)) {
+                    Some(reason) => ("child_startup_failed", reason.to_string()),
+                    None => ("child_registration_timeout", "session.spawn child host did not register before the bounded admission deadline".to_string()),
+                };
+                let failure = failure_of(&kind, code, &msg);
+                return reject_or_uncertain(store, identity, track, release, failure, "session.spawn child registration is uncertain (substrate release could not be proven)");
+            }
         };
         pinned = Some(pin.clone());
         let now = now_ms();
@@ -738,6 +859,9 @@ fn drive_steps(broker: &Arc<Broker>, store: &Arc<SpawnStore>, identity: &str, tr
         authority.insert("endpointIncarnation".into(), pin.incarnation.clone().into());
         authority.insert("endpointCwd".into(), pin.cwd.clone().into());
         authority.insert("endpointStateRoot".into(), pin.state_root.clone().into());
+        if let Some(root_identity) = canonical_state_root_identity(&pin.state_root) {
+            authority.insert("endpointStateRootIdentity".into(), root_identity.into());
+        }
         authority.insert("closeState".into(), "active".into());
         authority.insert("createdAt".into(), now.into());
         authority.insert("updatedAt".into(), now.into());
@@ -980,6 +1104,15 @@ fn close_host_gracefully(broker: &Broker, authority: &Value, proof: &Value) -> V
 
 /// 원본 `#closeSpawnAuthority`: 정확히 다시 증명한 기판만 바꾼다. 신원이 어긋나면 불확실을 남기고 이름·PID만으로는 치우지 않는다. 반복 닫기는 안전하게 재생된다.
 pub(crate) fn close_spawn_authority(broker: &Broker, store: &SpawnStore, identity: &str) -> CloseOutcome {
+    close_spawn_authority_with_proof(broker, store, identity, None)
+}
+
+fn close_spawn_authority_with_proof(
+    broker: &Broker,
+    store: &SpawnStore,
+    identity: &str,
+    idle_host_exited: Option<&IndexedSession>,
+) -> CloseOutcome {
     let Some(claim) = store.claim(identity) else { return CloseOutcome::Retained };
     let authority = store.authority(identity);
     if state_of(&claim) == "closed" && authority.as_ref().is_none_or(|a| text(a, "closeState") == Some("closed")) {
@@ -1037,8 +1170,13 @@ pub(crate) fn close_spawn_authority(broker: &Broker, store: &SpawnStore, identit
         }
     }
     // headless 자식은 그 정확한 프로세스가 사라졌다는 증명으로 닫힌다: 스스로 먼저 끝난 자식도 신호 없이 닫힌다.
-    let mut current = if verdict == Verdict::Verified { close_host_gracefully(broker, &authority, &proof) } else { verdict };
-    if current == Verdict::Verified {
+    // `ifIdle: true`로 호스트를 먼저 종료한 경우(`idle_host_exited`)에는 이미 호스트가 유휴 종료했으므로 추가 graceful close를 생략한다.
+    let mut current = if verdict == Verdict::Verified && idle_host_exited.is_none() {
+        close_host_gracefully(broker, &authority, &proof)
+    } else {
+        verdict
+    };
+    if current == Verdict::Verified && idle_host_exited.is_none() {
         let _ = spawn_substrate::close(&proof);
         current = spawn_substrate::verify(&proof);
     }
@@ -1067,7 +1205,12 @@ fn static_state(state: &str) -> &'static str {
 }
 
 /// 원본 `#maybeCloseSpawnChild`: spawn으로 만든 자식의 `session.close`는 claim/authority를 거친다. 아니면 `None`(일반 경로).
-pub(crate) fn maybe_close_child(broker: &Broker, input: &Map<String, Value>) -> Option<Map<String, Value>> {
+/// `idle_host_exited`가 주어지면 `ifIdle: true` 호스트 선종료 증명을 사용해 권한을 닫는다(#7540).
+pub(crate) fn maybe_close_child(
+    broker: &Broker,
+    input: &Map<String, Value>,
+    idle_host_exited: Option<&IndexedSession>,
+) -> Option<Map<String, Value>> {
     let store = broker.spawn_store()?;
     // 일반 정규화가 받아 주는 `id` 별칭도 같은 값으로 읽는다(원본 5550 앞의 주석).
     let supplied: Vec<&Value> = ["sessionId", "id"].iter().filter_map(|k| input.get(*k)).collect();
@@ -1078,7 +1221,7 @@ pub(crate) fn maybe_close_child(broker: &Broker, input: &Map<String, Value>) -> 
     };
     let claim = store.claims().into_iter().find(|c| text(c, "childId") == Some(session_id))?;
     let identity = text(&claim, "lifecycleIdentity").unwrap_or_default().to_string();
-    Some(match close_spawn_authority(broker, &store, &identity) {
+    Some(match close_spawn_authority_with_proof(broker, &store, &identity, idle_host_exited) {
         CloseOutcome::Closed => ok_reply(json!({"code": "spawn_child_closed", "sessionId": session_id})),
         CloseOutcome::Uncertain => fail("terminal_uncertain", "session.close substrate identity could not be re-proven"),
         CloseOutcome::Retained => fail("close_refused", "session.close could not complete for the spawned child"),

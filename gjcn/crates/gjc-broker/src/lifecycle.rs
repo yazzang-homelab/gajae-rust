@@ -33,6 +33,8 @@ pub const MAX_READINESS_TIMEOUT_MS: i64 = 60_000;
 const MAX_RECEIVED_AT_SKEW_MS: i64 = 5_000;
 /// 닫기 요청 뒤 호스트가 내려가길 기다리는 시간(원본 `CLOSE_TIMEOUT_MS`).
 const CLOSE_TIMEOUT_MS: u64 = 2_000;
+/// 다중 세션 소유자 제자리 닫기 대기 시간(원본 `OWNER_CLOSE_TIMEOUT_MS`, #8161).
+pub const OWNER_CLOSE_TIMEOUT_MS: u64 = 7_000;
 const POLL_MS: u64 = 25;
 /// 자식 stderr 꼬리(원본 `CHILD_STDERR_TAIL_BYTES`).
 const STDERR_TAIL_BYTES: usize = 4_096;
@@ -76,6 +78,77 @@ pub fn marker_path(state_root: &Path, id: &str) -> PathBuf {
 
 pub fn ready_marker_path(state_root: &Path, id: &str) -> PathBuf {
     state_root.join("sdk").join(format!("{id}.lifecycle.ready.json"))
+}
+
+/// 원본 `lifecycleStartupCommitName`: `.json` 접미사가 없는 시작 확정 파일(`<stateRoot>/sdk/<id>.lifecycle.committed`).
+pub fn startup_commit_path(state_root: &Path, id: &str) -> PathBuf {
+    state_root.join("sdk").join(format!("{id}.lifecycle.committed"))
+}
+
+/// 원본 `writeStartupCommit`: 호스트가 효과 표지 해시·pid·incarnation을 정규 JSON으로 원자적 기록한다.
+pub fn write_startup_commit(state_root: &Path, id: &str, effect_marker: &str, pid: u32, incarnation: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let directory = state_root.join("sdk");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory).map_err(|e| e.to_string())?;
+    let body = canonical_json(&json!({
+        "effectMarkerSha256": crate::ledger::sha256_hex(effect_marker),
+        "incarnation": incarnation,
+        "pid": pid,
+    }));
+    let temp = directory.join(format!(".{id}.lifecycle.committed.{}.tmp", crate::rand_hex(8)));
+    let res = (|| -> std::io::Result<()> {
+        let mut handle = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        handle.write_all(body.as_bytes())?;
+        handle.sync_all()?;
+        std::fs::rename(&temp, startup_commit_path(state_root, id))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    res.map_err(|e| e.to_string())
+}
+
+/// 시작 확정 파일이 정확히 이 효과 표지·pid·incarnation의 정규 JSON인지 검증한다.
+pub fn has_startup_commit(state_root: &Path, id: &str, effect_marker: &str, pid: u32, incarnation: &str) -> bool {
+    let path = startup_commit_path(state_root, id);
+    let Ok(bytes) = crate::ledger::read_bounded_regular_file(&path, 4096) else { return false };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return false };
+    let expected = canonical_json(&json!({
+        "effectMarkerSha256": crate::ledger::sha256_hex(effect_marker),
+        "incarnation": incarnation,
+        "pid": pid,
+    }));
+    text == expected
+}
+
+/// 시작 확정 파일을 제거한다(호스트 롤백·정리용).
+pub fn remove_startup_commit(state_root: &Path, id: &str) {
+    let _ = std::fs::remove_file(startup_commit_path(state_root, id));
+}
+
+/// 시작 실패 영수증 또는 승격 중(`.promoting`) 파일이 존재하는지 확인한다.
+pub fn has_failure_evidence(state_root: &Path, id: &str, effect_marker: &str) -> bool {
+    let path = crate::startup_failure::failure_path(state_root, id, effect_marker);
+    let promoting = PathBuf::from(format!("{}.promoting", path.display()));
+    std::fs::symlink_metadata(&path).is_ok() || std::fs::symlink_metadata(&promoting).is_ok()
+}
+
+/// 준비 완료 표지 파일(`<id>.lifecycle.ready.json`)이 존재하는지 확인한다.
+pub fn has_readiness_marker(state_root: &Path, id: &str) -> bool {
+    std::fs::symlink_metadata(ready_marker_path(state_root, id)).is_ok()
+}
+
+/// 호스트가 읽는 `GJC_SDK_LIFECYCLE_REQUEST`를 파싱하되 `body` 필드가 들어 있으면 거절한다(원본 `readSessionLifecycleLaunchRequest`).
+pub fn parse_lifecycle_launch_request(raw: &str) -> Result<Map<String, Value>, String> {
+    let parsed: Value = serde_json::from_str(raw).map_err(|e| format!("Invalid lifecycle launch request: {e}"))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("Lifecycle launch request must be an object.".into());
+    };
+    if obj.contains_key("body") {
+        return Err("body is supported only by session.revise, not lifecycle launch requests.".into());
+    }
+    Ok(obj.clone())
 }
 
 /// 원본 `canonicalJson({pid, effectMarker, incarnation})`.
@@ -150,9 +223,10 @@ pub struct Launch {
     /// `--resume`에 줄 기록 경로.
     pub session_path: Option<String>,
     pub session_identity: Option<Value>,
-    /// `--fork`에 줄 원본 기록 경로.
+    /// `--fork`에 줄 원본 기록 경로와 정확한 분기 엔트리 id.
     pub source_session_path: Option<String>,
     pub source_session_id: Option<String>,
+    pub source_entry_id: Option<String>,
     pub source_session_identity: Option<Value>,
     pub model_id: Option<String>,
     pub model_preset: Option<String>,
@@ -286,6 +360,7 @@ fn launch_request(launch: &Launch, marker: &str) -> String {
     for (key, value) in [
         ("sourceSessionId", launch.source_session_id.clone().map(Value::from)),
         ("sourceSessionPath", launch.source_session_path.clone().map(Value::from)),
+        ("sourceEntryId", launch.source_entry_id.clone().map(Value::from)),
         ("sourceSessionIdentity", launch.source_session_identity.clone()),
         ("sessionPath", launch.session_path.clone().map(Value::from)),
         ("sessionIdentity", launch.session_identity.clone()),
@@ -332,6 +407,7 @@ pub(crate) fn prepare_spawn_child(broker: &Broker, cwd: &Path, model_id: Option<
         session_identity: None,
         source_session_path: None,
         source_session_id: None,
+        source_entry_id: None,
         source_session_identity: None,
         model_id: model_id.map(str::to_string),
         model_preset: model_preset.map(str::to_string),
@@ -417,6 +493,7 @@ fn terminate(child: &mut Child_, launch: &Launch) -> bool {
         }
         let _ = std::fs::remove_file(ready_marker_path(&launch.root, &launch.id));
         let _ = std::fs::remove_file(marker_path(&launch.root, &launch.id));
+        remove_startup_commit(&launch.root, &launch.id);
     }
     dead
 }
@@ -596,71 +673,195 @@ fn index_record(broker: &Broker, id: &str) -> Result<Option<gjc_sdk_state::index
     broker.index_list_blocking(true).map(|list| list.sessions.into_iter().find(|s| s.session_id == id)).map_err(|_| fail("unavailable", "session index is unavailable"))
 }
 
-fn gone(record: &gjc_sdk_state::index::IndexedSession) -> bool {
-    let endpoint = Path::new(record.locator.get("stateRoot").and_then(Value::as_str).unwrap_or_default()).join("sdk").join(format!("{}.json", record.session_id));
-    let incarnation = record.host_incarnation.as_ref().or(record.process_incarnation.as_ref()).and_then(Value::as_str);
-    let process_gone = incarnation.is_some_and(|i| !alive(record.pid as u32, i));
-    process_gone && std::fs::symlink_metadata(&endpoint).is_err()
+fn endpoint_removed(record: &gjc_sdk_state::index::IndexedSession) -> bool {
+    let endpoint = Path::new(record.locator.get("stateRoot").and_then(Value::as_str).unwrap_or_default())
+        .join("sdk")
+        .join(format!("{}.json", record.session_id));
+    std::fs::symlink_metadata(&endpoint).is_err()
 }
 
-/// `session.close`(원본 7653-7885). 호스트에 닫기 권한(효과 표지)을 실어 `session.close`를 보내고, 내려가길 기다리고, 안 내려가면 SIGTERM → SIGKILL.
-pub(crate) fn close_session(broker: &Broker, id: &str, authority: &crate::ops_endpoint::EndpointAuthority) -> Map<String, Value> {
+fn gone(record: &gjc_sdk_state::index::IndexedSession) -> bool {
+    let incarnation = record.host_incarnation.as_ref().or(record.process_incarnation.as_ref()).and_then(Value::as_str);
+    let process_gone = incarnation.is_some_and(|i| !alive(record.pid as u32, i));
+    process_gone && endpoint_removed(record)
+}
+
+/// 소유자가 제자리에서 세션을 닫았는지 확인한다(원본 #8161):
+/// 소유자 프로세스 종료를 요구하지 않고 색인 해제와 endpoint 파일 제거만 확인한다.
+fn owner_session_released(broker: &Broker, record: &gjc_sdk_state::index::IndexedSession) -> bool {
+    if !endpoint_removed(record) {
+        return false;
+    }
+    match index_record(broker, &record.session_id) {
+        Ok(None) => true,
+        Ok(Some(cur)) => {
+            cur.terminal
+                || !cur.live
+                || cur.endpoint_generation != record.endpoint_generation
+                || cur.pid != record.pid
+        }
+        Err(_) => false,
+    }
+}
+
+fn close_refused(message: impl AsRef<str>, close_dispatched: bool) -> Map<String, Value> {
+    let mut reply = Map::new();
+    reply.insert("ok".into(), Value::Bool(false));
+    reply.insert(
+        "error".into(),
+        json!({
+            "code": "close_refused",
+            "message": message.as_ref(),
+            "details": {"closeDispatched": close_dispatched},
+        }),
+    );
+    reply
+}
+
+/// `session.close` 실행 결과: 응답, 재시도 가능 여부(`ifIdle` busy), 유휴 종료 증명(spawn child 연계용).
+pub(crate) struct CloseResult {
+    pub reply: Map<String, Value>,
+    pub retryable: bool,
+    pub idle_host_exited: Option<gjc_sdk_state::index::IndexedSession>,
+}
+
+impl CloseResult {
+    fn settled(reply: Map<String, Value>) -> Self {
+        Self { reply, retryable: false, idle_host_exited: None }
+    }
+}
+
+/// `session.close`(원본 7653-7885 + #7540 `ifIdle` + #8161 owner in-place close + #8213 `closeDispatched`).
+pub(crate) fn close_session(
+    broker: &Broker,
+    id: &str,
+    authority: &crate::ops_endpoint::EndpointAuthority,
+    if_idle: bool,
+) -> CloseResult {
     let Some(mut record) = (match index_record(broker, id) {
         Ok(r) => r,
-        Err(reply) => return reply,
+        Err(reply) => return CloseResult::settled(reply),
     }) else {
-        return fail("not_found", "session is not indexed");
+        return CloseResult::settled(fail("not_found", "session is not indexed"));
     };
     if record.terminal_uncertain {
-        return fail("terminal_uncertain", "Session ownership is uncertain and cannot be closed safely.");
+        return CloseResult::settled(fail("terminal_uncertain", "Session ownership is uncertain and cannot be closed safely."));
     }
     if record.ambiguous {
-        return fail("endpoint_stale", "Session authority is ambiguous and cannot be closed safely.");
+        return CloseResult::settled(fail("endpoint_stale", "Session authority is ambiguous and cannot be closed safely."));
     }
     if !record.live && !record.terminal {
         let _ = broker.checkpoint_heartbeats_blocking();
         record = match index_record(broker, id) {
             Ok(Some(r)) => r,
-            Ok(None) => return fail("not_found", "session is not indexed"),
-            Err(reply) => return reply,
+            Ok(None) => return CloseResult::settled(fail("not_found", "session is not indexed")),
+            Err(reply) => return CloseResult::settled(reply),
         };
         if record.terminal_uncertain {
-            return fail("terminal_uncertain", "Session ownership is uncertain and cannot be closed safely.");
+            return CloseResult::settled(fail("terminal_uncertain", "Session ownership is uncertain and cannot be closed safely."));
         }
         if record.ambiguous {
-            return fail("endpoint_stale", "Session authority is ambiguous and cannot be closed safely.");
+            return CloseResult::settled(fail("endpoint_stale", "Session authority is ambiguous and cannot be closed safely."));
         }
     }
     if !crate::ops_endpoint::matches_authority(&record, authority) {
-        return fail("endpoint_stale", "session endpoint is stale");
+        return CloseResult::settled(fail("endpoint_stale", "session endpoint is stale"));
     }
-    let marker = record.lifecycle_request_id.as_ref().and_then(Value::as_str).map(str::to_string);
+    let lifecycle_marker = record.lifecycle_request_id.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let close_marker = record.close_capability.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let owner_closes_in_place = lifecycle_marker.is_none() && close_marker.is_some();
+    let capability = lifecycle_marker.or(close_marker);
     let incarnation = record.host_incarnation.as_ref().or(record.process_incarnation.as_ref()).and_then(Value::as_str).map(str::to_string);
     let pid = record.pid as u32;
     let mut note: Option<&str> = None;
     let mut used_signal = false;
+    let mut close_dispatched = false;
     let reply = crate::ops_endpoint::read_endpoint_blocking(broker, &record, &crate::ops_endpoint::EndpointAuthority { generation: Some(record.endpoint_generation as u64), incarnation: None });
     if reply.get("ok") != Some(&Value::Bool(true)) {
         let code = reply.get("error").and_then(|e| e.get("code")).and_then(Value::as_str).unwrap_or_default();
         if code != "resource_gone" {
-            return reply;
+            return CloseResult::settled(reply);
+        }
+        if owner_closes_in_place {
+            return CloseResult::settled(close_refused("Owner-routed session endpoint is unavailable; refusing to signal its process.", false));
+        }
+        if if_idle {
+            return CloseResult::settled(close_refused("Session endpoint is unavailable; refusing forced teardown under ifIdle.", false));
         }
         used_signal = true;
     } else {
         let endpoint = reply.get("result").cloned().unwrap_or(Value::Null);
-        let Ok(parsed) = Endpoint::from_value(&endpoint) else { return fail("close_refused", "Session endpoint is malformed.") };
-        match (&marker, Client::connect(&parsed, &[], Duration::from_secs(2))) {
-            (Some(marker), Ok(mut client)) => match client.control("session.close", json!({"__gjcBrokerCloseCapability": marker}), None, Duration::from_secs(5)) {
-                Ok(_) => {}
-                Err(gjc_sdk::SdkError::Rejected { code, .. }) if code == "operation_prohibited" => used_signal = true,
-                Err(gjc_sdk::SdkError::Rejected { code, message }) => return fail(&code, message),
-                // 응답 없이 연결이 끊겼다: 호스트가 응답을 쓰기 전에 내려가는 중일 수 있다. 내려갔는지는 아래에서 확인한다.
-                Err(_) => {}
-            },
-            (None, Ok(_)) => used_signal = true,
-            (_, Err(_)) => used_signal = true,
+        let Ok(parsed) = Endpoint::from_value(&endpoint) else {
+            return CloseResult::settled(close_refused("Session endpoint is malformed.", false));
+        };
+        match (&capability, Client::connect(&parsed, &[], Duration::from_secs(2))) {
+            (Some(cap), Ok(mut client)) => {
+                let mut payload = Map::new();
+                payload.insert("__gjcBrokerCloseCapability".into(), json!(cap));
+                if if_idle {
+                    payload.insert("ifIdle".into(), Value::Bool(true));
+                }
+                close_dispatched = true;
+                match client.control("session.close", Value::Object(payload), None, Duration::from_secs(5)) {
+                    Ok(_) => {}
+                    Err(gjc_sdk::SdkError::Rejected { code, message }) if if_idle && code == "busy" => {
+                        return CloseResult { reply: fail("busy", message), retryable: true, idle_host_exited: None };
+                    }
+                    Err(gjc_sdk::SdkError::Rejected { code, .. }) if code == "operation_prohibited" => {
+                        if owner_closes_in_place {
+                            return CloseResult::settled(close_refused("Owner-routed session refused session.close; refusing to signal its process.", true));
+                        }
+                        if if_idle {
+                            return CloseResult::settled(close_refused("Session host does not support ifIdle close; refusing forced teardown.", true));
+                        }
+                        used_signal = true;
+                    }
+                    Err(gjc_sdk::SdkError::Rejected { code, message }) => {
+                        if code == "close_refused" {
+                            return CloseResult::settled(close_refused(message, true));
+                        }
+                        return CloseResult::settled(fail(&code, message));
+                    }
+                    // 응답 없이 연결이 끊겼다: 호스트가 응답을 쓰기 전에 내려가는 중일 수 있다. 내려갔는지는 아래에서 확인한다.
+                    Err(_) => {}
+                }
+            }
+            (None, Ok(_)) => {
+                if if_idle {
+                    return CloseResult::settled(close_refused("Session has no broker close capability; refusing forced teardown under ifIdle.", false));
+                }
+                used_signal = true;
+            }
+            (_, Err(_)) => {
+                if owner_closes_in_place {
+                    return CloseResult::settled(close_refused("Owner-routed session endpoint could not be reached; refusing to signal its process.", false));
+                }
+                if if_idle {
+                    return CloseResult::settled(close_refused("Session endpoint could not be reached; refusing forced teardown under ifIdle.", false));
+                }
+                used_signal = true;
+            }
         }
     }
+
+    // 다중 세션 소유자 제자리 닫기(#8161): 소유자 프로세스를 죽이지 않고 색인 해제와 endpoint 제거만 기다린다.
+    if owner_closes_in_place {
+        let until = Instant::now() + Duration::from_millis(OWNER_CLOSE_TIMEOUT_MS);
+        let released = loop {
+            if owner_session_released(broker, &record) {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(POLL_MS));
+        };
+        if !released {
+            return CloseResult::settled(fail("terminal_uncertain", "Owner-routed session did not unregister and remove its endpoint within the bounded close deadline."));
+        }
+        return CloseResult::settled(ok_reply(json!({"sessionId": id})));
+    }
+
     let wait = |ms: u64| -> bool {
         let until = Instant::now() + Duration::from_millis(ms);
         loop {
@@ -682,36 +883,47 @@ pub(crate) fn close_session(broker: &Broker, id: &str, authority: &crate::ops_en
         // SAFETY: 호스트 신원(pid + incarnation)을 방금 대조했다.
         unsafe { libc::kill(pid as i32, sig) == 0 }
     };
+    if if_idle {
+        // ifIdle 모드에서는 절대 SIGTERM/SIGKILL로 에스컬레이션하지 않는다(#7540).
+        if !wait(CLOSE_TIMEOUT_MS) {
+            return CloseResult::settled(fail("terminal_uncertain", "Session accepted ifIdle session.close but did not exit within the bounded deadline."));
+        }
+        return CloseResult {
+            reply: ok_reply(json!({"sessionId": id})),
+            retryable: false,
+            idle_host_exited: Some(record),
+        };
+    }
     if used_signal && verified(&incarnation) {
         if !signal(libc::SIGTERM) {
-            return fail("close_refused", "Session endpoint is unavailable and its durable process identity could not be verified.");
+            return CloseResult::settled(close_refused("Session endpoint is unavailable and its durable process identity could not be verified.", close_dispatched));
         }
         note = Some("Endpoint close was unreachable; sent SIGTERM to the durably identified session process.");
     }
     let mut closed = wait(CLOSE_TIMEOUT_MS);
     if !closed && !used_signal {
         if !signal(libc::SIGTERM) {
-            return fail("terminal_uncertain", "Session acknowledged session.close but its durable process identity could not be verified for shutdown escalation.");
+            return CloseResult::settled(fail("terminal_uncertain", "Session acknowledged session.close but its durable process identity could not be verified for shutdown escalation."));
         }
         note = Some("Session acknowledged session.close but graceful teardown did not complete within the bounded deadline; sent SIGTERM to the durably identified session process.");
         closed = wait(CLOSE_TIMEOUT_MS);
     }
     if !closed {
         if !signal(libc::SIGKILL) {
-            return fail("terminal_uncertain", "Session did not close after SIGTERM and its durable process identity could not be verified for SIGKILL.");
+            return CloseResult::settled(fail("terminal_uncertain", "Session did not close after SIGTERM and its durable process identity could not be verified for SIGKILL."));
         }
         note = Some("Session teardown did not complete after SIGTERM within the bounded deadline; sent SIGKILL to the durably identified session process.");
         closed = wait(CLOSE_TIMEOUT_MS);
     }
     if !closed {
-        return fail("terminal_uncertain", "Session did not unregister, remove its endpoint, and exit after bounded shutdown escalation.");
+        return CloseResult::settled(fail("terminal_uncertain", "Session did not unregister, remove its endpoint, and exit after bounded shutdown escalation."));
     }
     let mut result = Map::new();
     result.insert("sessionId".into(), id.into());
     if let Some(note) = note {
         result.insert("note".into(), note.into());
     }
-    ok_reply(Value::Object(result))
+    CloseResult::settled(ok_reply(Value::Object(result)))
 }
 
 #[cfg(test)]
@@ -739,5 +951,22 @@ mod tests {
         assert_ne!(a, derive_identity(dir.path(), "session.create", "k2", None).unwrap(), "열쇠가 다르면 신원이 달라야 합니다");
         assert_ne!(derive_identity(dir.path(), "session.close", "k", Some("t1")).unwrap(), derive_identity(dir.path(), "session.close", "k", Some("t2")).unwrap(), "대상 해시가 다르면 신원이 달라야 합니다");
         assert_eq!(a.len(), 64, "HMAC-SHA256 hex는 64자입니다");
+    }
+
+    #[test]
+    fn startup_commit_and_launch_request_body_guard_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".gjc/state");
+        write_startup_commit(&root, "s1", "marker-1", 42, "linux:42").unwrap();
+        assert!(has_startup_commit(&root, "s1", "marker-1", 42, "linux:42"));
+        assert!(!has_startup_commit(&root, "s1", "marker-2", 42, "linux:42"));
+        assert!(!has_startup_commit(&root, "s1", "marker-1", 43, "linux:42"));
+        // File name must NOT end with `.json` so endpoint scanners ignore it
+        assert!(!startup_commit_path(&root, "s1").to_string_lossy().ends_with(".json"));
+        remove_startup_commit(&root, "s1");
+        assert!(!has_startup_commit(&root, "s1", "marker-1", 42, "linux:42"));
+
+        assert!(parse_lifecycle_launch_request(r#"{"operation":"session.create","body":"nope"}"#).is_err());
+        assert!(parse_lifecycle_launch_request(r#"{"operation":"session.fork","sourceEntryId":"e1"}"#).is_ok());
     }
 }

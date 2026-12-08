@@ -65,7 +65,12 @@ async fn request(ws: &mut Ws, id: &str, operation: &str) -> Value {
 
 fn example_binary() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let candidate = exe.parent().unwrap().parent().unwrap().join("examples").join("broker_proc");
+    let candidate = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("examples").join("broker_proc"))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| exe.parent().unwrap().parent().unwrap().join("examples").join("broker_proc"));
     assert!(candidate.exists(), "{}가 없다: cargo test가 examples를 빌드해야 한다", candidate.display());
     candidate
 }

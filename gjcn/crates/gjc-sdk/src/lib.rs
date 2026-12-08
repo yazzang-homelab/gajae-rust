@@ -15,8 +15,13 @@
 //! 유닉스 소켓/stdio 릴레이(`gjc sdk serve`) 전송.
 
 pub mod broker;
+pub mod client_controls;
 pub mod follow;
 pub mod image;
+pub mod protocol;
+pub mod revision;
+pub mod secure_local;
+pub mod surrogates;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,6 +37,8 @@ use tungstenite::{Message, WebSocket};
 pub const PROTOCOL_VERSION: u64 = 3;
 /// 스트리밍 내용(`message_update` 등)을 받겠다는 능력.
 pub const CAP_TURN_STREAM: &str = "turn_stream";
+/// WebSocket 세션 호스트의 `ping`/`pong` 생존 확인 능력(원본 #8250).
+pub const CAP_CLIENT_PING_PONG: &str = "client_ping_pong";
 /// 원본 브로커가 endpoint 파일에 거는 크기 상한.
 const MAX_ENDPOINT_FILE_BYTES: u64 = 4096;
 
@@ -241,6 +248,44 @@ impl Client {
         &self.hello
     }
 
+    /// 호스트가 `hello.capabilities`에 해당 능력을 광고했는지 확인한다.
+    pub fn supports_capability(&self, capability: &str) -> bool {
+        self.hello.capabilities.iter().any(|c| c == capability)
+    }
+
+    /// WebSocket 세션 호스트에 `ping` 프레임을 보내고 일치하는 `pong`을 기다린다(원본 #8250 `client_ping_pong`).
+    /// 기다리는 동안 먼저 도착한 이벤트·응답 프레임은 버리지 않고 [`Client::next_frame`] 대기열에 쌓아 둔다.
+    pub fn ping(&mut self, nonce: Option<&str>, timeout: Duration) -> Result<Option<String>, SdkError> {
+        let mut frame = json!({"type": "ping"});
+        if let (Some(obj), Some(n)) = (frame.as_object_mut(), nonce) {
+            obj.insert("nonce".into(), json!(n));
+        }
+        self.send(&frame)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(SdkError::Timeout);
+            }
+            let text = match self.read_text(left) {
+                Ok(text) => text,
+                Err(SdkError::Closed) => return Err(SdkError::Closed),
+                Err(e) => return Err(e),
+            };
+            let parsed = parse_json_frame(&text)?;
+            if parsed.get("type").and_then(Value::as_str) == Some("pong") {
+                let got_nonce = parsed.get("nonce").and_then(Value::as_str).map(str::to_string);
+                if nonce.is_none() || got_nonce.as_deref() == nonce {
+                    return Ok(got_nonce);
+                }
+            }
+            if self.stashed.len() >= MAX_STASHED_FRAMES {
+                return Err(SdkError::Protocol(format!("pong을 기다리는 동안 다른 프레임이 {MAX_STASHED_FRAMES}개를 넘게 쌓였습니다")));
+            }
+            self.stashed.push_back(text);
+        }
+    }
+
     fn send(&mut self, frame: &Value) -> Result<(), SdkError> {
         self.ws.send(Message::text(frame.to_string())).map_err(|e| match e {
             tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => SdkError::Closed,
@@ -266,10 +311,10 @@ impl Client {
         read_ws_text(&mut self.ws, timeout)
     }
 
-    /// 다음 프레임을 JSON으로 돌려준다.
+    /// 다음 프레임을 JSON으로 돌려준다. 짝 없는 UTF-16 서로게이트 이스케이프는 `\ufffd`로 정규화한다(#7867).
     pub fn next_frame(&mut self, timeout: Duration) -> Result<Value, SdkError> {
         let text = self.next_text(timeout)?;
-        serde_json::from_str(&text).map_err(|e| SdkError::Protocol(format!("JSON이 아닌 프레임: {e}")))
+        parse_json_frame(&text)
     }
 
     /// 요청 id. 원본 클라이언트처럼 UUID다(응답 프레임의 `id`가 MCP 서버 출력에 그대로 드러난다).
@@ -384,7 +429,7 @@ impl Client {
                 Err(SdkError::Connect(m)) => return Err(SdkError::Uncertain(m)),
                 Err(e) => return Err(e),
             };
-            let frame: Value = serde_json::from_str(&text).map_err(|e| SdkError::Protocol(format!("JSON이 아닌 프레임: {e}")))?;
+            let frame = parse_json_frame(&text)?;
             if frame.get("type").and_then(Value::as_str) == Some(reply_type) && frame.get("id").and_then(Value::as_str) == Some(id) {
                 return Ok(frame);
             }
@@ -399,6 +444,32 @@ impl Client {
         let _ = self.ws.close(None);
         let _ = self.ws.flush();
     }
+}
+
+/// 짝 없는 UTF-16 서로게이트 이스케이프를 정규화한 뒤 JSON 프레임으로 해석한다(#7867).
+pub(crate) fn parse_json_frame(text: &str) -> Result<Value, SdkError> {
+    match serde_json::from_str(text) {
+        Ok(value) => Ok(value),
+        Err(first_err) => {
+            if text.contains("\\u") {
+                let fixed = surrogates::replace_lone_surrogate_escapes(text.to_owned());
+                if let Ok(value) = serde_json::from_str(&fixed) {
+                    return Ok(value);
+                }
+            }
+            Err(SdkError::Protocol(format!("JSON이 아닌 프레임: {first_err}")))
+        }
+    }
+}
+
+/// 응답 프레임에서 `error.details`를 꺼낸다.
+pub fn frame_error_details(frame: &Value) -> Option<&Value> {
+    frame.pointer("/error/details")
+}
+
+/// `live_session` / `session_held` 응답 프레임에서 점유자 요약(`error.details.holder`)을 꺼낸다.
+pub fn frame_error_holder(frame: &Value) -> Option<client_controls::SessionHolder> {
+    client_controls::SessionHolder::from_value(frame.pointer("/error/details/holder")?)
 }
 
 /// 응답 프레임에서 `result`를 꺼낸다. `ok`가 참이 아니면 `error{code,message}`를 거절로 돌려준다.
@@ -643,5 +714,31 @@ mod tests {
             }
             assert!(matches!(Endpoint::from_value(&bad), Err(SdkError::Endpoint(_))), "{why}는 거부되어야 한다");
         }
+    }
+
+    #[test]
+    fn client_ping_pong_and_lone_surrogate_frames_succeed() {
+        let (ep, host) = testing::scripted_host(
+            "t",
+            Box::new(|frame| match frame["type"].as_str() {
+                Some("ping") => Some(vec![
+                    json!({"type": "event", "kind": "heartbeat", "payload": {}}),
+                    json!({"type": "pong", "nonce": frame["nonce"]}),
+                ]),
+                _ => Some(vec![]),
+            }),
+        );
+        let mut c = Client::connect(&ep, &[CAP_CLIENT_PING_PONG], Duration::from_secs(5)).unwrap();
+        let got_nonce = c.ping(Some("n-42"), Duration::from_secs(5)).unwrap();
+        assert_eq!(got_nonce.as_deref(), Some("n-42"));
+        assert_eq!(c.next_frame(Duration::from_secs(1)).unwrap()["kind"], "heartbeat");
+        c.close();
+        let sent = host.join().unwrap();
+        assert_eq!(sent[1], json!({"type": "ping", "nonce": "n-42"}));
+
+        let parsed = parse_json_frame(r#"{"type":"event","text":"한글 \ud83e"}"#).unwrap();
+        assert_eq!(parsed["text"], "한글 \u{fffd}");
+        let err_frame = json!({"ok": false, "error": {"code": "live_session", "message": "held", "details": {"holder": {"surface": "tui", "pid": 42}}}});
+        assert_eq!(frame_error_holder(&err_frame), Some(client_controls::SessionHolder { surface: "tui".into(), pid: 42 }));
     }
 }

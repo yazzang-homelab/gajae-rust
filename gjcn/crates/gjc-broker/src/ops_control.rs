@@ -24,6 +24,8 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const ABORT_CAPABILITY_FIELD: &str = "__gjcBrokerAbortCapability";
 /// 응답에서 지우는 자격 증명 필드(원본 `credentialFreeLifecycleResponse`; 닫기 권한 필드 이름은 `BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD`).
 const CLOSE_CAPABILITY_FIELD: &str = "__gjcBrokerCloseCapability";
+/// 브로커 소유 `session.revise` 실행 권한 필드(원본 `BROKER_RUNTIME_REVISE_CAPABILITY_FIELD`).
+pub(crate) const REVISE_CAPABILITY_FIELD: &str = "__gjcBrokerReviseCapability";
 
 /// 원본 `sessionAbortCapability`: 길이 1..=128, `[A-Za-z0-9._-]`만.
 fn abort_capability(record: &IndexedSession) -> Option<String> {
@@ -39,7 +41,12 @@ fn credential_free(value: &Value) -> Value {
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, nested) in map {
-                let secret = key == ABORT_CAPABILITY_FIELD || key == CLOSE_CAPABILITY_FIELD || key == "token" || key == "url" || (key == "endpoint" && nested.is_object());
+                let secret = key == ABORT_CAPABILITY_FIELD
+                    || key == CLOSE_CAPABILITY_FIELD
+                    || key == REVISE_CAPABILITY_FIELD
+                    || key == "token"
+                    || key == "url"
+                    || (key == "endpoint" && nested.is_object());
                 if !secret {
                     out.insert(key.clone(), credential_free(nested));
                 }
@@ -160,25 +167,52 @@ fn client_error(error: &SdkError) -> Map<String, Value> {
     }
 }
 
+fn valid_control_idempotency_key(idempotency_key: Option<&str>) -> Option<&str> {
+    idempotency_key.filter(|k| !k.is_empty() && !k.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') && k.len() <= 128)
+}
+
 /// `session.control`(원본 `#sessionControl`).
 pub(crate) async fn control(broker: &Arc<Broker>, input: &Map<String, Value>, idempotency_key: Option<&str>) -> Map<String, Value> {
-    let key_ok = idempotency_key.is_some_and(|k| !k.is_empty() && !k.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') && k.len() <= 128);
-    let Some(idempotency_key) = idempotency_key.filter(|_| key_ok) else {
+    let Some(idempotency_key) = valid_control_idempotency_key(idempotency_key) else {
         return error_reply("invalid_input", "idempotencyKey must be a bounded non-empty string");
     };
     let request = match control_request(input) {
         Ok(request) => request,
         Err(reply) => return reply,
     };
-    let target = format!("session.control\0{}", request.session_id);
+    let payload = json!({"mode": "terminal", "scope": request.scope, "operator": true});
+    dispatch_session_control(broker, &request.session_id, "turn.abort", payload, idempotency_key).await
+}
+
+/// `session.revise`(원본 `#sessionRevise` / `#dispatchSessionControl`, G11).
+pub(crate) async fn revise(broker: &Arc<Broker>, input: &Map<String, Value>, idempotency_key: Option<&str>) -> Map<String, Value> {
+    let Some(idempotency_key) = valid_control_idempotency_key(idempotency_key) else {
+        return error_reply("invalid_input", "idempotencyKey must be a bounded non-empty string");
+    };
+    let Some(normalized) = gjc_sdk::revision::normalize_sdk_revision_input(input) else {
+        return error_reply("invalid_input", "session.revise requires bounded edit content or an exact revision selection.");
+    };
+    let session_id = normalized.session_id().to_string();
+    let mut payload = normalized.to_value();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.shift_remove("sessionId");
+    }
+    dispatch_session_control(broker, &session_id, "session.revise", payload, idempotency_key).await
+}
+
+async fn dispatch_session_control(broker: &Arc<Broker>, session_id: &str, operation: &'static str, payload: Value, idempotency_key: &str) -> Map<String, Value> {
+    let target = format!("session.control\0{session_id}");
     let lane = {
         let mut chains = broker.query.chains.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(chains.entry(target.clone()).or_default())
     };
     let guard = Arc::clone(&lane).lock_owned().await;
     let me = Arc::clone(broker);
+    let sid = session_id.to_string();
     let key = idempotency_key.to_string();
-    let reply = tokio::task::spawn_blocking(move || dispatch_blocking(&me, &request, &key)).await.unwrap_or_else(|_| error_reply("unavailable", "session control is unavailable"));
+    let reply = tokio::task::spawn_blocking(move || dispatch_blocking(&me, &sid, operation, payload, &key))
+        .await
+        .unwrap_or_else(|_| error_reply("unavailable", "session control is unavailable"));
     drop(guard);
     let mut chains = broker.query.chains.lock().unwrap_or_else(|e| e.into_inner());
     // 이 자리를 쥔 쪽이 나뿐이면(표 하나 + 내 사본) 비운다.
@@ -188,11 +222,14 @@ pub(crate) async fn control(broker: &Arc<Broker>, input: &Map<String, Value>, id
     reply
 }
 
-fn dispatch_blocking(broker: &Broker, request: &ControlRequest, idempotency_key: &str) -> Map<String, Value> {
-    let authority = match control_authority(broker, &request.session_id) {
+fn dispatch_blocking(broker: &Broker, session_id: &str, operation: &'static str, mut payload: Value, idempotency_key: &str) -> Map<String, Value> {
+    let authority = match control_authority(broker, session_id) {
         Ok(authority) => authority,
         Err(reply) => return reply,
     };
+    if operation == "session.revise" && authority.record.lifecycle_request_id.is_none() {
+        return error_reply("operation_prohibited", "Prompt revisions require a Broker-owned lifecycle session.");
+    }
     let Ok(endpoint) = Endpoint::from_value(&Value::Object(authority.endpoint.clone())) else {
         return error_reply("unavailable", "session endpoint is unavailable");
     };
@@ -200,7 +237,7 @@ fn dispatch_blocking(broker: &Broker, request: &ControlRequest, idempotency_key:
         Ok(client) => client,
         Err(error) => return client_error(&error),
     };
-    let current = match control_authority(broker, &request.session_id) {
+    let current = match control_authority(broker, session_id) {
         Ok(current) => current,
         Err(reply) => return reply,
     };
@@ -211,8 +248,11 @@ fn dispatch_blocking(broker: &Broker, request: &ControlRequest, idempotency_key:
     if !broker.publication_serves() {
         return error_reply("unavailable", "broker publication is unavailable");
     }
-    let input = json!({"mode": "terminal", "scope": request.scope, "operator": true, ABORT_CAPABILITY_FIELD: authority.abort_capability});
-    let reply = match client.confirmed_control("turn.abort", input, Some(idempotency_key), CONTROL_TIMEOUT) {
+    let cap_field = if operation == "session.revise" { REVISE_CAPABILITY_FIELD } else { ABORT_CAPABILITY_FIELD };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(cap_field.into(), json!(authority.abort_capability));
+    }
+    let reply = match client.confirmed_control(operation, payload, Some(idempotency_key), CONTROL_TIMEOUT) {
         Ok(Value::Null) => ok_reply_no_result(),
         Ok(result) => ok_reply(credential_free(&result)),
         Err(error) => client_error(&error),
@@ -299,7 +339,7 @@ mod tests {
 
     #[test]
     fn credentials_are_stripped_recursively() {
-        let value = json!({"ok": true, "token": "t", "url": "u", "nested": [{"endpoint": {"url": "x"}, "keep": 1, "__gjcBrokerAbortCapability": "c"}], "endpoint": "plain"});
+        let value = json!({"ok": true, "token": "t", "url": "u", "nested": [{"endpoint": {"url": "x"}, "keep": 1, "__gjcBrokerAbortCapability": "c", "__gjcBrokerReviseCapability": "r", "__gjcBrokerCloseCapability": "k"}], "endpoint": "plain"});
         assert_eq!(credential_free(&value), json!({"ok": true, "nested": [{"keep": 1}], "endpoint": "plain"}));
     }
 

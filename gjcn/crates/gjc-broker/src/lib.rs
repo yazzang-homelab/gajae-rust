@@ -19,6 +19,7 @@ pub mod dispatch;
 pub mod git;
 pub mod ledger;
 pub mod lifecycle;
+pub mod lock_refusal;
 pub(crate) mod managed_scope;
 pub(crate) mod ops_control;
 pub(crate) mod ops_endpoint;
@@ -26,6 +27,8 @@ pub(crate) mod ops_lifecycle;
 pub(crate) mod ops_list;
 pub(crate) mod master_capability;
 pub(crate) mod ops_spawn;
+pub mod ownership_probe;
+pub mod runtime_close_capability;
 pub(crate) mod spawn_authority;
 pub(crate) mod spawn_substrate;
 pub(crate) mod spawn_tmux;
@@ -158,6 +161,8 @@ pub struct BrokerSettings {
     pub restart_request_id: Option<String>,
     /// 승계자가 받은 기한(`GJC_BROKER_RESTART_DEADLINE`). 있으면 의도 파일의 `expiresAt`과 같아야 한다.
     pub restart_deadline_at: Option<u64>,
+    /// 단일 소유자(single-owner) 세션 잠금 조회 프로브. Wave 2에서 `gjc_session::ownership`을 연결한다.
+    pub ownership_probe: Arc<dyn crate::ownership_probe::OwnershipProbe>,
 }
 
 /// 게시하는 패키지 세대. 디버그 빌드에서만 `GJC_BROKER_TEST_PACKAGE_GENERATION`으로 바꿀 수 있다(원본 coordinator·클라이언트는 자기 패키지 세대와
@@ -186,6 +191,7 @@ impl BrokerSettings {
             liveness_hard_exit: hard_exit,
             restart_request_id: None,
             restart_deadline_at: None,
+            ownership_probe: Arc::new(crate::ownership_probe::NoopOwnershipProbe),
         }
     }
 }
@@ -316,6 +322,8 @@ pub struct Broker {
     pub(crate) spawn: ops_spawn::SpawnState,
     /// 준비된 재시작(원본 `#restart`).
     pub(crate) restart: Mutex<Option<restart::Prepared>>,
+    /// 시작 중 잠금 거절이 일어났다면 그 구조화 오류(`run.rs`에서 종료 기록·실패 표지 작성에 쓴다).
+    last_lock_refusal: Mutex<Option<crate::lock_refusal::BrokerLockRefusedError>>,
     watchdog: Arc<LivenessWatchdog>,
     admitted: AtomicUsize,
     idle: Notify,
@@ -365,6 +373,7 @@ impl Broker {
             lifecycle: ops_lifecycle::LifecycleState::default(),
             spawn: ops_spawn::SpawnState::default(),
             restart: Mutex::new(None),
+            last_lock_refusal: Mutex::new(None),
             watchdog: LivenessWatchdog::new(),
             admitted: AtomicUsize::new(0),
             idle: Notify::new(),
@@ -392,6 +401,11 @@ impl Broker {
             return Err("SDK broker startup was interrupted before retained publication.".into());
         }
         Ok(())
+    }
+
+    /// 마지막 시작 잠금 거절 오류(있으면 `startup-lock-refused` 기록에 쓴다).
+    pub fn last_lock_refusal(&self) -> Option<crate::lock_refusal::BrokerLockRefusedError> {
+        self.last_lock_refusal.lock().ok().and_then(|g| g.clone())
     }
 
     /// 원본 `ownsDiscovery`: 게시 권한을 쥐고 건강하며 내 기록일 때만 참.
@@ -499,9 +513,9 @@ impl Broker {
     }
 
     /// 시작 펜스(`broker.startup` 파일 잠금)를 잡고 소유 잠금을 얻는다(원본 `withBrokerStartupLock` 안의 `start()` 앞부분).
-    fn acquire_blocking(agent_dir: PathBuf, owner_id: String, ttl_ms: u64) -> Result<(gjc_sdk_state::file_lock::FileLockGuard, Acquired), String> {
-        std::fs::create_dir_all(agent_dir.join("sdk")).map_err(|e| e.to_string())?;
-        let host = broker_lock_host_identity(&agent_dir)?;
+    fn acquire_blocking(agent_dir: PathBuf, owner_id: String, ttl_ms: u64) -> Result<(gjc_sdk_state::file_lock::FileLockGuard, Acquired), owner::AcquireError> {
+        std::fs::create_dir_all(agent_dir.join("sdk")).map_err(|e| owner::AcquireError::Other(e.to_string()))?;
+        let host = broker_lock_host_identity(&agent_dir).map_err(owner::AcquireError::Other)?;
         let options = FileLockOptions {
             retries: STARTUP_LOCK_WAIT_MS.div_ceil(STARTUP_LOCK_RETRY_MS),
             retry_delay_ms: STARTUP_LOCK_RETRY_MS,
@@ -510,8 +524,8 @@ impl Broker {
             previous_owner_host_ids: host.previous_owner_host_ids,
             ..FileLockOptions::default()
         };
-        let fence = acquire(&agent_dir.join("sdk").join("broker.startup"), &options).map_err(|e| e.to_string())?;
-        match owner::acquire_ownership(&agent_dir, &owner_id, ttl_ms) {
+        let fence = acquire(&agent_dir.join("sdk").join("broker.startup"), &options).map_err(|e| owner::AcquireError::Other(e.to_string()))?;
+        match owner::acquire_ownership_detailed(&agent_dir, &owner_id, ttl_ms) {
             Ok(acquired) => Ok((fence, acquired)),
             Err(e) => {
                 let _ = fence.release();
@@ -554,7 +568,18 @@ impl Broker {
         self.throw_if_startup_aborted()?;
         let (owner_id, ttl) = (self.owner_id.clone(), self.settings.heartbeat_ttl_ms);
         let acquire_dir = agent_dir.clone();
-        let (fence, acquired) = tokio::task::spawn_blocking(move || Self::acquire_blocking(acquire_dir, owner_id, ttl)).await.map_err(|e| e.to_string())??;
+        let acquired_res = tokio::task::spawn_blocking(move || Self::acquire_blocking(acquire_dir, owner_id, ttl)).await.map_err(|e| e.to_string())?;
+        let (fence, acquired) = match acquired_res {
+            Ok(pair) => pair,
+            Err(owner::AcquireError::LockRefused(refusal)) => {
+                let msg = refusal.message.clone();
+                if let Ok(mut slot) = self.last_lock_refusal.lock() {
+                    *slot = Some(refusal);
+                }
+                return Err(msg);
+            }
+            Err(owner::AcquireError::Other(msg)) => return Err(msg),
+        };
         let release_fence = |fence: gjc_sdk_state::file_lock::FileLockGuard| async move {
             let _ = tokio::task::spawn_blocking(move || fence.release()).await;
         };
@@ -597,6 +622,7 @@ impl Broker {
         self.lock_inner().transport = Some(transport);
         self.throw_if_startup_aborted()?;
         let now = now_ms();
+        let owner_session_close = (std::env::var("GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE").ok().as_deref() != Some("1")).then_some(1u8);
         let discovery = BrokerDiscovery {
             package_generation: self.settings.package_generation.clone(),
             runtime: self.settings.runtime.clone(),
@@ -605,6 +631,7 @@ impl Broker {
             incarnation,
             diagnostic_generation: Some(self.diagnostic_generation.clone()),
             diagnostic_protocol: Some(1),
+            owner_session_close,
             port,
             token,
             started_at: now,
