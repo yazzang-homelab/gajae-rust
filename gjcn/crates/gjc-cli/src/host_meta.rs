@@ -60,34 +60,29 @@ pub(super) const CONTROLS: &[&str] = &[
     "model.cycle", "thinking.cycle", "service_tier.set", "tools.active.set", "todo.replace", "retry.last", "config.patch", "extension.set_enabled", "runtime.reload",
 ];
 
-/// 원본 `names`(`query/handlers.ts` 177)의 차례대로 정한 조회 번호.
-const QUERY_NAMES: [&str; 35] = [
-    "transcript.list", "transcript.body", "context.get", "goal.list/get", "todo.list", "diff.list_files", "diff.list_hunks", "diff.read_hunk",
-    "usage.get", "models.list/current", "skill.list/state", "workflow.gates.list", "config.list/get", "session.metadata", "session.stats",
-    "session.branch_candidates", "session.last_assistant", "runtime.capabilities", "auth.providers", "tools.list", "queue.messages.list",
-    "extensions.list", "resource.body", "artifact.read", "runtime.jobs.list", "turn.result", "models.profiles.list", "", "providers.list/active",
-    "session.checkpoint", "turn.steer_status", "session.progress", "permission.requests.list", "permission.requests.list", "ask.requests.list",
-];
-
 /// 이 모듈이 맡는 조회 번호.
 const QUERIES: &[&str] = &["Q01", "Q02", "Q04", "Q05", "Q06", "Q07", "Q08", "Q10", "Q11", "Q12", "Q13", "Q16", "Q18", "Q19", "Q20", "Q22", "Q23", "Q24", "Q27", "Q29", "Q30"];
 /// 브로커가 띄운 헤드리스 호스트에만 설치되는 조회(원본 `runtime-init.ts` 206의 `getProjectProgress`는 헤드리스 경로에만 있다).
 const BROKER_QUERIES: &[&str] = &["Q32"];
 
-/// 원본 `QueryHandlers.dispatch`의 조회 이름 → `Q##` 번호(`models.list`·`models.current`는 Q10).
+/// 원본 `QueryHandlers.dispatch`의 조회 이름 → `Q##` 번호(`models.list`·`models.current`는 Q10, Q01–Q56 전체 지원).
 pub(super) fn query_id(name: &str) -> Option<String> {
-    if name.starts_with('Q') {
-        return Some(name.to_string());
-    }
     if name == "models.list" || name == "models.current" {
         return Some("Q10".into());
     }
-    QUERY_NAMES.iter().position(|n| !n.is_empty() && *n == name).map(|i| format!("Q{:02}", i + 1))
+    if let Some(op) = gjc_sdk::protocol::find_operation(gjc_sdk::protocol::OperationKind::Query, name) {
+        return Some(op.id.to_string());
+    }
+    if name.starts_with('Q') {
+        return Some(name.to_string());
+    }
+    None
 }
 
 /// 원본 연산 표(`protocol/operation-registry.ts` `queries`·`queryAliases`)에 있는 조회 이름인가. ACP 어댑터가 모르는 이름을 `unknown_operation`으로 거절하는 데 쓴다.
 pub(crate) fn is_sdk_query(name: &str) -> bool {
-    matches!(name, "models.list" | "models.current" | "turn.prompt_status" | "skill.invoke_status") || QUERY_NAMES.iter().any(|n| !n.is_empty() && *n == name)
+    matches!(name, "models.list" | "models.current" | "turn.prompt_status" | "skill.invoke_status")
+        || gjc_sdk::protocol::find_operation(gjc_sdk::protocol::OperationKind::Query, name).is_some()
 }
 
 /// 이 모듈이 처리하는 조회인가. `broker`는 브로커가 띄운 호스트(`--host-form broker`)인가.
@@ -95,9 +90,9 @@ pub(super) fn owns_query(name: &str, broker: bool) -> bool {
     query_id(name).is_some_and(|q| QUERIES.contains(&q.as_str()) || (broker && BROKER_QUERIES.contains(&q.as_str())))
 }
 
-/// 원본 `runtime.capabilities`의 `operations`(0.20.0 실측: TUI 호스트 79종, 브로커 호스트 82종). 이 호스트는 모두 설치한다.
-/// 브로커 호스트는 여기에 `session.progress`를 더한다워크플로 게이트 저장소가 있는 브로커 호스트는 `ask.answer` 뒤에 `workflow.gate_answer`·`workflow.plan_approve`도 더한다.
-const CAPABILITY_OPERATIONS: [&str; 79] = [
+/// 원본 `runtime.capabilities`의 기본 제어 연산(C01..C60, 47종).
+/// 워크플로 게이트 저장소가 있는 브로커 호스트는 `ask.answer` 뒤에 `workflow.gate_answer`·`workflow.plan_approve`를 더한다.
+const CAPABILITY_CONTROLS: [&str; 47] = [
     "turn.prompt", "turn.steer", "turn.follow_up", "turn.abort", "turn.abort_and_prompt", "ask.answer", "skill.invoke", "mode.plan.set",
     "mode.goal.operate", "todo.replace", "model.set", "model.cycle", "thinking.set", "thinking.cycle", "permission_mode.set",
     "queue.steering_mode.set", "queue.follow_up_mode.set", "queue.tool_interrupt_policy.set", "compaction.run", "compaction.auto.set",
@@ -105,11 +100,54 @@ const CAPABILITY_OPERATIONS: [&str; 79] = [
     "service_tier.set", "tools.active.set", "queue.message.remove", "queue.message.move", "queue.message.update", "extension.set_enabled",
     "context.clear", "session.cwd.move", "retry.last", "retry.now", "bash.background", "model.profile.set", "turn.image.begin",
     "turn.image.append", "turn.image.finish", "turn.image.discard", "permission.channel.set", "permission.respond", "btw.ask",
+];
+
+/// Wave 2 확장 일반(비보안-로컬) 제어 연산(C61..C83, `mcp.*`는 `mcp_manager_bound`일 때만 게시).
+const WAVE2_CAPABILITY_CONTROLS: &[&str] = &[
+    "model.role.set",
+    "model.select",
+    "model.profile.select",
+    "config.write",
+    "operator.execute",
+    "operator.cancel",
+    "activity.cancel",
+    "activity.pause",
+    "activity.resume",
+    "activity.delete",
+    "activity.acknowledge",
+    "mcp.suspend",
+    "mcp.resume",
+    "mcp.reconnect",
+    "btw.open",
+    "btw.submit",
+    "btw.cancel",
+    "btw.close",
+];
+
+/// 원본 `runtime.capabilities`의 기본 조회 연산(Q01..Q34, 32종).
+/// 브로커 호스트는 `turn.steer_status` 뒤에 `session.progress`를 더한다.
+const CAPABILITY_QUERIES: [&str; 32] = [
     "transcript.list", "transcript.body", "context.get", "goal.list/get", "todo.list", "diff.list_files", "diff.list_hunks", "diff.read_hunk",
     "usage.get", "models.list/current", "skill.list/state", "workflow.gates.list", "config.list/get", "session.metadata", "session.stats",
     "session.branch_candidates", "session.last_assistant", "runtime.capabilities", "auth.providers", "tools.list", "queue.messages.list",
     "extensions.list", "resource.body", "artifact.read", "runtime.jobs.list", "turn.result", "models.profiles.list", "providers.list/active",
     "session.checkpoint", "turn.steer_status", "permission.requests.list", "ask.requests.list",
+];
+
+/// Wave 2 확장 일반(비보안-로컬) 조회 연산(Q35..Q49, `mcp.snapshot`은 `mcp_manager_bound`일 때만 게시).
+const WAVE2_CAPABILITY_QUERIES: &[&str] = &[
+    "model.roles.get",
+    "operator.read",
+    "activity.snapshot",
+    "activity.detail",
+    "mcp.snapshot",
+    "composer.catalog",
+    "composer.complete",
+    "session.info",
+    "btw.read",
+    "diff.scopes",
+    "diff.summary",
+    "diff.file",
 ];
 
 /// 발급해 둔 커서: 쥔 연결, 만료 시각, 처음의 스냅샷.
@@ -156,14 +194,21 @@ pub(super) struct Meta {
     pub reload: bool,
     /// 브로커가 보낸 `session.close`(닫기 권한 일치)를 받았다: 실행기가 응답을 보낸 뒤 호스트를 끝낸다(원본 `afterControlResponse`의 `ctx.shutdown()`).
     pub close_requested: bool,
-    /// 이 호스트의 닫기 권한(`GJC_LIFECYCLE_REQUEST_ID`; 브로커가 띄운 호스트만).
+    /// 이 호스트의 닫기 권한(`GJC_LIFECYCLE_REQUEST_ID` 또는 owner 런타임 닫기 표지).
     pub close_capability: Option<String>,
+    /// 이 호스트의 수정 권한(`GJC_LIFECYCLE_REQUEST_ID`; 브로커 수명 호스트 전용).
+    pub revise_capability: Option<String>,
     /// 운영자 terminal abort가 내밀어야 하는 표지(원본 `EXPECTED_BROKER_RUNTIME_ABORT_CAPABILITY || publishedRuntimeAbortCapability()`).
     pub abort_capability: Option<String>,
     /// `turn.abort` terminal의 멱등 키 장부(키 → (입력 지문, 결과; 도는 중이면 `None`)). `host_abort.rs`.
     pub(super) abort_keys: HashMap<String, (String, Option<Value>)>,
+    /// 운영자 terminal abort 공지 중복 방지 창(`4096 + 256` 키).
+    pub(super) abort_attributions: HashSet<String>,
+    pub(super) abort_attribution_order: VecDeque<String>,
     /// `mcp_tool_selection`을 이 호스트가 이미 적기로 했는가(세션 거울이 따라오기 전의 중복 방지).
     pub mcp_selection_written: bool,
+    /// 세션에 MCP 관리자가 바인딩되어 있는가(원본 `bound?.mcpManager !== undefined`, `session-client-controls.ts:78`).
+    pub mcp_manager_bound: bool,
     pub(super) cursors: HashMap<String, ActiveCursor>,
     /// 조회 판의 디스크 스냅샷(`host_snapshots.rs`).
     pub(super) snaps: super::snapshots::Snapshots,
@@ -689,20 +734,61 @@ impl State {
             }
             "Q18" => {
                 let broker = self.meta.broker;
+                let mcp_bound = self.meta.mcp_manager_bound;
                 let mut operations: Vec<&str> = Vec::new();
-                for operation in CAPABILITY_OPERATIONS.iter().copied() {
+                // 원본 `createSdkCapabilities`: 설치된 제어(C01..C92) 먼저, 이어서 설치된 조회(Q01..Q56).
+                for operation in CAPABILITY_CONTROLS.iter().copied() {
                     operations.push(operation);
-                    if broker && operation == "turn.steer_status" {
-                        operations.push("session.progress");
-                    }
                     // 워크플로 게이트 저장소가 있으면(브로커가 띄운 헤드리스 호스트) 원본 연산 표 차례(`ask.answer` 다음)로 두 제어가 더해진다.
                     if self.asks.gates().is_some() && operation == "ask.answer" {
                         operations.extend(["workflow.gate_answer", "workflow.plan_approve"]);
                     }
                 }
+                for operation in WAVE2_CAPABILITY_CONTROLS.iter().copied() {
+                    if operation.starts_with("mcp.") && !mcp_bound {
+                        continue;
+                    }
+                    if !gjc_sdk::protocol::is_secure_local_operation(operation) {
+                        operations.push(operation);
+                    }
+                }
+                for operation in CAPABILITY_QUERIES.iter().copied() {
+                    operations.push(operation);
+                    if broker && operation == "turn.steer_status" {
+                        operations.push("session.progress");
+                    }
+                }
+                for operation in WAVE2_CAPABILITY_QUERIES.iter().copied() {
+                    if operation.starts_with("mcp.") && !mcp_bound {
+                        continue;
+                    }
+                    if !gjc_sdk::protocol::is_secure_local_operation(operation) {
+                        operations.push(operation);
+                    }
+                }
                 // 주 제어면: 터미널 화면이 돌면 `cli`, 브로커가 띄운 헤드리스 호스트는 `sdk`(`main.ts` 2580의 `setPrimaryControlSurface`).
                 let surface = if broker { "sdk" } else { "cli" };
-                self.page(id, "capabilities", json!([{"operations": operations, "hostTools": false, "promptTerminalOutcomeVersion": 1, "btwAskExchangesVersion": 1, "primaryControlSurface": surface}]))
+                let mut caps = object(json!({
+                    "operations": operations,
+                    "hostTools": false,
+                    "promptTerminalOutcomeVersion": 1,
+                    "btwAskExchangesVersion": 1,
+                    "primaryControlSurface": surface,
+                }));
+                if self.secure_local_authority.is_some() {
+                    let secure_local: Vec<&str> = gjc_sdk::protocol::OPERATIONS
+                        .iter()
+                        .filter(|op| {
+                            matches!(
+                                op.kind,
+                                gjc_sdk::protocol::OperationKind::Control | gjc_sdk::protocol::OperationKind::Query
+                            ) && gjc_sdk::protocol::is_secure_local_operation(op.sdk_id)
+                        })
+                        .map(|op| op.sdk_id)
+                        .collect();
+                    caps.insert("secureLocalOperations".into(), json!(secure_local));
+                }
+                self.page(id, "capabilities", json!([Value::Object(caps)]))
             }
             _ => failure(id, "invalid_request", false, "invalid_request"),
         }
@@ -965,11 +1051,23 @@ impl State {
     pub(super) fn meta_control(&mut self, conn: &str, id: &str, operation: &str, frame: &Map<String, Value>) {
         // 원본 검사 차례: 수명 금지 → 객체 검사 → 연산.
         if operation == "session.close" && super::host_lifecycle::close_authorized(self.meta.close_capability.as_deref(), frame.get("input").and_then(Value::as_object)) {
+            let if_idle = frame
+                .get("input")
+                .and_then(Value::as_object)
+                .and_then(|i| i.get("ifIdle"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if if_idle && (self.active.is_some() || !self.queue.is_empty() || self.controls.operator.is_running() || self.meta.bash.is_running()) {
+                return self.send(conn, &control_err(id, "busy", "Session is busy and cannot be closed while active."));
+            }
             self.meta.close_requested = true;
-            return self.send(conn, &control_ok(id, json!({})));
+            return self.send(conn, &control_ok(id, json!({"closing": true})));
         }
         if LIFECYCLE.contains(&operation) {
             return self.send(conn, &control_err(id, "operation_prohibited", &format!("{operation} is available only through the Broker lifecycle service.")));
+        }
+        if let Some(refusal) = self.check_live_session_refusal(id, operation) {
+            return self.send(conn, &refusal);
         }
         let Some(input) = frame.get("input").and_then(Value::as_object) else {
             return self.send(conn, &control_err(id, "invalid_input", "Control input must be an object."));

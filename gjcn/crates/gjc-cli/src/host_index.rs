@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gjc_sdk_state::generation::allocate_session_event_generation;
-use gjc_sdk_state::index::{Event, SESSION_HEARTBEAT_INTERVAL_MS, SessionIndex};
+use gjc_sdk_state::index::{DIRECT_SESSION_REGISTRATION_ATTEMPTS, Event, SESSION_HEARTBEAT_INTERVAL_MS, SessionIndex, is_transient_session_index_lock_error};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -35,6 +35,22 @@ const RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(SESSION_HEARTBEAT_INTERVAL_MS as u64);
 /// 닫을 때 해제를 기다리는 한도. 넘기면 행을 남긴다(호스트 pid가 죽으면 live가 아니라 fail-closed, 원본 `allowLockContention`).
 const CLOSE_BUDGET: Duration = Duration::from_secs(10);
+/// 테스트용 호스트 등록 대기 환경 변수(원본 `GJC_SDK_TEST_HOST_REGISTRATION_HOLD_DIR`, single-owner H3).
+const HOST_REGISTRATION_HOLD_DIR_ENV: &str = "GJC_SDK_TEST_HOST_REGISTRATION_HOLD_DIR";
+const HOST_REGISTRATION_HOLD_MAX: Duration = Duration::from_secs(60);
+
+/// `<dir>/<sessionId>.hold` 파일이 존재하는 동안(최대 60초) 브로커 등록을 잠시 보류한다(원본 `registration-test-hold.ts`).
+async fn await_registration_test_hold(session_id: &str) {
+    let Ok(dir) = std::env::var(HOST_REGISTRATION_HOLD_DIR_ENV) else { return };
+    if dir.is_empty() {
+        return;
+    }
+    let hold_path = PathBuf::from(dir).join(format!("{session_id}.hold"));
+    let deadline = Instant::now() + HOST_REGISTRATION_HOLD_MAX;
+    while Instant::now() < deadline && hold_path.exists() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 
 /// 이 agent-dir에 호스트가 색인·세대 파일을 쓸 수 있는가.
 pub(super) fn enabled(agent_dir: &Path) -> bool {
@@ -266,6 +282,7 @@ impl Worker {
         if self.registered.is_some() {
             return;
         }
+        await_registration_test_hold(&self.ctx.session_id).await;
         let ctx = self.ctx.clone();
         match tokio::task::spawn_blocking(move || {
             // 원본 `registerBroker`는 색인 등록 전에 브로커를 보장한다(`ensureBroker`) — 브로커가 안 오르면 유효 등록 행도 나오지 않는다.
@@ -418,8 +435,17 @@ fn direct_register(ctx: &Ctx) {
     {
         event.insert("masterRole".into(), role);
     }
-    if let Err(e) = ctx.with_index(|index| index.append(event)) {
-        eprintln!("Warning: Direct session registration failed: {e}");
+    for attempt in 1..=DIRECT_SESSION_REGISTRATION_ATTEMPTS {
+        match ctx.with_index(|index| index.append(event.clone())) {
+            Ok(_) => return,
+            Err(e) if attempt < DIRECT_SESSION_REGISTRATION_ATTEMPTS && is_transient_session_index_lock_error(&e) => {
+                std::thread::sleep(Duration::from_millis(25 * attempt as u64));
+            }
+            Err(e) => {
+                eprintln!("Warning: Direct session registration failed: {e}");
+                return;
+            }
+        }
     }
 }
 
@@ -497,9 +523,15 @@ fn register(ctx: &Ctx, publish: &Publish) -> Result<Event, String> {
     if let Some(id) = &ctx.lifecycle_request_id {
         event.insert("lifecycleRequestId".into(), json!(id));
     }
-    // 원본 `SessionIndex.append`: 자기 endpoint를 등록하는 호스트(세대 > 0, lifecycle 요청 없음)는 운영자 abort 표지를 싣는다.
+    // 원본 `SessionIndex.append`: 자기 endpoint를 등록하는 호스트(세대 > 0, lifecycle 요청 없음)는 운영자 abort 표지를 싣고,
+    // 멀티세션 소유자 프로세스 내부에서 인플레이스 닫기를 지원하는 세션이면 `closeCapability`도 싣는다(#8161).
     if let Some(capability) = &ctx.abort_capability {
         event.insert("abortCapability".into(), json!(capability));
+    }
+    if ctx.lifecycle_request_id.is_none()
+        && let Some(close_cap) = gjc_broker::runtime_close_capability::publishable_runtime_close_capability(&ctx.session_id)
+    {
+        event.insert("closeCapability".into(), json!(close_cap));
     }
     let appended = ctx.with_index(|index| index.append(event))?;
     // 원본 `OwnerEndpointGenerationTracker.record`: 소유 세션에 등록한 세대를 스냅숏이 다시 참조한다.
@@ -685,9 +717,12 @@ mod tests {
         assert!(backoff.can_attempt(t0));
     }
 
+    static INDEX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn the_operational_agent_directory_is_off_by_default_and_an_isolated_one_is_on() {
-        // SAFETY: 환경 변수를 바꾸는 시험은 이 하나뿐이고 같은 시험 안에서 되돌린다.
+        let _guard = INDEX_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: `INDEX_ENV_LOCK`으로 `GJC_SDK_INDEX_REGISTER` 접근 시험을 직렬화한다.
         unsafe { std::env::remove_var("GJC_SDK_INDEX_REGISTER") };
         let isolated = tempfile::tempdir().unwrap();
         assert!(enabled(isolated.path()));
@@ -706,7 +741,10 @@ mod tests {
         let endpoint = ctx.state_root.join("sdk").join(format!("{}.json", ctx.session_id));
         // 등록은 브로커를 먼저 보장한다(원본 `ensureBroker`). 시험 바이너리는 브로커로 뜰 수 없으니 살아 있는 발견 파일(이 프로세스)을 미리 둔다.
         publish_live_broker(&ctx.agent_dir);
-        let index = HostIndex::start(&ctx.agent_dir, &ctx.session_id, &ctx.cwd, &endpoint, None).expect("격리 dir에서는 켜진다");
+        let index = {
+            let _guard = INDEX_ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            HostIndex::start(&ctx.agent_dir, &ctx.session_id, &ctx.cwd, &endpoint, None).expect("격리 dir에서는 켜진다")
+        };
         let (generation, reserved) = index.allocate(100).await;
         assert!(reserved && generation >= 100);
         index.publish(Publish { generation, reserved, ..publish });

@@ -62,33 +62,29 @@ pub(super) fn payload_of(resource: &str, items: &Value) -> Value {
 }
 
 impl Store {
-    /// 판 하나를 만든다(원본 `createRevision`). 파일을 쓰지 못해도 조회는 계속한다.
+    /// 판 하나를 만든다(원본 `createRevision`): 쓰기 전에 청크·매니페스트 참조를 먼저 잡아
+    /// 동시 만료/축출이 새 파일을 지우는 ENOENT 경합을 막고, 쓰기 실패나 중복 해시 시 참조를 돌려준다.
     fn create(&mut self, kind: &str, id: &str, payload: &Value) {
         let Some(directory) = self.directory.clone() else { return };
         let serialised = serialise(payload);
-        if write_all(&directory, &serialised).is_err() {
-            return;
-        }
-        let key = format!("{kind}:{id}");
-        let revisions = self.resources.entry(key).or_default();
-        if revisions.last().is_some_and(|previous| previous.hash == serialised.hash) {
-            // 이전 판과 같다: 방금 쓴 파일 가운데 아무도 쥐지 않은 것만 지운다.
-            for (chunk, _) in &serialised.chunks {
-                if !self.chunk_refs.contains_key(chunk) {
-                    let _ = fs::remove_file(directory.join("objects").join(chunk));
-                }
-            }
-            if !self.manifest_refs.contains_key(&serialised.hash) {
-                let _ = fs::remove_file(directory.join("manifests").join(format!("{}.json", serialised.hash)));
-            }
-            return;
-        }
-        let next = revisions.last().map_or(1, |previous| previous.id + 1);
         let chunks: Vec<String> = serialised.chunks.iter().map(|(hash, _)| hash.clone()).collect();
         *self.manifest_refs.entry(serialised.hash.clone()).or_insert(0) += 1;
         for chunk in &chunks {
             *self.chunk_refs.entry(chunk.clone()).or_insert(0) += 1;
         }
+        if write_all(&directory, &serialised).is_err() {
+            let temp = Revision { id: 0, hash: serialised.hash.clone(), manifest: serialised.hash, chunks, pins: 0 };
+            release(&directory, &mut self.chunk_refs, &mut self.manifest_refs, &temp);
+            return;
+        }
+        let key = format!("{kind}:{id}");
+        let revisions = self.resources.entry(key).or_default();
+        if revisions.last().is_some_and(|previous| previous.hash == serialised.hash) {
+            let temp = Revision { id: 0, hash: serialised.hash.clone(), manifest: serialised.hash, chunks, pins: 0 };
+            release(&directory, &mut self.chunk_refs, &mut self.manifest_refs, &temp);
+            return;
+        }
+        let next = revisions.last().map_or(1, |previous| previous.id + 1);
         revisions.push(Revision { id: next, hash: serialised.hash.clone(), manifest: serialised.hash, chunks, pins: 0 });
         while revisions.len() > MAX_REVISIONS_PER_RESOURCE {
             let Some(at) = revisions.iter().position(|r| r.pins == 0) else { break };
@@ -149,6 +145,14 @@ impl Snapshots {
     /// 상태 루트에 묶는다(원본 `new RevisionStore(sessionId, Date.now, {storageDir: stateRoot})`).
     pub(super) fn configure(&mut self, state_root: &Path, session_id: &str) {
         self.directory = Some(state_root.join("sdk").join("snapshots").join(session_id));
+    }
+
+    /// 상태 루트가 없는 임시 세션용 소유 임시 루트(`sdk_snapshots`)로 설정한다.
+    #[allow(dead_code)]
+    pub(super) fn configure_temp_fallback(&mut self, session_id: &str) {
+        let temp_root = gjc_session::owned_temp_root::resolve_temp_root(None, cfg!(windows));
+        let template = gjc_session::owned_temp_root::owned_temp_root_template(&temp_root, gjc_session::owned_temp_root::OwnedTempRootKind::SdkSnapshots);
+        self.directory = Some(PathBuf::from(format!("{}{session_id}", template.display())));
     }
 
     /// 전용 스레드에 일을 넘긴다. 스레드는 처음 일이 올 때 띄운다.

@@ -61,7 +61,9 @@ fn doctor_payload() -> Value {
         }
         Err(reason) => check("event_webhook", "fail", reason),
     });
-    let ok = checks.iter().all(|c| c["status"] != "fail");
+    let ok = checks
+        .iter()
+        .all(|c| c.get("status").and_then(Value::as_str) != Some("fail"));
     json!({"ok": ok, "checks": checks})
 }
 
@@ -84,9 +86,14 @@ pub fn run(def: &CommandDef, argv: &[String], io: &mut Io) -> Result<(), CliPars
             write_json(io, &doctor);
             return Ok(());
         }
-        io.print(&format!("ok: {}\n", doctor["ok"]));
-        for check in doctor["checks"].as_array().into_iter().flatten() {
-            io.print(&format!("{}\t{}\t{}\n", check["status"].as_str().unwrap_or(""), check["id"].as_str().unwrap_or(""), check["detail"].as_str().unwrap_or("")));
+        io.print(&format!("ok: {}\n", doctor.get("ok").unwrap_or(&Value::Null)));
+        for check in doctor.get("checks").and_then(Value::as_array).into_iter().flatten() {
+            io.print(&format!(
+                "{}\t{}\t{}\n",
+                check.get("status").and_then(Value::as_str).unwrap_or(""),
+                check.get("id").and_then(Value::as_str).unwrap_or(""),
+                check.get("detail").and_then(Value::as_str).unwrap_or("")
+            ));
         }
         return Ok(());
     }
@@ -131,5 +138,28 @@ mod tests {
         assert_eq!((io.code, io.err.as_str(), io.out.as_str()), (1, "unknown_coordinator_subcommand:bogus\n", ""));
         let io = run_args(&["bogus", "--json"]);
         assert_eq!((io.code, io.out.as_str()), (1, "{\n  \"ok\": false,\n  \"reason\": \"unknown_coordinator_subcommand\",\n  \"subcommand\": \"bogus\"\n}\n"));
+    }
+
+    #[test]
+    fn doctor_payload_emits_expected_checks_and_coordinator_error_parity() {
+        let io = run_args(&["doctor", "--json"]);
+        assert_eq!(io.code, 0);
+        let parsed: Value = serde_json::from_str(&io.out).unwrap();
+        let ids: Vec<&str> = parsed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["workdir_roots", "session_mutations", "session_command", "namespace", "event_webhook"]);
+
+        // Wave 1 gjc-coordinator error parity verified reachable from gjc-cli
+        assert!(gjc_coordinator::errors::public_message("legacy_lifecycle_ambiguous").contains("legacy lifecycle history"));
+        assert!(gjc_coordinator::errors::is_transient_delegate_authority_failure(
+            &json!({"ok": false, "error": {"code": "legacy_lifecycle_ambiguous"}})
+        ));
+        assert!(gjc_coordinator::errors::is_retirement_retryable(
+            &json!({"ok": false, "error": {"code": "legacy_lifecycle_ambiguous"}})
+        ));
     }
 }
