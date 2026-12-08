@@ -27,6 +27,11 @@ pub(super) const FIRST_ATTACH_GRACE_MS: u64 = 60 * 60_000;
 const ATTACH_POLL_MS: u64 = 30_000;
 /// 브로커만 보내는 닫기 권한 필드(원본 `BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD`).
 pub(super) const CLOSE_CAPABILITY_FIELD: &str = "__gjcBrokerCloseCapability";
+/// 브로커만 보내는 `session.revise` 실행 권한 필드(원본 `BROKER_RUNTIME_REVISE_CAPABILITY_FIELD`).
+pub(super) const REVISE_CAPABILITY_FIELD: &str = "__gjcBrokerReviseCapability";
+/// 사용자 수준 `APPEND_SYSTEM.md` 최대 읽기 크기(원본 `APPEND_SYSTEM_MAX_BYTES`, #8122).
+#[allow(dead_code)] // Wave 3 `runtime.rs` hookup (#8122)
+const APPEND_SYSTEM_MAX_BYTES: u64 = 512 * 1024;
 
 /// 검증된 수명 주기 요청 중 호스트가 쓰는 부분.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +43,7 @@ pub(super) struct Request {
     pub effect_marker: Option<String>,
     pub semantic_ready_deadline_at: i64,
     pub source_session_path: Option<String>,
+    pub source_entry_id: Option<String>,
     pub session_path: Option<String>,
     /// 임시 세션: 기록을 메모리에만 두고 색인 등록에 `ephemeral`을 싣는다(원본 `request.ephemeral === true`).
     pub ephemeral: bool,
@@ -74,6 +80,9 @@ pub(super) fn read_request(raw: &str, now: i64) -> Result<Request, String> {
     const INVALID: &str = "GJC_SDK_LIFECYCLE_REQUEST is invalid.";
     let value: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
     let object = value.as_object().ok_or(INVALID)?;
+    if object.contains_key("body") {
+        return Err(INVALID.into());
+    }
     let text = |key: &str| object.get(key).and_then(Value::as_str);
     let operation = text("operation").filter(|op| matches!(*op, "session.create" | "session.fork" | "session.resume")).ok_or(INVALID)?;
     let session_id = text("sessionId").filter(|id| canonical_session_id(id)).ok_or(INVALID)?;
@@ -111,6 +120,18 @@ pub(super) fn read_request(raw: &str, now: i64) -> Result<Request, String> {
     if operation == "session.fork" && (source_session_path.is_none() || text("sourceSessionId").is_none_or(|id| !canonical_session_id(id))) {
         return Err(INVALID.into());
     }
+    let source_entry_id = match object.get("sourceEntryId") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            if operation != "session.fork" {
+                return Err(INVALID.into());
+            }
+            let Some(entry_id) = gjc_sdk::revision::valid_revision_entry_id(v) else {
+                return Err(INVALID.into());
+            };
+            Some(entry_id.to_string())
+        }
+    };
     // 원본 `readSessionLifecycleLaunchRequest`(lifecycle.ts 917-933): 대기 준비·임시·조정자 칸의 모양. 서명 키는 요청에 실리면 안 된다(환경으로만 온다).
     let readiness = match object.get("readiness") {
         None => None,
@@ -149,6 +170,7 @@ pub(super) fn read_request(raw: &str, now: i64) -> Result<Request, String> {
         effect_marker,
         semantic_ready_deadline_at: semantic,
         source_session_path,
+        source_entry_id,
         session_path,
         model_id: text("modelId").map(str::to_string),
         model_preset: text("modelPreset").map(str::to_string),
@@ -244,9 +266,49 @@ impl Lifecycle {
         write_ready_marker(&ready_marker_path(&self.request.state_root, &self.request.session_id), &directory, &effect_marker_json(std::process::id(), marker, &incarnation))
     }
 
+    /// 단일 소유자 점유(`session_held`) 시작 실패 영수증을 남긴다(브로커가 `live_session` + `details.holder`로 매핑).
+    #[allow(dead_code)]
+    pub(super) fn write_session_held_failure(&self, message: &str, holder: Option<&gjc_sdk::client_controls::SessionHolder>) {
+        let Some(marker) = &self.request.effect_marker else { return };
+        let Some(incarnation) = gjc_sdk_state::process::process_incarnation(f64::from(std::process::id())) else { return };
+        let details = match holder {
+            Some(h) => serde_json::json!({"holder": h.to_value()}),
+            None => serde_json::json!({}),
+        };
+        if let Err(e) = gjc_broker::startup_failure::write_with_code(
+            &self.request.state_root,
+            &self.request.session_id,
+            marker,
+            std::process::id(),
+            &incarnation,
+            "session_held",
+            message,
+            Some(gjc_broker::startup_failure::SDK_STARTUP_SESSION_HELD_CODE),
+            Some(details),
+            None,
+            None,
+        ) {
+            eprintln!("Warning: lifecycle session_held failure receipt could not be written: {e}");
+        }
+    }
+
+    /// 호스트가 시작 커밋 표지(`.lifecycle.committed`)를 게시한다(원본 `writeSessionLifecycleCommit`, #7964/#7977).
+    pub(super) fn publish_commit(&self) -> Result<(), String> {
+        let Some(marker) = &self.request.effect_marker else { return Ok(()) };
+        let incarnation = gjc_sdk_state::process::process_incarnation(f64::from(std::process::id()))
+            .ok_or("Lifecycle child has no readable OS incarnation.")?;
+        gjc_broker::lifecycle::write_startup_commit(&self.request.state_root, &self.request.session_id, marker, std::process::id(), &incarnation)
+    }
+
+    /// 시작 커밋 표지를 회수한다(정상 종료·실패 롤백).
+    pub(super) fn retract_commit(&self) {
+        gjc_broker::lifecycle::remove_startup_commit(&self.request.state_root, &self.request.session_id);
+    }
+
     /// 준비 표지를 지운다(정상 종료·실패 경로). 없으면 아무 일도 없다.
     pub(super) fn retract_ready(&self) {
         let _ = std::fs::remove_file(ready_marker_path(&self.request.state_root, &self.request.session_id));
+        self.retract_commit();
     }
 }
 
@@ -280,19 +342,68 @@ fn write_marker(target: &Path, directory: &Path, contents: &str) -> Result<(), S
     Ok(())
 }
 
-/// 이 호스트의 닫기 권한: 브로커가 준 효과 표지(`GJC_LIFECYCLE_REQUEST_ID`). 브로커가 띄운 호스트에만 있다(원본 `EXPECTED_BROKER_RUNTIME_CLOSE_CAPABILITY`).
-///
-/// 원본 0.20.0 컴파일 바이너리의 호스트는 올바른 표지를 실어도 `session.close`를 `operation_prohibited`로 거절한다(브로커가 띄운 호스트에 `raw`로 직접 보내 확인.
-/// 컴파일 결과물에서 이 값은 지연 초기화 모듈이 읽는데, 왜 비는지는 확인하지 못했다).
-/// 그래서 원본 브로커의 닫기는 언제나 신호 경로(SIGTERM)로 가고 결과에 `note`가 붙는다. 같은 외부 동작을 위해 권한을 켜지 않는다.
-pub(super) fn close_capability(_host_broker: bool) -> Option<String> {
-    None
+/// 이 호스트의 닫기 권한(원본 `hasBrokerRuntimeCloseCapability`):
+/// 브로커가 띄운 수명 주기 호스트는 `GJC_LIFECYCLE_REQUEST_ID`, 멀티세션 소유자 프로세스 안에서 도는
+/// 호스트는 자신이 색인에 게시한 `published_runtime_close_capability()`를 기대한다(#8161).
+pub(super) fn close_capability(host_broker: bool) -> Option<String> {
+    if host_broker
+        && let Ok(marker) = std::env::var("GJC_LIFECYCLE_REQUEST_ID")
+        && !marker.is_empty()
+    {
+        return Some(marker);
+    }
+    gjc_broker::runtime_close_capability::published_runtime_close_capability()
+}
+
+/// 이 호스트의 `session.revise` 실행 권한(원본 `hasBrokerRuntimeReviseCapability`):
+/// 브로커가 띄운 수명 주기 호스트(`GJC_LIFECYCLE_REQUEST_ID`)만 허용한다.
+pub(super) fn revise_capability(host_broker: bool) -> Option<String> {
+    if !host_broker {
+        return None;
+    }
+    std::env::var("GJC_LIFECYCLE_REQUEST_ID").ok().filter(|v| !v.is_empty())
 }
 
 /// `session.close` 입력이 가진 닫기 권한이 이 호스트의 것과 같은가(원본 `hasBrokerRuntimeCloseCapability`).
 pub(super) fn close_authorized(expected: Option<&str>, input: Option<&serde_json::Map<String, Value>>) -> bool {
     let presented = input.and_then(|i| i.get(CLOSE_CAPABILITY_FIELD)).and_then(Value::as_str).filter(|v| !v.is_empty());
     matches!((expected, presented), (Some(expected), Some(presented)) if expected == presented)
+}
+
+/// `session.revise` 입력이 가진 개정 권한이 이 호스트의 것과 같은가(원본 `hasBrokerRuntimeReviseCapability`).
+pub(super) fn revise_authorized(expected: Option<&str>, input: Option<&serde_json::Map<String, Value>>) -> bool {
+    let presented = input.and_then(|i| i.get(REVISE_CAPABILITY_FIELD)).and_then(Value::as_str).filter(|v| !v.is_empty());
+    matches!((expected, presented), (Some(expected), Some(presented)) if expected == presented)
+}
+
+/// 사용자 수준 `APPEND_SYSTEM.md` 일반 파일만 탐색한다(저장소 로컬 사본은 무시, #8122).
+#[allow(dead_code)] // Wave 3 `runtime.rs` hookup (#8122)
+pub(crate) fn discover_append_system_prompt_file(agent_dir: &Path) -> Option<PathBuf> {
+    let candidate = agent_dir.join("APPEND_SYSTEM.md");
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    meta.is_file().then_some(candidate)
+}
+
+/// 사용자 수준 `APPEND_SYSTEM.md`를 심볼릭 링크 차단(`O_NOFOLLOW`)·크기 제한·시작 마감 내에서 읽는다(#8122).
+#[allow(dead_code)] // Wave 3 `runtime.rs` hookup (#8122)
+pub(crate) fn read_append_system_prompt_file(path: &Path, deadline_ms: Option<i64>) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if deadline_ms.is_some_and(|d| now_ms() >= d) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > APPEND_SYSTEM_MAX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(APPEND_SYSTEM_MAX_BYTES + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > APPEND_SYSTEM_MAX_BYTES || deadline_ms.is_some_and(|d| now_ms() >= d) {
+        return None;
+    }
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// 브로커 게시의 신원(원본 `brokerPublicationIdentity`): `ownerId:pid:incarnation`. 쓸 신원이 없으면 `None`.
@@ -309,9 +420,28 @@ pub(super) fn read_broker_identity(agent_dir: &Path) -> Option<String> {
 
 /// 이 호스트를 띄운 브로커가 `grace_ms` 동안 보이지 않으면 끝난다(원본 `watchSessionHostBrokerLiveness`).
 /// 첫 식별 가능한 게시가 이 호스트의 브로커로 고정된다. 다른 신원의 게시(교체된 브로커)는 이 호스트로 길을 낼 수 없으므로 부재로 센다.
-pub(super) async fn watch_broker_liveness<R, S, SF>(mut read: R, now: impl Fn() -> u64, sleep: S, grace_ms: u64, poll_ms: u64)
+#[cfg(test)]
+pub(super) async fn watch_broker_liveness<R, S, SF>(read: R, now: impl Fn() -> u64, sleep: S, grace_ms: u64, poll_ms: u64)
 where
     R: FnMut() -> Option<String>,
+    S: Fn(u64) -> SF,
+    SF: Future<Output = ()>,
+{
+    watch_broker_liveness_with_work_lease(read, || false, now, sleep, grace_ms, poll_ms).await;
+}
+
+/// 교체 브로커 감시 + 작업 임대 면제(#7998): 호스트가 진행 중 턴/작업 임대를 쥐고 있는 동안은
+/// 브로커 교체로 인해 호스트를 중도 종료하지 않고 작업이 끝난 뒤부터 부재 유예 창을 다시 센다.
+pub(super) async fn watch_broker_liveness_with_work_lease<R, W, S, SF>(
+    mut read: R,
+    mut has_work_lease: W,
+    now: impl Fn() -> u64,
+    sleep: S,
+    grace_ms: u64,
+    poll_ms: u64,
+) where
+    R: FnMut() -> Option<String>,
+    W: FnMut() -> bool,
     S: Fn(u64) -> SF,
     SF: Future<Output = ()>,
 {
@@ -319,6 +449,14 @@ where
     let mut own: Option<String> = None;
     loop {
         let live = read();
+        if has_work_lease() {
+            if let Some(identity) = live {
+                own.get_or_insert(identity);
+            }
+            absent_since = None;
+            sleep(poll_ms).await;
+            continue;
+        }
         match live {
             Some(identity) if own.as_ref().is_none_or(|own| *own == identity) => {
                 own.get_or_insert(identity);
@@ -336,10 +474,16 @@ where
 }
 
 /// 실제 시계로 도는 `watch_broker_liveness`.
+#[allow(dead_code)]
 pub(super) async fn broker_gone(agent_dir: PathBuf) {
+    broker_gone_with_work_lease(agent_dir, || false).await;
+}
+
+/// 실제 시계로 도는 `watch_broker_liveness_with_work_lease`(#7998).
+pub(super) async fn broker_gone_with_work_lease(agent_dir: PathBuf, has_work_lease: impl FnMut() -> bool) {
     let wall = || u64::try_from(now_ms()).unwrap_or(0);
     let read = move || read_broker_identity(&agent_dir);
-    watch_broker_liveness(read, wall, |ms| tokio::time::sleep(std::time::Duration::from_millis(ms)), BROKER_ABSENCE_GRACE_MS, BROKER_POLL_MS).await;
+    watch_broker_liveness_with_work_lease(read, has_work_lease, wall, |ms| tokio::time::sleep(std::time::Duration::from_millis(ms)), BROKER_ABSENCE_GRACE_MS, BROKER_POLL_MS).await;
 }
 
 /// 클라이언트가 이 호스트를 더는 찾지 않으면 끝난다(원본 `watchSessionHostClientAttachment`).
@@ -546,5 +690,50 @@ mod tests {
         assert!(name.ends_with(&format!("-{:x}", std::process::id())), "이름 끝은 호스트 pid 16진수입니다: {name}");
         let meta = kept[0].metadata().unwrap();
         assert_eq!((meta.len(), meta.permissions().mode() & 0o777), (0, 0o600));
+    }
+
+    #[test]
+    fn body_rejected_and_fork_source_entry_id_and_append_system_prompt_work() {
+        let now = 1_000_000;
+        let mut bad_body = request(now);
+        bad_body["body"] = json!("not allowed");
+        assert!(read_request(&bad_body.to_string(), now).is_err());
+
+        let identity = json!({"dev": "1", "ino": "2", "size": 3, "mtimeMs": 4.5, "mtimeNs": "5", "sha256": "a".repeat(64)});
+        let mut fork = request(now);
+        fork["operation"] = json!("session.fork");
+        fork["sourceSessionId"] = json!("src-1");
+        fork["sourceSessionPath"] = json!("/w/src.jsonl");
+        fork["sourceSessionIdentity"] = identity;
+        fork["sourceEntryId"] = json!("entry-42");
+        let parsed = read_request(&fork.to_string(), now).unwrap();
+        assert_eq!(parsed.source_entry_id.as_deref(), Some("entry-42"));
+
+        let mut bad_source_on_create = request(now);
+        bad_source_on_create["sourceEntryId"] = json!("entry-42");
+        assert!(read_request(&bad_source_on_create.to_string(), now).is_err());
+
+        // APPEND_SYSTEM.md regular-file only (#8122)
+        let dir = tempfile::tempdir().unwrap();
+        assert!(discover_append_system_prompt_file(dir.path()).is_none());
+        let file = dir.path().join("APPEND_SYSTEM.md");
+        std::fs::write(&file, "  extra system note  \n").unwrap();
+        let found = discover_append_system_prompt_file(dir.path()).unwrap();
+        assert_eq!(read_append_system_prompt_file(&found, Some(now_ms() + 60_000)).as_deref(), Some("extra system note"));
+        assert!(read_append_system_prompt_file(&found, Some(1)).is_none(), "past cutoff returns None");
+    }
+
+    #[tokio::test]
+    async fn work_lease_exempts_host_from_replacement_broker_shutdown() {
+        let (t, now, sleep) = clock();
+        let polls = Cell::new(0u32);
+        let tc = t.clone();
+        let work_until = 2 * BROKER_ABSENCE_GRACE_MS;
+        let read = || {
+            polls.set(polls.get() + 1);
+            Some(if polls.get() == 1 { "o:1:i".to_string() } else { "o2:9:j".to_string() })
+        };
+        watch_broker_liveness_with_work_lease(read, || tc.get() < work_until, &now, sleep, BROKER_ABSENCE_GRACE_MS, BROKER_POLL_MS).await;
+        assert!(t.get() >= work_until + BROKER_ABSENCE_GRACE_MS, "must wait until work lease clears + grace: {}", t.get());
     }
 }

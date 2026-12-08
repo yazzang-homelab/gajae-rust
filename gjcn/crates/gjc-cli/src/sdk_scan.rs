@@ -1,5 +1,7 @@
-//! `sdk session …` 공개 명령의 인자 문법. 원본 `cli/public-command-entry.ts`의 `scanPublicCommand`(94-262)를 `cli/public-command-registry.ts`의
-//! `sdk session` 하위 서술자(323-480, 공통 경계 플래그 102-124)에 대해 옮겼다. 값이 아닌 이름만 검사하고 argv 값은 오류에 싣지 않는다.
+//! `sdk session …`·`sdk spawn …`·`sdk broker …` 공개 명령의 인자 문법.
+//! 원본 `cli/public-command-entry.ts`의 `scanPublicCommand`(94-262)를 `cli/public-command-registry.ts`의
+//! `sdk broker`·`sdk spawn`·`sdk session` 하위 서술자(249-495, 공통 경계 플래그 102-124)에 대해 옮겼다.
+//! 값이 아닌 이름만 검사하고 argv 값은 오류에 싣지 않는다.
 
 use std::collections::{HashMap, HashSet};
 
@@ -29,11 +31,24 @@ struct Flag {
     conflicts: &'static [&'static str],
     requires: &'static [&'static str],
     required: bool,
+    multiple: bool,
     default: Option<&'static str>,
 }
 
 fn flag(name: &'static str, kind: Kind) -> Flag {
-    Flag { name, kind, ch: None, boundary: false, validation: Validation::None, options: &[], conflicts: &[], requires: &[], required: false, default: None }
+    Flag {
+        name,
+        kind,
+        ch: None,
+        boundary: false,
+        validation: Validation::None,
+        options: &[],
+        conflicts: &[],
+        requires: &[],
+        required: false,
+        multiple: false,
+        default: None,
+    }
 }
 
 const HELP_SECTIONS: &[&str] = &["overview", "usage", "children", "arguments", "options", "examples", "recovery"];
@@ -99,12 +114,25 @@ fn session_flags() -> Vec<Flag> {
 
 fn descriptor(path: &[&'static str]) -> Descriptor {
     let mut flags = boundary_flags();
-    flags.extend(session_flags());
+    if path.get(1) != Some(&"broker") {
+        flags.extend(session_flags());
+    }
     let session_arg = vec![("sessionId", true)];
     let mut args: Vec<(&'static str, bool)> = vec![];
     let mut children: &'static [&'static str] = &[];
     match path {
-        // 원본 `node("sdk spawn", …)`(303-321): 마스터 세션 안에서만 쓸 수 있는 자식 세션 만들기.
+        // 원본 `node("sdk broker", …)`(249-289).
+        ["sdk", "broker"] => children = &["run", "attest-spawn-anchors"],
+        ["sdk", "broker", "run"] => {
+            flags.push(string("agent-dir"));
+        }
+        ["sdk", "broker", "attest-spawn-anchors"] => {
+            let mut evidence = string("evidence");
+            evidence.required = true;
+            evidence.multiple = true;
+            flags.extend([evidence, flag("write", Kind::Bool), string("agent-dir")]);
+        }
+        // 원본 `node("sdk spawn", …)`(304-322): 마스터 세션 안에서만 쓸 수 있는 자식 세션 만들기.
         ["sdk", "spawn"] => {
             for name in ["cwd", "prompt"] {
                 let mut f = string(name);
@@ -113,7 +141,7 @@ fn descriptor(path: &[&'static str]) -> Descriptor {
             }
             flags.extend([string("model"), string("profile"), string("idempotency-key")]);
         }
-        ["sdk", "session"] => children = &["list", "inspect", "send", "status", "tail", "retire", "raw"],
+        ["sdk", "session"] => children = &["list", "inspect", "send", "status", "tail", "close", "retire", "raw"],
         ["sdk", "session", "list"] => {
             let mut scope = string("scope");
             scope.options = &["repo", "cwd", "worktree", "all"];
@@ -145,6 +173,11 @@ fn descriptor(path: &[&'static str]) -> Descriptor {
                 flag("all-events", Kind::Bool),
                 positive("timeout-ms"),
             ]);
+        }
+        ["sdk", "session", "close"] => {
+            args = session_arg;
+            flags.extend(json_input_flags());
+            flags.extend([flag("if-idle", Kind::Bool), string("idempotency-key")]);
         }
         ["sdk", "session", "retire"] => {
             args = session_arg;
@@ -215,6 +248,7 @@ pub struct Operation {
     pub command: Vec<&'static str>,
     pub args: HashMap<&'static str, String>,
     strings: HashMap<&'static str, String>,
+    multi_strings: HashMap<&'static str, Vec<String>>,
     bools: HashSet<&'static str>,
     pub json: bool,
 }
@@ -222,6 +256,10 @@ pub struct Operation {
 impl Operation {
     pub fn str(&self, name: &str) -> Option<&str> {
         self.strings.get(name).map(String::as_str)
+    }
+
+    pub fn multi(&self, name: &str) -> &[String] {
+        self.multi_strings.get(name).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -239,9 +277,15 @@ pub fn scan_spawn(argv: &[String]) -> Scan {
     scan_root(&["sdk", "spawn"], argv)
 }
 
+/// 원본 `scanPublicCommand("sdk", ["broker", …])`. `argv`는 `broker` 뒤의 토큰이다.
+pub fn scan_broker(argv: &[String]) -> Scan {
+    scan_root(&["sdk", "broker"], argv)
+}
+
 fn scan_root(root: &[&'static str], argv: &[String]) -> Scan {
     let mut desc = descriptor(root);
     let mut strings: HashMap<&'static str, String> = HashMap::new();
+    let mut multi_strings: HashMap<&'static str, Vec<String>> = HashMap::new();
     let mut bools: HashSet<&'static str> = HashSet::new();
     let mut seen: Vec<&'static str> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
@@ -258,8 +302,8 @@ fn scan_root(root: &[&'static str], argv: &[String]) -> Scan {
         };
     }
     let mut i = 0;
-    while i < argv.len() {
-        let token = argv[i].as_str();
+    while let Some(token_owned) = argv.get(i) {
+        let token = token_owned.as_str();
         if !ended && token == "--" {
             ended = true;
             path_closed = true;
@@ -268,11 +312,17 @@ fn scan_root(root: &[&'static str], argv: &[String]) -> Scan {
         }
         if !ended && token.starts_with('-') && token != "-" {
             let long = token.starts_with("--");
-            let equals = if long { token.find('=') } else { None };
-            let names: Vec<String> = if long { vec![token[2..equals.unwrap_or(token.len())].to_string()] } else { token[1..].chars().map(String::from).collect() };
+            let (names, inline_val): (Vec<String>, Option<String>) = if let Some(rest) = token.strip_prefix("--") {
+                match rest.split_once('=') {
+                    Some((name, val)) => (vec![name.to_string()], Some(val.to_string())),
+                    None => (vec![rest.to_string()], None),
+                }
+            } else {
+                let short_chars: Vec<String> = token.strip_prefix('-').unwrap_or("").chars().map(String::from).collect();
+                (short_chars, None)
+            };
             let mut short_index = 0;
-            while short_index < names.len() {
-                let raw = names[short_index].clone();
+            while let Some(raw) = names.get(short_index).cloned() {
                 let found = if long {
                     desc.flags.iter().find(|f| f.name == raw).cloned()
                 } else {
@@ -283,17 +333,17 @@ fn scan_root(root: &[&'static str], argv: &[String]) -> Scan {
                     short_index += 1;
                     continue;
                 };
-                let mut inline = long && equals.is_some();
-                let mut value: Option<String> = if inline { Some(token[equals.unwrap() + 1..].to_string()) } else { None };
+                let mut inline = long && inline_val.is_some();
+                let mut value: Option<String> = if inline { inline_val.clone() } else { None };
                 if found.kind != Kind::Bool {
                     if !long && short_index + 1 < names.len() {
                         inline = true;
-                        value = Some(names[short_index + 1..].concat());
+                        value = names.get(short_index + 1..).map(|slice| slice.concat());
                         short_index = names.len();
                     }
                     if !inline && argv.get(i + 1).is_some_and(|next| next == "-" || !next.starts_with('-')) {
                         i += 1;
-                        value = Some(argv[i].clone());
+                        value = argv.get(i).cloned();
                     }
                 }
                 // consumeFlag
@@ -321,6 +371,9 @@ fn scan_root(root: &[&'static str], argv: &[String]) -> Scan {
                         Some(v) => {
                             if !valid_value(&v, &found) {
                                 issue!("invalid-value");
+                            }
+                            if found.multiple {
+                                multi_strings.entry(found.name).or_default().push(v.clone());
                             }
                             strings.insert(found.name, v);
                         }
@@ -394,7 +447,7 @@ fn scan_root(root: &[&'static str], argv: &[String]) -> Scan {
     if help_requested {
         return Scan::Help;
     }
-    Scan::Operation(Operation { command, args, strings, bools, json })
+    Scan::Operation(Operation { command, args, strings, multi_strings, bools, json })
 }
 
 #[cfg(test)]
@@ -438,6 +491,43 @@ mod tests {
         assert_eq!(usage(&["raw", "query", "abc"]), ["sdk", "session", "raw", "query"]);
         assert_eq!(usage(&["raw"]), ["sdk", "session", "raw"]);
         assert_eq!(usage(&[]), ["sdk", "session"]);
+    }
+
+    #[test]
+    fn session_close_accepts_if_idle_and_idempotency_key() {
+        let o = op(&["close", "sess-1", "--if-idle", "--idempotency-key", "k1", "--json"]);
+        assert_eq!(o.command, ["sdk", "session", "close"]);
+        assert_eq!(o.args["sessionId"], "sess-1");
+        assert!(o.has("if-idle"));
+        assert_eq!(o.str("idempotency-key"), Some("k1"));
+        assert!(o.json);
+        // sessionId is required; timeout-ms is not accepted on session close
+        assert_eq!(usage(&["close", "--if-idle"]), ["sdk", "session", "close"]);
+        assert_eq!(usage(&["close", "sess-1", "--timeout-ms", "5000"]), ["sdk", "session", "close"]);
+    }
+
+    #[test]
+    fn broker_attest_spawn_anchors_collects_multiple_evidence_flags() {
+        let Scan::Operation(o) = scan_broker(&v(&[
+            "attest-spawn-anchors",
+            "--evidence",
+            "/a/sessions",
+            "--evidence=/a/blobs",
+            "--write",
+            "--agent-dir",
+            "/tmp/agent",
+            "--json",
+        ])) else {
+            panic!("expected operation");
+        };
+        assert_eq!(o.command, ["sdk", "broker", "attest-spawn-anchors"]);
+        assert_eq!(o.multi("evidence"), &["/a/sessions".to_string(), "/a/blobs".to_string()]);
+        assert!(o.has("write"));
+        assert_eq!(o.str("agent-dir"), Some("/tmp/agent"));
+        assert!(o.json);
+        // --evidence is required, and --attach-only is rejected on broker commands
+        assert!(matches!(scan_broker(&v(&["attest-spawn-anchors", "--write"])), Scan::Usage { command, .. } if command == ["sdk", "broker", "attest-spawn-anchors"]));
+        assert!(matches!(scan_broker(&v(&["run", "--attach-only"])), Scan::Usage { command, .. } if command == ["sdk", "broker", "run"]));
     }
 
     #[test]

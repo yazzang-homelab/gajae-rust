@@ -50,7 +50,7 @@ pub fn canonical(map: &Map<String, Value>) -> String {
             Value::Object(map) => {
                 let mut keys: Vec<&String> = map.keys().collect();
                 keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-                Value::Object(keys.into_iter().map(|k| (k.clone(), sorted(&map[k]))).collect())
+                Value::Object(keys.into_iter().filter_map(|k| map.get(k).map(|v| (k.clone(), sorted(v)))).collect())
             }
             other => other.clone(),
         }

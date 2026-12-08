@@ -9,19 +9,42 @@
 //! Discord·Slack의 실제 라이브 어댑터(탐침·전송)는 데몬이 없어 `runtime is not ready or attached.`에서
 //! 먼저 멈추므로 이식하지 않는다(데몬이 있는 환경은 이 재구현에 존재하지 않는다).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 /// 원본 `telegram-daemon-contract.ts`의 `DAEMON_GENERATION`.
-pub const DAEMON_GENERATION: u64 = 222;
+pub const DAEMON_GENERATION: u64 = 237;
 /// 원본 `telegram-daemon-contract.ts`의 `SERVING_EPOCH`.
 pub const SERVING_EPOCH: u64 = 88;
+/// 원본 `chat-daemon-control.ts`의 `CHAT_DAEMON_GENERATIONS`.
+#[allow(dead_code)]
+pub const DISCORD_DAEMON_GENERATION: u64 = 93;
+#[allow(dead_code)]
+pub const SLACK_DAEMON_GENERATION: u64 = 100;
+#[allow(dead_code)]
+pub const CHAT_DAEMON_GENERATIONS: [(&str, u64); 2] = [
+    ("discord", DISCORD_DAEMON_GENERATION),
+    ("slack", SLACK_DAEMON_GENERATION),
+];
+
+/// 원본 `chatDaemonGeneration(kind)`.
+#[allow(dead_code)]
+pub fn chat_daemon_generation(kind: &str) -> Option<u64> {
+    match kind {
+        "discord" => Some(DISCORD_DAEMON_GENERATION),
+        "slack" => Some(SLACK_DAEMON_GENERATION),
+        _ => None,
+    }
+}
+
 /// 원본 `daemon-paths.ts`의 `HEARTBEAT_TTL_MS`.
 pub const HEARTBEAT_TTL_MS: u64 = 20_000;
 /// 원본 `TRANSITION_MARKER_GRACE_MS = 3 * HEARTBEAT_TTL_MS`.
@@ -39,7 +62,17 @@ pub fn pid_alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
     }
-    Path::new(&format!("/proc/{pid}")).exists()
+    gjc_sdk_state::process::pid_alive(pid as f64)
+}
+
+fn observe_incarnation_present(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    match gjc_sdk_state::process::observe_process_incarnation(pid as f64) {
+        gjc_sdk_state::process::ProcessIncarnationObservation::Present(inc) => Some(inc),
+        _ => None,
+    }
 }
 
 // --- 설정 스냅샷(원본 `config.ts`의 `parseNotificationSettingsSnapshot`·`notificationConfigFromSnapshot`) ---
@@ -104,7 +137,7 @@ pub const CONFIG_UNAVAILABLE: &str = "Notification configuration is unavailable.
 fn notification_object(value: Option<&Value>) -> Result<Map<String, Value>, String> {
     match value {
         None | Some(Value::Null) => Ok(Map::new()),
-        Some(v) if v.is_object() => Ok(v.as_object().unwrap().clone()),
+        Some(Value::Object(m)) => Ok(m.clone()),
         Some(_) => Err(CONFIGURATION_ERROR.to_string()),
     }
 }
@@ -112,7 +145,7 @@ fn notification_object(value: Option<&Value>) -> Result<Map<String, Value>, Stri
 fn provider_object(value: Option<&Value>, path: &str, issues: &mut Vec<Issue>) -> Map<String, Value> {
     match value {
         None | Some(Value::Null) => Map::new(),
-        Some(v) if v.is_object() => v.as_object().unwrap().clone(),
+        Some(Value::Object(m)) => m.clone(),
         Some(_) => {
             add_issue(issues, path, "invalid_container");
             Map::new()
@@ -204,11 +237,10 @@ fn read_activation_markers(value: Option<&Value>) -> Map<String, Value> {
 /// 원본 `providerActivation`: 정규화한 뒤 입력 키 수와 다르면 `contradictory`.
 fn provider_activation(container: &Map<String, Value>, path: &str, issues: &mut Vec<Issue>) -> Option<Map<String, Value>> {
     let value = container.get("activation")?;
-    if !value.is_object() {
+    let Some(raw) = value.as_object() else {
         add_issue(issues, path, "invalid_container");
         return None;
-    }
-    let raw = value.as_object().unwrap();
+    };
     let safe = read_activation_markers(Some(value));
     if safe.len() != raw.len() {
         add_issue(issues, path, "contradictory");
@@ -462,7 +494,7 @@ fn select_provider(cfg: &NotificationConfig, requested: Option<&'static str>) ->
         return Some(p);
     }
     let effective = effective_providers(cfg);
-    if effective.len() == 1 { Some(effective[0]) } else { None }
+    if effective.len() == 1 { effective.first().copied() } else { None }
 }
 
 // --- 비밀 가림(원본 `maskToken`·`tokenFingerprint`·`sanitizeProviderDiagnostic`) ---
@@ -478,7 +510,8 @@ pub fn mask_token(token: Option<&str>) -> String {
 pub fn token_fingerprint(token: &str) -> String {
     let mut h = Sha256::new();
     h.update(token.as_bytes());
-    format!("{:x}", h.finalize())[..12].to_string()
+    let hex = format!("{:x}", h.finalize());
+    hex.get(..12).unwrap_or(&hex).to_string()
 }
 
 /// 원본 `TELEGRAM_TOKEN_PATTERN`: `<6자 이상 숫자>:<20자 이상 base64url류>`를 가린다.
@@ -489,13 +522,13 @@ fn redact_token_shapes(text: &str) -> String {
     while i < bytes.len() {
         // 후보 시작: 숫자 연속 6자 이상 + ':'
         let start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
         let digits = i - start;
-        if digits >= 6 && i < bytes.len() && bytes[i] == b':' {
+        if digits >= 6 && bytes.get(i) == Some(&b':') {
             let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-') {
+            while bytes.get(j).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
                 j += 1;
             }
             if j - (i + 1) >= 20 {
@@ -506,14 +539,47 @@ fn redact_token_shapes(text: &str) -> String {
         }
         // 후보가 아니면 읽은 만큼(숫자 그룹 또는 한 문자) 그대로 옮긴다.
         if digits > 0 {
-            out.push_str(&text[start..i]);
+            if let Some(slice) = text.get(start..i) {
+                out.push_str(slice);
+            }
         } else {
-            let ch_len = text[start..].chars().next().map(char::len_utf8).unwrap_or(1);
-            out.push_str(&text[start..start + ch_len]);
+            let ch_len = text.get(start..).and_then(|s| s.chars().next()).map(char::len_utf8).unwrap_or(1);
+            if let Some(slice) = text.get(start..start + ch_len) {
+                out.push_str(slice);
+            }
             i = start + ch_len;
         }
     }
     out
+}
+
+/// 원본 `redactCrashSecrets`(`packages/utils/src/crash-redaction.ts`, `telegram-daemon-cli.ts:591`):
+/// unhandled rejection 등 진단 로그에 실릴 수 있는 URL 자격증명·토큰·개인키를 가린다.
+#[allow(dead_code)]
+pub fn redact_crash_secrets(text: &str) -> String {
+    let mut redacted = text.to_string();
+    let rules: &[(&str, &str)] = &[
+        (r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", "«redacted-private-key»"),
+        (r"(?i)(^|[^A-Za-z0-9+.-])([a-z][a-z0-9+.-]*://)[^/\s?#]*@", "${1}${2}«redacted-url-credential»@"),
+        (r"(?i)(^|[^A-Za-z0-9_-])(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}", "${1}«redacted-auth»"),
+        (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "«redacted-jwt»"),
+        (r"\bsk-[A-Za-z0-9_-]{8,}\b", "«redacted-api-key»"),
+        (r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b", "«redacted-api-key»"),
+        (r"\bhf_[A-Za-z0-9]{20,}\b", "«redacted-api-key»"),
+        (r"\bgh[opsur]_[A-Za-z0-9]{16,}\b", "«redacted-github-token»"),
+        (r"\bgithub_pat_[A-Za-z0-9_]{20,}\b", "«redacted-github-token»"),
+        (r"\bxox[baprs]-[A-Za-z0-9-]{8,}\b", "«redacted-slack-token»"),
+        (r"\bnpm_[A-Za-z0-9]{20,}\b", "«redacted-npm-token»"),
+        (r"\bglpat-[A-Za-z0-9_-]{20,}\b", "«redacted-gitlab-token»"),
+        (r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b", "«redacted-aws-key»"),
+        (r"(^|[^A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}($|[^A-Za-z0-9_-])", "${1}«redacted-google-api-key»${2}"),
+    ];
+    for &(pattern, replacement) in rules {
+        if let Ok(re) = regex::Regex::new(pattern) {
+            redacted = re.replace_all(&redacted, replacement).into_owned();
+        }
+    }
+    redact_token_shapes(&redacted)
 }
 
 /// 원본 `sanitizeDiagnostic(text, token?)`.
@@ -787,26 +853,108 @@ fn safe_pos_int(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_i64).filter(|n| *n > 0)
 }
 
+/// 원본 `TelegramDaemonStopCause` 닫힌 어휘(`telegram-daemon.ts`, #7890 `unhandled_rejection` 포함).
+#[allow(dead_code)]
+pub const TELEGRAM_DAEMON_STOP_CAUSES: [&str; 9] = [
+    "stop",
+    "reload",
+    "signal",
+    "idle_timeout",
+    "ownership_loss",
+    "startup_failed",
+    "unexpected_exception",
+    "unhandled_rejection",
+    "postmortem",
+];
+
+/// 원본 `isTelegramDaemonStopCause`.
+#[allow(dead_code)]
+pub fn is_telegram_daemon_stop_cause(value: &str) -> bool {
+    TELEGRAM_DAEMON_STOP_CAUSES.contains(&value)
+}
+
+fn canonical_stop_cause(value: &str) -> Option<&'static str> {
+    TELEGRAM_DAEMON_STOP_CAUSES.iter().copied().find(|c| *c == value)
+}
+
 fn is_stop_cause(v: Option<&Value>) -> Option<String> {
-    match v.and_then(Value::as_str) {
-        Some(s @ ("stop" | "reload" | "signal" | "idle_timeout" | "ownership_loss" | "startup_failed" | "unexpected_exception" | "postmortem")) => Some(s.to_string()),
-        _ => None,
+    v.and_then(Value::as_str).and_then(canonical_stop_cause).map(str::to_string)
+}
+
+/// 원본 `markDaemonOwnerStopped`의 stopCause 선택(`telegram-daemon.ts:3001-3002`, #7890):
+/// 기존 기록이 유효하면 보존하고, 아니면 호출자가 기록한 유효 원인(`unhandled_rejection` 등), 둘 다 없으면 `"postmortem"`.
+#[allow(dead_code)]
+pub fn resolve_daemon_stop_cause(existing: Option<&str>, candidate: Option<&str>) -> &'static str {
+    existing
+        .and_then(canonical_stop_cause)
+        .or_else(|| candidate.and_then(canonical_stop_cause))
+        .unwrap_or("postmortem")
+}
+
+/// 원본 `markDaemonOwnerStopped`(`telegram-daemon.ts:2970-3017`):
+/// 소유자 정체(ownerId·acquisitionId·pid·generation·incarnation)와 소유 잠금이 일치할 때만
+/// `stoppedAt`과 `stopCause`(`unhandled_rejection` 포함)를 원자적으로 기록한다.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn mark_daemon_owner_stopped(
+    paths: &DaemonPaths,
+    owner_id: &str,
+    acquisition_id: Option<&str>,
+    pid: Option<i64>,
+    generation: Option<u64>,
+    stop_cause: Option<&str>,
+    now: Option<u64>,
+    read_incarnation: impl FnOnce(i64) -> Option<String>,
+) -> bool {
+    let Some(mut state) = read_daemon_state_raw(&paths.state) else {
+        return false;
+    };
+    if !has_safe_daemon_state_shape(&state) || state.contains_key("stoppedAt") {
+        return false;
     }
+    let expected_acquisition = acquisition_id.unwrap_or(owner_id);
+    let expected_pid = match pid.or_else(|| state.get("pid").and_then(Value::as_i64)) {
+        Some(p) if p > 0 => p,
+        _ => return false,
+    };
+    let current_incarnation = read_incarnation(expected_pid);
+    if state.get("ownerId").and_then(Value::as_str) != Some(owner_id)
+        || state.get("acquisitionId").and_then(Value::as_str) != Some(expected_acquisition)
+        || state.get("pid").and_then(Value::as_i64) != Some(expected_pid)
+        || generation.is_some_and(|g| state.get("generation").and_then(Value::as_u64) != Some(g))
+        || !is_process_incarnation(current_incarnation.as_deref())
+        || state.get("incarnation").and_then(Value::as_str) != current_incarnation.as_deref()
+    {
+        return false;
+    }
+    let lock = read_ownership_lock(&paths.lock);
+    if !lock_matches_state(&lock, &state) {
+        return false;
+    }
+    let resolved_cause = resolve_daemon_stop_cause(state.get("stopCause").and_then(Value::as_str), stop_cause);
+    let stopped_at = now.unwrap_or_else(now_ms);
+    state.insert("stoppedAt".into(), json!(stopped_at));
+    state.insert("stopCause".into(), json!(resolved_cause));
+    let serialized = match serde_json::to_string_pretty(&Value::Object(state.clone())) {
+        Ok(s) => format!("{s}\n"),
+        Err(_) => return false,
+    };
+    if gjc_sdk_state::durability::write_atomic(&paths.state, &serialized).is_err() {
+        return false;
+    }
+    // 소유자 마커가 있으면 최선으로 제거한다(실패해도 stop 기록은 이미 확정됨).
+    let marker_id = state.get("acquisitionId").and_then(Value::as_str).unwrap_or(owner_id);
+    let safe_id: String = marker_id.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' }).collect();
+    if !safe_id.is_empty() {
+        let marker = paths.dir.join("owners").join(format!("{safe_id}.json"));
+        let _ = fs::remove_file(marker);
+    }
+    true
 }
 
 /// 원본 `isProcessIncarnation`(`linux:`/`darwin:`/`windows:` 형태).
 pub fn is_process_incarnation(v: Option<&str>) -> bool {
-    let Some(s) = v else { return false };
-    if let Some(rest) = s.strip_prefix("linux:") {
-        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
-    }
-    if let Some(rest) = s.strip_prefix("darwin:") {
-        let mut it = rest.split(':');
-        return it.next().is_some_and(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) && a != "0")
-            && it.next().is_some_and(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()))
-            && it.next().is_none();
-    }
-    false
+    v.is_some_and(gjc_sdk_state::process::is_process_incarnation)
 }
 
 /// 원본 `hasSafeDaemonStateShape`.
@@ -1066,7 +1214,7 @@ fn owner_identity_matches(state: &NormalizedDaemonState, fingerprint: &str, chat
 
 /// 원본 `ownerProvenanceMatches`.
 fn owner_provenance_matches(state: &NormalizedDaemonState) -> bool {
-    let current = gjc_sdk::broker::process_incarnation(state.pid as u32);
+    let current = observe_incarnation_present(state.pid);
     is_process_incarnation(state.incarnation.as_deref())
         && current.as_deref().is_some_and(|c| is_process_incarnation(Some(c)))
         && current.as_deref() == state.incarnation.as_deref()
@@ -1413,7 +1561,6 @@ fn is_transition_lock(v: &Value) -> bool {
 
 /// 원본 `acquireDaemonTransitionLock`: O_EXCL 단일 쓰기로 마커를 예약한다.
 fn acquire_transition(path: &Path, lock: &TransitionLock) -> io::Result<()> {
-    use std::io::Write;
     let mut f = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     f.write_all(format!("{}\n", lock.to_json()).as_bytes())
 }
@@ -1449,7 +1596,7 @@ fn detach_stale_transition_marker(path: &Path, now: u64) -> bool {
     if pid_alive(pid) {
         return false;
     }
-    let current = gjc_sdk::broker::process_incarnation(pid as u32);
+    let current = observe_incarnation_present(pid);
     if let (Some(recorded), Some(cur)) = (marker.get("incarnation").and_then(Value::as_str), current.as_deref())
         && is_process_incarnation(Some(recorded)) && is_process_incarnation(Some(cur)) && recorded == cur {
             return false;
@@ -1476,7 +1623,7 @@ enum DeadOwnerOutcome {
 
 /// 원본 `removeDeadOwnerLock`: steal 전이 잠금 아래에서 소유자를 다시 확인하고 죽은 소유자의 잠금만 지운다.
 fn remove_dead_owner_lock(paths: &DaemonPaths, expected: &NormalizedDaemonState, now: u64) -> DeadOwnerOutcome {
-    let self_incarnation = gjc_sdk::broker::process_incarnation(std::process::id());
+    let self_incarnation = observe_incarnation_present(std::process::id() as i64);
     let Some(incarnation) = self_incarnation.filter(|i| is_process_incarnation(Some(i.as_str()))) else {
         return DeadOwnerOutcome::Contended;
     };
@@ -1698,9 +1845,9 @@ pub fn parse_subcommand(input: &str) -> (String, String) {
     if trimmed.is_empty() {
         return (String::new(), String::new());
     }
-    match trimmed.find(|c: char| c.is_whitespace()) {
+    match trimmed.split_once(|c: char| c.is_whitespace()) {
         None => (trimmed.to_lowercase(), String::new()),
-        Some(i) => (trimmed[..i].to_lowercase(), trimmed[i + 1..].trim().to_string()),
+        Some((verb, rest)) => (verb.to_lowercase(), rest.trim().to_string()),
     }
 }
 
@@ -1720,8 +1867,7 @@ pub fn parse_notify_service_args(input: &str, allow_message: bool) -> NotifyServ
     let mut probe = false;
     let mut message: Vec<&str> = Vec::new();
     let mut i = 0;
-    while i < tokens.len() {
-        let token = tokens[i];
+    while let Some(&token) = tokens.get(i) {
         if token == "--probe" {
             if allow_message {
                 return NotifyServiceArgs::Error("--probe is valid only for /notify health.".to_string());
@@ -1735,7 +1881,7 @@ pub fn parse_notify_service_args(input: &str, allow_message: bool) -> NotifyServ
                 i += 1;
                 tokens.get(i).copied()
             } else {
-                Some(&token["--provider=".len()..])
+                token.strip_prefix("--provider=")
             };
             let valid = value.filter(|v| is_notification_provider(v));
             match valid {
@@ -1776,6 +1922,1112 @@ pub fn parse_notify_service_args(input: &str, allow_message: bool) -> NotifyServ
         return NotifyServiceArgs::Error("Health accepts only a provider and --probe.".to_string());
     }
     NotifyServiceArgs::Args { provider, probe, message: if message.is_empty() { None } else { Some(message.join(" ")) } }
+}
+
+// --- 원격 생애주기 응답 서식 & 안정 발행 ID(원본 `lifecycle-commands.ts`·`chat-daemon-runtime.ts`) ---
+
+/// 원본 `lifecycle-commands.ts`의 `case "live_session"`: 보유 중 세션 안내를 `⏳ <msg>`로 서식화한다.
+#[allow(dead_code)]
+pub fn format_live_session_error(message: &str) -> String {
+    format!("\u{23f3} {message}")
+}
+
+/// 원본 `formatLifecycleOutcome`(`sdk/bus/lifecycle-commands.ts:299-361`).
+#[allow(dead_code)]
+pub fn format_lifecycle_outcome(response: &Value, verb: Option<&str>) -> String {
+    let kind = response.get("type").and_then(Value::as_str).unwrap_or_default();
+    match kind {
+        "session_create_response" => {
+            let sid = response.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+            return format!("\u{1f680} Launching session {sid} through SDK core. It will appear once ready — check /session_recent.");
+        }
+        "session_close_response" => {
+            let sid = response.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+            return format!("\u{2705} Closed session {sid} (history preserved \u{2014} you can resume it later).");
+        }
+        "session_resume_response" => {
+            let sid = response.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+            return if response.get("mode").and_then(Value::as_str) == Some("reattached") {
+                format!("\u{2705} Reattached to live session {sid}.")
+            } else {
+                format!("\u{1f680} Resuming session {sid} from saved history through SDK core — check /session_recent.")
+            };
+        }
+        "session_lifecycle_error" => {}
+        _ => return "Unknown lifecycle response.".to_string(),
+    }
+    let reason = response.get("reason").and_then(Value::as_str).unwrap_or_default();
+    let message = response.get("message").and_then(Value::as_str).unwrap_or_default();
+    if reason == "ambiguous_target"
+        && let Some(candidates) = response.get("candidates").and_then(Value::as_array)
+        && !candidates.is_empty()
+    {
+        let list: Vec<String> = candidates
+            .iter()
+            .map(|c| {
+                let sid = c.get("sessionId").and_then(Value::as_str).unwrap_or_default();
+                match c.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                    Some(p) => format!("\u{2022} {sid} ({p})"),
+                    None => format!("\u{2022} {sid}"),
+                }
+            })
+            .collect();
+        return format!("\u{2753} Multiple sessions match \u{2014} reply with the exact id:\n{}", list.join("\n"));
+    }
+    match reason {
+        "unauthorized" => "\u{26d4} Not authorized for session lifecycle commands.".to_string(),
+        "rate_limited" => "\u{23f3} Too many create requests \u{2014} please wait a bit and try again.".to_string(),
+        "duplicate_conflict" => "\u{26a0}\u{fe0f} That command id was already used for a different request; send a fresh command.".to_string(),
+        "invalid_target" => format!("\u{26a0}\u{fe0f} Invalid target. {message}"),
+        "spawn_failed" => "\u{26a0}\u{fe0f} The session failed to start. Nothing was left running.".to_string(),
+        "discovery_timeout" | "readiness_timeout" => "\u{23f3} The session did not become ready in time. It may still be starting \u{2014} check /session_recent.".to_string(),
+        "worktree_preparation_timeout" => "\u{23f3} Worktree preparation exceeded its deadline before the session host was spawned.".to_string(),
+        "dependency_preparation_timeout" => "\u{23f3} Dependency preparation exceeded its deadline before the session host was spawned.".to_string(),
+        "close_refused" => "\u{26a0}\u{fe0f} Close refused: that session is not GJC-managed or did not match.".to_string(),
+        "not_found" => "\u{2753} No matching session was found.".to_string(),
+        "live_session" => format_live_session_error(message),
+        "unsupported_platform" => "Remote session lifecycle is unavailable on this psmux host because GJC cannot prove immutable session identity. No lifecycle action was performed. Use a local GJC terminal with a supported tmux provider.".to_string(),
+        "terminal_uncertain" => {
+            if message.to_ascii_lowercase().contains("in progress") {
+                return "\u{23f3} That request is already in progress \u{2014} hold on.".to_string();
+            }
+            match verb {
+                Some("session_create") => "\u{26a0}\u{fe0f} Create outcome uncertain. The session may already be starting \u{2014} check /session_recent before retrying to avoid starting it twice.".to_string(),
+                Some("session_close") => "\u{26a0}\u{fe0f} Close outcome uncertain. The session may already be closed \u{2014} check /session_recent before retrying.".to_string(),
+                Some("session_resume") => "\u{26a0}\u{fe0f} Resume outcome uncertain. The session may already be reattached or restarting \u{2014} check /session_recent before retrying.".to_string(),
+                _ => "\u{26a0}\u{fe0f} Outcome uncertain. Check /session_recent before retrying.".to_string(),
+            }
+        }
+        _ => format!("\u{26a0}\u{fe0f} {reason}: {message}"),
+    }
+}
+
+/// 원본 `chat-daemon-runtime.ts:735`: `session_ready` 재전송 멱등 발행 ID.
+#[allow(dead_code)]
+pub fn stable_session_ready_publication_id(publication_id: Option<&str>, session_id: &str, generation: u64) -> String {
+    match publication_id.filter(|id| !id.is_empty()) {
+        Some(id) => id.to_string(),
+        None => format!("session-ready:{session_id}:{generation}"),
+    }
+}
+
+/// 원본 `chat-daemon-runtime.ts:769-773`: 알림 재전송 멱등 발행 ID.
+#[allow(dead_code)]
+pub fn stable_notification_publication_id(publication_id: Option<&str>, session_id: &str, generation: u64, seq: Option<u64>) -> Option<String> {
+    if let Some(id) = publication_id.filter(|id| !id.is_empty()) {
+        return Some(id.to_string());
+    }
+    seq.map(|s| format!("{session_id}:{generation}:{s}"))
+}
+
+// --- Telegram 정리 영수증 상한(원본 `telegram-daemon.ts` #7866, `ca31291fff`) ---
+
+#[allow(dead_code)]
+pub const TELEGRAM_PRESENTATION_STATE_VERSION: u64 = 4;
+#[allow(dead_code)]
+pub const TELEGRAM_PRESENTATION_STATE_LIMIT: usize = 4_096;
+#[allow(dead_code)]
+pub const TELEGRAM_PUBLICATION_CLAIM_LIMIT: usize = 4_096;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupReceiptState {
+    Pending,
+    Failed,
+    Completed,
+}
+
+impl CleanupReceiptState {
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CleanupReceiptState::Pending => "pending",
+            CleanupReceiptState::Failed => "failed",
+            CleanupReceiptState::Completed => "completed",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "pending" => Some(CleanupReceiptState::Pending),
+            "failed" => Some(CleanupReceiptState::Failed),
+            "completed" => Some(CleanupReceiptState::Completed),
+            _ => None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramCleanupReceipt {
+    pub subscription_id: String,
+    pub session_id: String,
+    pub state: CleanupReceiptState,
+    pub reason: Option<String>,
+}
+
+/// 원본 `TelegramPresentationState` + `#loadPresentationState` + `#prunePublicationReceipts`.
+/// 삽입 순서를 보존하며 `completed` 정리 영수증만 `limit` 이내로 제한한다(`pending`·`failed`는 유지).
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct TelegramPresentationReceipts {
+    limit: usize,
+    claim_limit: usize,
+    next_order: u64,
+    pub delivered: BTreeMap<String, f64>,
+    pub claimed: BTreeMap<String, f64>,
+    pub ambiguous: BTreeMap<String, f64>,
+    pub rejected: BTreeMap<String, f64>,
+    cleanup: BTreeMap<String, (u64, TelegramCleanupReceipt)>,
+}
+
+#[allow(dead_code)]
+impl Default for TelegramPresentationReceipts {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl TelegramPresentationReceipts {
+    pub fn new() -> Self {
+        Self::with_limits(TELEGRAM_PRESENTATION_STATE_LIMIT, TELEGRAM_PUBLICATION_CLAIM_LIMIT)
+    }
+
+    pub fn with_limits(limit: usize, claim_limit: usize) -> Self {
+        Self {
+            limit,
+            claim_limit,
+            next_order: 0,
+            delivered: BTreeMap::new(),
+            claimed: BTreeMap::new(),
+            ambiguous: BTreeMap::new(),
+            rejected: BTreeMap::new(),
+            cleanup: BTreeMap::new(),
+        }
+    }
+
+    pub fn cleanup_receipt_count(&self) -> usize {
+        self.cleanup.len()
+    }
+
+    pub fn completed_cleanup_count(&self) -> usize {
+        self.cleanup.values().filter(|(_, r)| r.state == CleanupReceiptState::Completed).count()
+    }
+
+    pub fn get_cleanup_receipt(&self, subscription_id: &str) -> Option<&TelegramCleanupReceipt> {
+        self.cleanup.get(subscription_id).map(|(_, r)| r)
+    }
+
+    /// 원본 `this.#cleanupReceipts.set(id, receipt); this.#prunePublicationReceipts()`.
+    /// 기존 키 갱신은 JS `Map.set`과 같이 원래 삽입 순서를 유지한다.
+    pub fn upsert_cleanup_receipt(&mut self, receipt: TelegramCleanupReceipt) -> usize {
+        let key = receipt.subscription_id.clone();
+        if let Some(entry) = self.cleanup.get_mut(&key) {
+            entry.1 = receipt;
+        } else {
+            let order = self.next_order;
+            self.next_order = self.next_order.saturating_add(1);
+            self.cleanup.insert(key, (order, receipt));
+        }
+        self.prune()
+    }
+
+    /// 원본 `#prunePublicationReceipts`(`telegram-daemon.ts:6018-6040`).
+    /// 제거된 완료 정리 영수증 개수를 돌려준다.
+    pub fn prune(&mut self) -> usize {
+        let mut completed: Vec<(u64, String)> = self
+            .cleanup
+            .iter()
+            .filter_map(|(id, (order, r))| (r.state == CleanupReceiptState::Completed).then_some((*order, id.clone())))
+            .collect();
+        let mut removed_cleanup = 0usize;
+        if completed.len() > self.limit {
+            completed.sort_unstable_by_key(|(order, _)| *order);
+            let excess = completed.len() - self.limit;
+            for (_, id) in completed.into_iter().take(excess) {
+                if self.cleanup.remove(&id).is_some() {
+                    removed_cleanup += 1;
+                }
+            }
+        }
+        Self::prune_timestamp_map(&mut self.delivered, self.limit);
+        Self::prune_timestamp_map(&mut self.rejected, self.limit);
+        removed_cleanup
+    }
+
+    fn prune_timestamp_map(map: &mut BTreeMap<String, f64>, limit: usize) {
+        if map.len() <= limit {
+            return;
+        }
+        let mut ordered: Vec<(f64, String)> = map.iter().map(|(k, v)| (*v, k.clone())).collect();
+        ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let excess = ordered.len().saturating_sub(limit);
+        for (_, k) in ordered.into_iter().take(excess) {
+            map.remove(&k);
+        }
+    }
+
+    /// 원본 `#loadPresentationState`(`telegram-daemon.ts:5942-6015`).
+    /// 반환값의 `bool`은 로드시 정리 영수증이 가지치기되어 재저장이 필요한지 여부다.
+    pub fn load_from_value(raw: &Value) -> Option<(Self, bool)> {
+        Self::load_from_value_with_limits(raw, TELEGRAM_PRESENTATION_STATE_LIMIT, TELEGRAM_PUBLICATION_CLAIM_LIMIT)
+    }
+
+    pub fn load_from_value_with_limits(raw: &Value, limit: usize, claim_limit: usize) -> Option<(Self, bool)> {
+        let obj = raw.as_object()?;
+        let version = obj.get("version").and_then(Value::as_u64)?;
+        if version != 3 && version != TELEGRAM_PRESENTATION_STATE_VERSION {
+            return None;
+        }
+        let delivered = obj.get("delivered").and_then(Value::as_object)?;
+        let claimed = obj.get("claimed").and_then(Value::as_object);
+        let ambiguous = obj.get("ambiguous").and_then(Value::as_object);
+        let rejected = obj.get("rejected").and_then(Value::as_object);
+        let cleanup = obj.get("cleanupReceipts").and_then(Value::as_object);
+        let claimed_len = claimed.map_or(0, Map::len) + ambiguous.map_or(0, Map::len);
+        if delivered.len() > limit.saturating_mul(2)
+            || claimed_len > claim_limit
+            || rejected.map_or(0, Map::len) > limit.saturating_mul(2)
+        {
+            return None;
+        }
+        let mut state = Self::with_limits(limit, claim_limit);
+        for (k, v) in delivered {
+            if !k.is_empty() && let Some(ts) = v.as_f64().filter(|n| n.is_finite()) {
+                state.delivered.insert(k.clone(), ts);
+            }
+        }
+        if let Some(m) = claimed {
+            for (k, v) in m {
+                if !k.is_empty() && let Some(ts) = v.as_f64().filter(|n| n.is_finite()) {
+                    state.claimed.insert(k.clone(), ts);
+                }
+            }
+        }
+        if let Some(m) = ambiguous {
+            for (k, v) in m {
+                if !k.is_empty() && let Some(ts) = v.as_f64().filter(|n| n.is_finite()) {
+                    state.ambiguous.insert(k.clone(), ts);
+                }
+            }
+        }
+        if let Some(m) = rejected {
+            for (k, v) in m {
+                if !k.is_empty() && let Some(ts) = v.as_f64().filter(|n| n.is_finite()) {
+                    state.rejected.insert(k.clone(), ts);
+                }
+            }
+        }
+        if let Some(m) = cleanup {
+            for (sub_id, val) in m {
+                let Some(rec) = val.as_object() else { continue };
+                if sub_id.is_empty() {
+                    continue;
+                }
+                let session_ok = match rec.get("sessionId") {
+                    None => true,
+                    Some(v) => v.is_string(),
+                };
+                let Some(receipt_state) = rec.get("state").and_then(Value::as_str).and_then(CleanupReceiptState::parse) else {
+                    continue;
+                };
+                if !session_ok {
+                    continue;
+                }
+                let session_id = rec.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_string();
+                let reason = rec.get("reason").and_then(Value::as_str).map(|s| s.chars().take(256).collect());
+                let order = state.next_order;
+                state.next_order = state.next_order.saturating_add(1);
+                state.cleanup.insert(sub_id.clone(), (order, TelegramCleanupReceipt {
+                    subscription_id: sub_id.clone(),
+                    session_id,
+                    state: receipt_state,
+                    reason,
+                }));
+            }
+        }
+        for k in state.delivered.keys() {
+            state.claimed.remove(k);
+            state.ambiguous.remove(k);
+            state.rejected.remove(k);
+        }
+        for k in state.rejected.keys() {
+            state.claimed.remove(k);
+            state.ambiguous.remove(k);
+        }
+        let loaded_cleanup = state.cleanup.len();
+        state.prune();
+        let cleanup_pruned = state.cleanup.len() < loaded_cleanup;
+        Some((state, cleanup_pruned))
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut cleanup_ordered: Vec<&(u64, TelegramCleanupReceipt)> = self.cleanup.values().collect();
+        cleanup_ordered.sort_unstable_by_key(|(order, _)| *order);
+        let mut cleanup_map = Map::new();
+        for (_, r) in cleanup_ordered {
+            let mut rec = Map::new();
+            rec.insert("subscriptionId".into(), json!(r.subscription_id));
+            rec.insert("sessionId".into(), json!(r.session_id));
+            rec.insert("state".into(), json!(r.state.as_str()));
+            if let Some(reason) = &r.reason {
+                rec.insert("reason".into(), json!(reason));
+            }
+            cleanup_map.insert(r.subscription_id.clone(), Value::Object(rec));
+        }
+        json!({
+            "version": TELEGRAM_PRESENTATION_STATE_VERSION,
+            "delivered": self.delivered,
+            "claimed": self.claimed,
+            "ambiguous": self.ambiguous,
+            "rejected": self.rejected,
+            "cleanupReceipts": cleanup_map,
+        })
+    }
+}
+
+// --- 토픽 레지스트리 원자 쓰기·복구 CAS 재검증·그레이스 재개·갭 리플레이(원본 `topic-registry.ts`·`telegram-daemon.ts`) ---
+
+const MAX_SAFE_INTEGER_U64: u64 = (1u64 << 53) - 1;
+
+fn sync_parent_dir(dir: &Path) -> io::Result<()> {
+    match fs::File::open(dir) {
+        Ok(handle) => match handle.sync_all() {
+            Ok(()) => Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::EPERM)) => Ok(()),
+            Err(e) => Err(e),
+        },
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::EPERM)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 원본 `writeTopicRegistryAtomic`(`telegram-daemon.ts:849-930`, `6ab966cc8c`):
+/// 대상이 없으면 부모 디렉터리를 먼저 만들고(`ensure_dir`) `O_EXCL`(`0o600`)로 생성한 뒤 fsync·검증한다.
+/// 대상이 있으면 임시 파일에 스테이징→fsync→원자적 rename→부모 디렉터리 fsync→검증한다.
+#[allow(dead_code)]
+pub fn write_topic_registry_atomic(file: &Path, data: &Value, expected_destination_exists: bool) -> Result<(), String> {
+    let parent = file.parent().ok_or_else(|| "topic registry path has no parent directory".to_string())?;
+    let serialized = serde_json::to_string_pretty(data)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| format!("topic registry serialization failed: {e}"))?;
+    let destination_exists = match fs::read_to_string(file) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("topic registry read failed: {e}")),
+    };
+    if !destination_exists && expected_destination_exists {
+        return Err("topic registry destination disappeared after generation validation".to_string());
+    }
+    if !destination_exists {
+        gjc_sdk_state::durability::ensure_dir(parent)?;
+        let mut handle = match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file) {
+            Ok(h) => h,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err("topic registry appeared during exclusive creation".to_string());
+            }
+            Err(e) => return Err(format!("topic registry exclusive creation failed: {e}")),
+        };
+        handle
+            .write_all(serialized.as_bytes())
+            .and_then(|()| handle.sync_all())
+            .map_err(|e| format!("topic registry exclusive write failed: {e}"))?;
+        drop(handle);
+        sync_parent_dir(parent).map_err(|e| format!("topic registry directory fsync failed: {e}"))?;
+        let written = fs::read_to_string(file).map_err(|e| format!("topic registry verification read failed: {e}"))?;
+        if written != serialized {
+            return Err("exclusive topic registry creation verification failed".to_string());
+        }
+        return Ok(());
+    }
+    let tmp = parent.join(format!(
+        "{}.{}.{}.{}.tmp",
+        file.file_name().and_then(|n| n.to_str()).unwrap_or("topics.json"),
+        std::process::id(),
+        now_ms(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let staged = (|| -> Result<(), String> {
+        let mut handle = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("topic registry staging open failed: {e}"))?;
+        handle
+            .write_all(serialized.as_bytes())
+            .and_then(|()| handle.sync_all())
+            .map_err(|e| format!("topic registry staging write failed: {e}"))?;
+        drop(handle);
+        fs::rename(&tmp, file).map_err(|e| format!("topic registry atomic rename failed: {e}"))?;
+        sync_parent_dir(parent).map_err(|e| format!("topic registry directory fsync failed: {e}"))?;
+        let written = fs::read_to_string(file).map_err(|e| format!("topic registry verification read failed: {e}"))?;
+        if written != serialized {
+            return Err("topic registry replacement verification failed".to_string());
+        }
+        Ok(())
+    })();
+    if staged.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    staged
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicLifecycleState {
+    Active,
+    DisconnectGrace,
+    ArchivePending,
+    ArchiveExhausted,
+    Inactive,
+    LegacyQuarantined,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TelegramTopicBinding {
+    pub chat_id: String,
+    pub transport: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicEndpointBinding {
+    pub chat_id: String,
+    pub transport: Option<String>,
+    pub logical_session_id: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicEndpointAuthority {
+    None,
+    Unique { session_id: String },
+    Ambiguous,
+}
+
+impl TopicEndpointAuthority {
+    #[allow(dead_code)]
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            TopicEndpointAuthority::None => "none",
+            TopicEndpointAuthority::Unique { .. } => "unique",
+            TopicEndpointAuthority::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicCreateClaim {
+    pub session_id: String,
+    pub binding: Option<TopicEndpointBinding>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicRecord {
+    pub topic_id: String,
+    pub authority_state: Option<TopicLifecycleState>,
+    pub binding_malformed: bool,
+    pub archive_reason: Option<String>,
+    pub chat_id: Option<String>,
+    pub telegram_binding: Option<TelegramTopicBinding>,
+    pub disconnect_grace_expires_at: Option<u64>,
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<u64>,
+}
+
+fn is_valid_binding_string(s: Option<&str>) -> bool {
+    s.is_some_and(|v| !v.trim().is_empty())
+}
+
+fn has_valid_binding(binding: &TopicEndpointBinding) -> bool {
+    is_valid_binding_string(Some(binding.chat_id.as_str()))
+        && binding.transport.as_deref().is_none_or(|t| t == "telegram")
+        && binding.logical_session_id.as_deref().is_none_or(|id| !id.trim().is_empty())
+}
+
+fn has_complete_binding(record: &TopicRecord) -> bool {
+    record.telegram_binding.as_ref().is_some_and(|b| {
+        is_valid_binding_string(Some(b.chat_id.as_str())) && b.transport == "telegram"
+    })
+}
+
+/// 원본 `isValidTopicId`: `^[1-9]\d*$` 이고 `MAX_SAFE_INTEGER` 이하의 양수.
+#[allow(dead_code)]
+pub fn is_valid_topic_id(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else { return false };
+    if !(b'1'..=b'9').contains(&first) || !bytes.all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    value.parse::<u64>().is_ok_and(|n| n > 0 && n <= MAX_SAFE_INTEGER_U64)
+}
+
+/// 원본 `TopicRegistry`(`topic-registry.ts`) 핵심 소유권·그레이스 재개·CAS 재검증 모델.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TopicRegistry {
+    pub registry_generation: u64,
+    pub topics: BTreeMap<String, TopicRecord>,
+    pub staged: BTreeMap<String, TopicRecord>,
+    pub creating_bindings: BTreeMap<String, TopicEndpointBinding>,
+    pub create_claims: BTreeMap<String, TopicCreateClaim>,
+}
+
+#[allow(dead_code)]
+impl TopicRegistry {
+    pub fn is_active_unambiguous(&self, session_id: &str) -> bool {
+        let Some(record) = self.topics.get(session_id) else { return false };
+        if record.authority_state != Some(TopicLifecycleState::Active) {
+            return false;
+        }
+        self.topics.iter().filter(|(_, r)| r.topic_id == record.topic_id).count() == 1
+    }
+
+    pub fn matches_endpoint(&self, session_id: &str, binding: &TopicEndpointBinding) -> bool {
+        let Some(record) = self.topics.get(session_id) else { return false };
+        self.is_active_unambiguous(session_id)
+            && !record.binding_malformed
+            && record.chat_id.as_deref() == Some(binding.chat_id.as_str())
+    }
+
+    /// 원본 `TopicRegistry.endpointAuthority`(`topic-registry.ts:873-900`).
+    pub fn endpoint_authority(&self, binding: &TopicEndpointBinding) -> TopicEndpointAuthority {
+        if !has_valid_binding(binding) {
+            return TopicEndpointAuthority::Ambiguous;
+        }
+        let can_claim = |sid: &str, chat_id: Option<&str>| {
+            chat_id.is_none_or(|c| c == binding.chat_id)
+                && binding.logical_session_id.as_deref().is_none_or(|l| l == sid)
+        };
+        let committed: Vec<(&String, &TopicRecord)> = self
+            .topics
+            .iter()
+            .filter(|(sid, rec)| can_claim(sid, rec.chat_id.as_deref()))
+            .collect();
+        let staged_count = self
+            .staged
+            .iter()
+            .filter(|(sid, rec)| can_claim(sid, rec.chat_id.as_deref()))
+            .count();
+        let creating_count = self
+            .creating_bindings
+            .iter()
+            .filter(|(sid, b)| can_claim(sid, Some(b.chat_id.as_str())))
+            .count();
+        let claims_count = self
+            .create_claims
+            .iter()
+            .filter(|(sid, c)| c.binding.as_ref().is_some_and(|b| can_claim(sid, Some(b.chat_id.as_str()))))
+            .count();
+        if committed.is_empty() && staged_count == 0 && creating_count == 0 && claims_count == 0 {
+            return TopicEndpointAuthority::None;
+        }
+        if committed.len() != 1 || staged_count != 0 || creating_count != 0 || claims_count != 0 {
+            return TopicEndpointAuthority::Ambiguous;
+        }
+        let Some(&(sid, rec)) = committed.first() else {
+            return TopicEndpointAuthority::Ambiguous;
+        };
+        if rec.chat_id.as_deref() == Some(binding.chat_id.as_str())
+            && self.is_active_unambiguous(sid)
+            && !rec.binding_malformed
+        {
+            TopicEndpointAuthority::Unique { session_id: sid.clone() }
+        } else {
+            TopicEndpointAuthority::Ambiguous
+        }
+    }
+
+    /// 원본 `TopicRegistry.disconnectedResumeAuthority`(`topic-registry.ts:903-946`, #7870, `0dafce885e`):
+    /// 활성 인바운드 권한을 넓히지 않고, 만료 전 그레이스 상태의 정확히 한 토픽만 재개 허용한다.
+    pub fn disconnected_resume_authority(&self, binding: &TopicEndpointBinding, host_id: &str, now: u64) -> TopicEndpointAuthority {
+        let Some(session_id) = binding.logical_session_id.as_deref() else {
+            return TopicEndpointAuthority::Ambiguous;
+        };
+        if !has_valid_binding(binding) || !is_valid_binding_string(Some(session_id)) || !is_valid_binding_string(Some(host_id)) {
+            return TopicEndpointAuthority::Ambiguous;
+        }
+        let Some(record) = self.topics.get(session_id) else {
+            return TopicEndpointAuthority::Ambiguous;
+        };
+        let grace_valid = record.disconnect_grace_expires_at.is_some_and(|exp| exp > now);
+        let foreign_live_lease = record.lease_owner.as_deref().is_some_and(|owner| owner != host_id)
+            && record.lease_expires_at.unwrap_or(0) > now;
+        if record.authority_state != Some(TopicLifecycleState::DisconnectGrace)
+            || record.binding_malformed
+            || record.archive_reason.is_some()
+            || !is_valid_topic_id(&record.topic_id)
+            || !has_complete_binding(record)
+            || !grace_valid
+            || record.chat_id.as_deref() != Some(binding.chat_id.as_str())
+            || record.telegram_binding.as_ref().map(|b| b.chat_id.as_str()) != Some(binding.chat_id.as_str())
+            || foreign_live_lease
+            || self.create_claims.contains_key(session_id)
+            || self.creating_bindings.contains_key(session_id)
+            || self.staged.contains_key(session_id)
+        {
+            return TopicEndpointAuthority::Ambiguous;
+        }
+        let topic_conflict = self.topics.iter().any(|(id, c)| id != session_id && c.topic_id == record.topic_id)
+            || self.staged.iter().any(|(id, c)| id != session_id && c.topic_id == record.topic_id);
+        let claim_conflict = self
+            .creating_bindings
+            .iter()
+            .any(|(id, c)| id != session_id && c.logical_session_id.as_deref() == Some(session_id) && c.chat_id == binding.chat_id)
+            || self.create_claims.iter().any(|(id, c)| {
+                id != session_id
+                    && c.binding
+                        .as_ref()
+                        .is_some_and(|b| b.logical_session_id.as_deref() == Some(session_id) && b.chat_id == binding.chat_id)
+            });
+        if topic_conflict || claim_conflict {
+            return TopicEndpointAuthority::Ambiguous;
+        }
+        TopicEndpointAuthority::Unique { session_id: session_id.to_string() }
+    }
+
+    /// 원본 `topicIsExclusive`(`telegram-daemon.ts:7459-7467`, `246a2317a6`):
+    /// 확정(`topics`)·스테이징(`staged`) 레코드 중 다른 세션이 같은 `topic_id`를 점유하지 않았는지 검사한다.
+    pub fn is_topic_exclusive(&self, candidate_session_id: &str) -> bool {
+        let Some(record) = self.topics.get(candidate_session_id) else {
+            return true;
+        };
+        let committed_ok = self
+            .topics
+            .iter()
+            .all(|(id, other)| id == candidate_session_id || other.topic_id != record.topic_id);
+        let staged_ok = self
+            .staged
+            .iter()
+            .all(|(id, other)| id == candidate_session_id || other.topic_id != record.topic_id);
+        committed_ok && staged_ok
+    }
+
+    /// 원본 `TopicRegistry.bindEndpoint` 핵심 승격(disconnect_grace/active -> active + chatId 바인딩).
+    pub fn bind_endpoint(&mut self, session_id: &str, binding: &TopicEndpointBinding) -> bool {
+        if !has_valid_binding(binding) {
+            return false;
+        }
+        let Some(record) = self.topics.get_mut(session_id) else {
+            return true;
+        };
+        if record.binding_malformed || record.archive_reason.is_some() {
+            return false;
+        }
+        if record.chat_id.as_deref().is_some_and(|c| c != binding.chat_id) {
+            return false;
+        }
+        if matches!(record.authority_state, Some(TopicLifecycleState::ArchivePending | TopicLifecycleState::ArchiveExhausted | TopicLifecycleState::LegacyQuarantined)) {
+            return false;
+        }
+        record.authority_state = Some(TopicLifecycleState::Active);
+        record.disconnect_grace_expires_at = None;
+        record.chat_id = Some(binding.chat_id.clone());
+        record.telegram_binding = Some(TelegramTopicBinding { chat_id: binding.chat_id.clone(), transport: "telegram".to_string() });
+        true
+    }
+
+    /// 원본 `TopicRegistry.acquireLease`: 타 호스트의 미만료 임대를 침범하지 않고 임대를 갱신한다.
+    pub fn acquire_lease(&mut self, session_id: &str, host_id: &str, now: u64, ttl_ms: u64) -> bool {
+        let Some(record) = self.topics.get_mut(session_id) else {
+            return false;
+        };
+        if record.lease_owner.as_deref().is_some_and(|owner| owner != host_id) && record.lease_expires_at.unwrap_or(0) > now {
+            return false;
+        }
+        record.lease_owner = Some(host_id.to_string());
+        record.lease_expires_at = Some(now.saturating_add(ttl_ms));
+        true
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryCasOutcome {
+    Committed,
+    RejectedOwnershipConflict,
+    RejectedGraceAuthority,
+    RejectedBind,
+    RejectedLeaseRenewal,
+    ExhaustedRetries,
+}
+
+/// 원본 `#recoverTopicBinding` + `#renewTopicLease`의 2단계 CAS 재시도 루프(`246a2317a6`, `0dafce885e`):
+/// CAS 경합으로 승자 상태를 채택해 재시도할 때마다 ① `is_topic_exclusive` 와 ②(그레이스 재개 시)
+/// `disconnected_resume_authority`를 다시 검증하며, 임대 갱신 CAS에서도 `is_topic_exclusive`를 재검증한다.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn recover_topic_binding_cas<F>(
+    registry: &mut TopicRegistry,
+    candidate_session_id: &str,
+    binding: &TopicEndpointBinding,
+    host_id: &str,
+    now: u64,
+    lease_ttl_ms: u64,
+    identityless_admission: Option<&str>,
+    max_attempts: usize,
+    mut compare_and_set: F,
+) -> RecoveryCasOutcome
+where
+    F: FnMut(u64, &TopicRegistry) -> Result<(), TopicRegistry>,
+{
+    let attempts = max_attempts.max(1);
+    // 1단계: endpoint bind CAS.
+    let mut bind_committed = false;
+    for _ in 0..attempts {
+        if !registry.is_topic_exclusive(candidate_session_id) {
+            return RecoveryCasOutcome::RejectedOwnershipConflict;
+        }
+        if identityless_admission == Some("resume")
+            && registry.topics.get(candidate_session_id).and_then(|r| r.authority_state) == Some(TopicLifecycleState::DisconnectGrace)
+        {
+            let mut resume_binding = binding.clone();
+            resume_binding.logical_session_id = Some(candidate_session_id.to_string());
+            match registry.disconnected_resume_authority(&resume_binding, host_id, now) {
+                TopicEndpointAuthority::Unique { session_id } if session_id == candidate_session_id => {}
+                _ => return RecoveryCasOutcome::RejectedGraceAuthority,
+            }
+        }
+        let expected_gen = registry.registry_generation;
+        let mut next = registry.clone();
+        if !next.bind_endpoint(candidate_session_id, binding) {
+            return RecoveryCasOutcome::RejectedBind;
+        }
+        next.registry_generation = expected_gen.saturating_add(1);
+        match compare_and_set(expected_gen, &next) {
+            Ok(()) => {
+                *registry = next;
+                bind_committed = true;
+                break;
+            }
+            Err(winner) => {
+                *registry = winner;
+            }
+        }
+    }
+    if !bind_committed {
+        return RecoveryCasOutcome::ExhaustedRetries;
+    }
+
+    // 2단계: lease renewal CAS (`#renewTopicLease(candidateSessionId, session, topicIsExclusive)`).
+    if !registry.topics.contains_key(candidate_session_id) {
+        return RecoveryCasOutcome::Committed;
+    }
+    for _ in 0..attempts {
+        if !registry.is_topic_exclusive(candidate_session_id) {
+            return RecoveryCasOutcome::RejectedOwnershipConflict;
+        }
+        let expected_gen = registry.registry_generation;
+        let mut next = registry.clone();
+        if !next.acquire_lease(candidate_session_id, host_id, now, lease_ttl_ms) {
+            return RecoveryCasOutcome::RejectedLeaseRenewal;
+        }
+        next.registry_generation = expected_gen.saturating_add(1);
+        match compare_and_set(expected_gen, &next) {
+            Ok(()) => {
+                *registry = next;
+                return RecoveryCasOutcome::Committed;
+            }
+            Err(winner) => {
+                *registry = winner;
+            }
+        }
+    }
+    RecoveryCasOutcome::ExhaustedRetries
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct ReplayAdmissionContext<'a> {
+    pub session_id: &'a str,
+    pub endpoint_binding: &'a TopicEndpointBinding,
+    pub owns_live_open_endpoint: bool,
+    pub preserved_initiator_topic: bool,
+    pub competing_live_claim: bool,
+    pub competing_recovery_claim: bool,
+    pub closed_endpoint: bool,
+    pub host_id: &'a str,
+    pub now: u64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayAdmissionOutcome {
+    Admitted {
+        candidate_session_id: String,
+        generation: u64,
+        last_seq: u64,
+        has_gap: bool,
+        replay_identity_session_id: Option<String>,
+        identityless_admission: Option<&'static str>,
+        telegram_topics_enabled: bool,
+    },
+    InvalidReplay,
+    RejectedNoAdmissibleIdentity {
+        endpoint_authority_state: &'static str,
+    },
+}
+
+fn safe_non_neg_u64(v: Option<&Value>) -> Option<u64> {
+    v.and_then(Value::as_u64).filter(|n| *n <= MAX_SAFE_INTEGER_U64)
+}
+
+/// 원본 `TelegramNotificationDaemon` 리플레이 승인 판정(`telegram-daemon.ts:10402-10510`, #7727 + #7870):
+/// - 보존 갭(`gap.kind == "sequence_gap"`, `1 <= fromSeq <= toSeq <= lastSeq`)을 허용하되,
+///   비정상 갭·`generation_reset`·`gap: null`은 거절한다.
+/// - 갭이 있고 리플레이 안에 `identity_header`가 없으면 정확한 소유자 재개(`can_resume_transport`)나
+///   미결속 부트스트랩(`can_bootstrap_transport`)만 허용한다.
+/// - `identity_header`가 없는 경우 만료 전 `disconnect_grace` 토픽을 `disconnected_resume_authority`로 재개한다.
+#[allow(dead_code)]
+pub fn evaluate_telegram_replay_admission(
+    msg: &Value,
+    topics: &TopicRegistry,
+    ctx: &ReplayAdmissionContext<'_>,
+) -> ReplayAdmissionOutcome {
+    let Some(obj) = msg.as_object() else {
+        return ReplayAdmissionOutcome::InvalidReplay;
+    };
+    let ok = obj.get("ok").and_then(Value::as_bool) == Some(true);
+    let generation = safe_non_neg_u64(obj.get("generation")).filter(|g| *g >= 1);
+    let last_seq = safe_non_neg_u64(obj.get("lastSeq"));
+    let events = obj.get("events").and_then(Value::as_array);
+    let has_gap = obj.contains_key("gap");
+    let gap_valid = if !has_gap {
+        true
+    } else {
+        match (obj.get("gap").and_then(Value::as_object), last_seq) {
+            (Some(gap), Some(last)) => {
+                let kind_ok = gap.get("kind").and_then(Value::as_str) == Some("sequence_gap");
+                let from_seq = safe_non_neg_u64(gap.get("fromSeq")).filter(|n| *n >= 1);
+                let to_seq = safe_non_neg_u64(gap.get("toSeq"));
+                matches!((kind_ok, from_seq, to_seq), (true, Some(f), Some(t)) if f <= t && t <= last)
+            }
+            _ => false,
+        }
+    };
+    let (Some(generation), Some(last_seq), Some(events)) = (generation, last_seq, events) else {
+        return ReplayAdmissionOutcome::InvalidReplay;
+    };
+    if !ok || !gap_valid || !events.iter().all(Value::is_object) {
+        return ReplayAdmissionOutcome::InvalidReplay;
+    }
+
+    let replayed: Vec<&Map<String, Value>> = events
+        .iter()
+        .filter_map(|event| {
+            let rec = event.as_object()?;
+            match rec.get("payload").and_then(Value::as_object) {
+                Some(payload) => Some(payload),
+                None => Some(rec),
+            }
+        })
+        .collect();
+
+    let mut distinct_identities = BTreeSet::new();
+    let mut latest_identity: Option<&Map<String, Value>> = None;
+    for frame in &replayed {
+        if frame.get("type").and_then(Value::as_str) == Some("identity_header") {
+            match frame.get("sessionId").and_then(Value::as_str) {
+                Some(sid) if !sid.trim().is_empty() => {
+                    distinct_identities.insert(sid);
+                    latest_identity = Some(*frame);
+                }
+                _ => return ReplayAdmissionOutcome::InvalidReplay,
+            }
+        }
+    }
+    if distinct_identities.len() > 1 {
+        return ReplayAdmissionOutcome::InvalidReplay;
+    }
+
+    let telegram_topics_enabled = latest_identity
+        .and_then(|f| f.get("telegramTopicsEnabled"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let replay_identity_session_id = latest_identity
+        .and_then(|f| f.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let endpoint_authority = topics.endpoint_authority(ctx.endpoint_binding);
+    let disconnected_authority = if replay_identity_session_id.is_none() {
+        if ctx.closed_endpoint || ctx.competing_live_claim || ctx.competing_recovery_claim {
+            Some(TopicEndpointAuthority::Ambiguous)
+        } else {
+            Some(topics.disconnected_resume_authority(ctx.endpoint_binding, ctx.host_id, ctx.now))
+        }
+    } else {
+        None
+    };
+
+    let active_resume = matches!(&endpoint_authority, TopicEndpointAuthority::Unique { session_id } if session_id == ctx.session_id)
+        && topics.matches_endpoint(ctx.session_id, ctx.endpoint_binding);
+    let grace_resume = matches!(&disconnected_authority, Some(TopicEndpointAuthority::Unique { session_id }) if session_id == ctx.session_id);
+    let can_resume_transport = ctx.owns_live_open_endpoint && (active_resume || grace_resume);
+
+    let existing = topics.topics.get(ctx.session_id);
+    let inactive_successor = existing.is_some_and(|r| {
+        r.authority_state == Some(TopicLifecycleState::Inactive)
+            && r.chat_id.as_deref() == Some(ctx.endpoint_binding.chat_id.as_str())
+    });
+    let can_bootstrap_transport = (matches!(endpoint_authority, TopicEndpointAuthority::None) || inactive_successor)
+        && ctx.owns_live_open_endpoint
+        && (existing.is_none() || inactive_successor)
+        && !ctx.preserved_initiator_topic;
+
+    if has_gap && latest_identity.is_none() && !can_resume_transport && !can_bootstrap_transport {
+        return ReplayAdmissionOutcome::InvalidReplay;
+    }
+
+    let (candidate_session_id, identityless_admission) = if let Some(sid) = replay_identity_session_id.clone() {
+        (sid, None)
+    } else if can_resume_transport {
+        (ctx.session_id.to_string(), Some("resume"))
+    } else if can_bootstrap_transport {
+        (ctx.session_id.to_string(), Some("bootstrap"))
+    } else {
+        return ReplayAdmissionOutcome::RejectedNoAdmissibleIdentity {
+            endpoint_authority_state: endpoint_authority.state_name(),
+        };
+    };
+
+    ReplayAdmissionOutcome::Admitted {
+        candidate_session_id,
+        generation,
+        last_seq,
+        has_gap,
+        replay_identity_session_id,
+        identityless_admission,
+        telegram_topics_enabled,
+    }
+}
+
+// --- 단일 비행 종결 해제 병합(원본 `sdk/bus/index.ts` `terminalReleases`, `bc20419a`) ---
+
+/// 원본 `terminalReleases`(`WeakMap<SessionRuntime, Promise<boolean>>`, `bc20419a`):
+/// 시작과 종료가 경합할 때 같은 런타임의 동시 종결 호출은 진행 중인 단일 해제에 합류하고,
+/// 해제가 끝난 뒤에는 항목을 지워 실패 후 명시적 재시도는 새 해제를 실행할 수 있게 한다.
+#[allow(dead_code)]
+#[derive(Debug, Default)]
+pub struct JoinedTerminalReleaseGate {
+    inner: Arc<Mutex<JoinedReleaseState>>,
+}
+
+#[derive(Debug, Default)]
+struct JoinedReleaseState {
+    next_token: u64,
+    in_flight: BTreeMap<u64, (u64, tokio::sync::watch::Receiver<Option<bool>>)>,
+}
+
+struct JoinedReleaseCleanup {
+    inner: Arc<Mutex<JoinedReleaseState>>,
+    runtime_id: u64,
+    token: u64,
+}
+
+impl Drop for JoinedReleaseCleanup {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.in_flight.get(&self.runtime_id).is_some_and(|(t, _)| *t == self.token) {
+            guard.in_flight.remove(&self.runtime_id);
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl JoinedTerminalReleaseGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn join_or_run<F, Fut>(&self, runtime_id: u64, release: F) -> bool
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let existing = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, rx)) = guard.in_flight.get(&runtime_id) {
+                Err(rx.clone())
+            } else {
+                let token = guard.next_token;
+                guard.next_token = guard.next_token.saturating_add(1);
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                guard.in_flight.insert(runtime_id, (token, rx));
+                Ok((token, tx))
+            }
+        };
+        match existing {
+            Err(mut rx) => loop {
+                if let Some(outcome) = *rx.borrow() {
+                    return outcome;
+                }
+                if rx.changed().await.is_err() {
+                    return false;
+                }
+            },
+            Ok((token, tx)) => {
+                let _cleanup = JoinedReleaseCleanup { inner: Arc::clone(&self.inner), runtime_id, token };
+                let outcome = release().await;
+                let _ = tx.send(Some(outcome));
+                outcome
+            }
+        }
+    }
+}
+
+// --- 브로커 잠금 거절 진단(원본 `sdk/broker/lock-refusal.ts`, `66e0ee3111` / `96d5ccc0dd`) ---
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerLockRefusalRecord {
+    pub refusal_code: Option<gjc_broker::lock_refusal::BrokerLockRefusalCode>,
+    pub spawn_attempt_nonce: Option<String>,
+    pub owner_pid: Option<i64>,
+    pub recorded_at: Option<u64>,
+}
+
+/// `<agentDir>/sdk/broker.startup-exit.json`에서 `startup-lock-refused` 종료 기록을 읽는다(`66e0ee3111`).
+#[allow(dead_code)]
+pub fn read_broker_startup_lock_refusal(agent_dir: &Path) -> Option<BrokerLockRefusalRecord> {
+    let path = agent_dir.join("sdk").join("broker.startup-exit.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("reason").and_then(Value::as_str) != Some(gjc_broker::lock_refusal::STARTUP_LOCK_REFUSED_REASON) {
+        return None;
+    }
+    let refusal_code = obj
+        .get("refusalCode")
+        .or_else(|| obj.get("lockRefusalCode"))
+        .and_then(Value::as_str)
+        .and_then(gjc_broker::lock_refusal::BrokerLockRefusalCode::parse);
+    let spawn_attempt_nonce = obj.get("spawnAttemptNonce").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let owner_pid = obj.get("ownerPid").and_then(Value::as_i64).filter(|p| *p > 0);
+    let recorded_at = obj.get("recordedAt").and_then(Value::as_u64);
+    Some(BrokerLockRefusalRecord { refusal_code, spawn_attempt_nonce, owner_pid, recorded_at })
+}
+
+/// 경로 비노출 API·운영자 브로커 잠금 거절 문구(`66e0ee3111` / `96d5ccc0dd`).
+#[allow(dead_code)]
+pub fn format_broker_lock_refusal_operator_error(
+    code: Option<gjc_broker::lock_refusal::BrokerLockRefusalCode>,
+    cleanup_unverified: bool,
+) -> String {
+    gjc_broker::lock_refusal::broker_lock_refusal_api_message_with_cleanup(code, cleanup_unverified)
+}
+
+#[allow(dead_code)]
+pub fn format_daemon_broker_lock_refusal_detail(
+    err: &gjc_broker::lock_refusal::BrokerLockRefusedError,
+    cleanup_unverified: bool,
+) -> String {
+    format_broker_lock_refusal_operator_error(Some(err.code), cleanup_unverified)
 }
 
 #[cfg(test)]
@@ -1968,7 +3220,7 @@ mod tests {
         // 죽은 소유자 + 잠금.
         std::fs::write(
             ddir.join("telegram-daemon.state.json"),
-            json!({"pid":1999999998,"incarnation":"linux:1","ownerId":"dead","acquisitionId":"a","tokenFingerprint":"f","chatId":"c","startedAt":1,"heartbeatAt":1,"version":1,"generation":222}).to_string(),
+            json!({"pid":1999999998,"incarnation":"linux:1","ownerId":"dead","acquisitionId":"a","tokenFingerprint":"f","chatId":"c","startedAt":1,"heartbeatAt":1,"version":1,"generation":DAEMON_GENERATION}).to_string(),
         )
         .unwrap();
         std::fs::write(ddir.join("telegram-daemon.lock"), "{}").unwrap();
@@ -2006,7 +3258,7 @@ mod tests {
         std::fs::create_dir_all(&ddir).unwrap();
         std::fs::write(
             ddir.join("telegram-daemon.state.json"),
-            json!({"pid":1999999998,"incarnation":"linux:1","ownerId":"dead","acquisitionId":"a","tokenFingerprint":"f","chatId":"c","startedAt":1,"heartbeatAt":1,"version":1,"generation":222}).to_string(),
+            json!({"pid":1999999998,"incarnation":"linux:1","ownerId":"dead","acquisitionId":"a","tokenFingerprint":"f","chatId":"c","startedAt":1,"heartbeatAt":1,"version":1,"generation":DAEMON_GENERATION}).to_string(),
         )
         .unwrap();
         std::fs::write(ddir.join("telegram-daemon.lock"), "{}").unwrap();
@@ -2112,5 +3364,410 @@ mod tests {
         let count = |d: &Path| std::fs::read_dir(d).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with(".gjc-delete-notification-endpoint-"))).count();
         assert_eq!(count(&edir), 2);
         assert_eq!(count(&ddir), 1);
+    }
+
+    #[test]
+    fn daemon_generations_match_upstream_dev() {
+        assert_eq!(DAEMON_GENERATION, 237);
+        assert_eq!(SERVING_EPOCH, 88);
+        assert_eq!(chat_daemon_generation("discord"), Some(93));
+        assert_eq!(chat_daemon_generation("slack"), Some(100));
+        assert_eq!(chat_daemon_generation("telegram"), None);
+        assert_eq!(CHAT_DAEMON_GENERATIONS, [("discord", 93), ("slack", 100)]);
+    }
+
+    #[test]
+    fn health_warns_on_older_generation_and_reports_unhandled_rejection_stop_cause() {
+        let token = "123456789:AAFakeTokenFakeTokenFakeTokenFakeT0ken";
+        let c = cfg(&format!("notifications:\n  enabled: true\n  telegram:\n    botToken: {token}\n    chatId: \"1\"\n"));
+        let fp = token_fingerprint(token);
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        let ddir = agent.join("notifications");
+        std::fs::create_dir_all(&ddir).unwrap();
+        let now = now_ms();
+        let me = std::process::id() as i64;
+        let inc = observe_incarnation_present(me).unwrap();
+        // Live owner running old generation 222 warns against 237.
+        let old_state = json!({
+            "pid": me, "incarnation": inc, "ownerId": "own", "acquisitionId": "acq",
+            "ownershipPhase": "ready", "tokenFingerprint": fp, "chatId": "1",
+            "startedAt": now, "heartbeatAt": now, "version": 1, "generation": 222, "servingEpoch": SERVING_EPOCH
+        });
+        std::fs::write(ddir.join("telegram-daemon.state.json"), old_state.to_string()).unwrap();
+        std::fs::write(ddir.join("telegram-daemon.lock"), json!({"pid": me, "incarnation": inc, "ownerId": "own", "acquisitionId": "acq", "startedAt": now}).to_string()).unwrap();
+        let http = gjc_session::model_manager::ReqwestHttp;
+        let out = health_report(&c, &dir.path().join("s"), &agent, Some("telegram"), false, &http, DEFAULT_API_BASE);
+        assert!(out.contains("serves generation 222 but this build attaches only to generation 237"), "{out}");
+
+        // Dead owner with stopCause = "unhandled_rejection" reports unhandled_rejection, not unknown (#7890).
+        let dead_state = json!({
+            "pid": 1999999998, "incarnation": "linux:1", "ownerId": "dead", "acquisitionId": "a",
+            "tokenFingerprint": fp, "chatId": "1", "startedAt": 1, "heartbeatAt": 1,
+            "version": 1, "generation": DAEMON_GENERATION, "stopCause": "unhandled_rejection"
+        });
+        std::fs::write(ddir.join("telegram-daemon.state.json"), dead_state.to_string()).unwrap();
+        let out2 = health_report(&c, &dir.path().join("s"), &agent, Some("telegram"), false, &http, DEFAULT_API_BASE);
+        assert!(out2.contains("(stop cause: unhandled_rejection)"), "{out2}");
+    }
+
+    #[test]
+    fn mark_daemon_owner_stopped_persists_unhandled_rejection_and_removes_owner_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = daemon_paths(dir.path());
+        std::fs::create_dir_all(paths.dir.join("owners")).unwrap();
+        let inc = "linux:12345".to_string();
+        let state = json!({
+            "pid": 4242, "incarnation": inc, "ownerId": "own-1", "acquisitionId": "own-1",
+            "ownershipPhase": "ready", "tokenFingerprint": "fp", "chatId": "99",
+            "startedAt": 100, "heartbeatAt": 200, "version": 1, "generation": DAEMON_GENERATION, "servingEpoch": SERVING_EPOCH
+        });
+        let lock = json!({"pid": 4242, "incarnation": inc, "ownerId": "own-1", "acquisitionId": "own-1", "startedAt": 100});
+        std::fs::write(&paths.state, state.to_string()).unwrap();
+        std::fs::write(&paths.lock, lock.to_string()).unwrap();
+        let marker = paths.dir.join("owners").join("own-1.json");
+        std::fs::write(&marker, "{}").unwrap();
+
+        // Wrong incarnation refuses to mark stopped.
+        assert!(!mark_daemon_owner_stopped(&paths, "own-1", None, Some(4242), Some(DAEMON_GENERATION), Some("unhandled_rejection"), Some(500), |_| Some("linux:99999".into())));
+        assert!(marker.exists());
+
+        // Matching owner/lock/incarnation records unhandled_rejection and clears marker.
+        assert!(mark_daemon_owner_stopped(&paths, "own-1", None, Some(4242), Some(DAEMON_GENERATION), Some("unhandled_rejection"), Some(500), |_| Some("linux:12345".into())));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&paths.state).unwrap()).unwrap();
+        assert_eq!(saved["stopCause"], "unhandled_rejection");
+        assert_eq!(saved["stoppedAt"], 500);
+        assert!(!marker.exists());
+
+        // Resolve precedence: existing > candidate > postmortem.
+        assert_eq!(resolve_daemon_stop_cause(Some("signal"), Some("unhandled_rejection")), "signal");
+        assert_eq!(resolve_daemon_stop_cause(None, Some("unhandled_rejection")), "unhandled_rejection");
+        assert_eq!(resolve_daemon_stop_cause(Some("bogus"), Some("bogus")), "postmortem");
+    }
+
+    #[test]
+    fn redact_crash_secrets_scrubs_credential_urls_and_tokens() {
+        let msg = "API request failed: https://user:password@api.example.com/resource Authorization: Bearer abcdef1234567890";
+        let scrubbed = redact_crash_secrets(msg);
+        assert!(!scrubbed.contains("user:password"), "{scrubbed}");
+        assert!(!scrubbed.contains("abcdef1234567890"), "{scrubbed}");
+        assert!(scrubbed.contains("https://«redacted-url-credential»@api.example.com/resource"), "{scrubbed}");
+        assert!(scrubbed.contains("«redacted-auth»"), "{scrubbed}");
+    }
+
+    #[test]
+    fn format_lifecycle_outcome_handles_live_session_and_all_reasons() {
+        let live = json!({"type": "session_lifecycle_error", "reason": "live_session", "message": "Session is currently held by interactive (pid 1234)."});
+        assert_eq!(format_lifecycle_outcome(&live, Some("session_resume")), "⏳ Session is currently held by interactive (pid 1234).");
+
+        let reattach = json!({"type": "session_resume_response", "sessionId": "s1", "mode": "reattached"});
+        assert_eq!(format_lifecycle_outcome(&reattach, None), "✅ Reattached to live session s1.");
+
+        let ambig = json!({"type": "session_lifecycle_error", "reason": "ambiguous_target", "message": "", "candidates": [{"sessionId": "a", "path": "/repo"}, {"sessionId": "b"}]});
+        let out = format_lifecycle_outcome(&ambig, None);
+        assert!(out.contains("• a (/repo)") && out.contains("• b"), "{out}");
+
+        let in_prog = json!({"type": "session_lifecycle_error", "reason": "terminal_uncertain", "message": "Request already IN PROGRESS"});
+        assert_eq!(format_lifecycle_outcome(&in_prog, Some("session_close")), "⏳ That request is already in progress — hold on.");
+
+        assert_eq!(stable_session_ready_publication_id(None, "s1", 7), "session-ready:s1:7");
+        assert_eq!(stable_session_ready_publication_id(Some("pub-1"), "s1", 7), "pub-1");
+        assert_eq!(stable_notification_publication_id(None, "s1", 7, Some(42)), Some("s1:7:42".to_string()));
+        assert_eq!(stable_notification_publication_id(None, "s1", 7, None), None);
+    }
+
+    #[test]
+    fn cleanup_receipts_bound_completed_only_preserving_pending_and_failed() {
+        let mut receipts = TelegramPresentationReceipts::with_limits(3, 10);
+        receipts.upsert_cleanup_receipt(TelegramCleanupReceipt { subscription_id: "p1".into(), session_id: "s1".into(), state: CleanupReceiptState::Pending, reason: None });
+        receipts.upsert_cleanup_receipt(TelegramCleanupReceipt { subscription_id: "f1".into(), session_id: "s2".into(), state: CleanupReceiptState::Failed, reason: Some("io".into()) });
+        for i in 1..=5 {
+            receipts.upsert_cleanup_receipt(TelegramCleanupReceipt { subscription_id: format!("c{i}"), session_id: format!("sc{i}"), state: CleanupReceiptState::Completed, reason: None });
+        }
+        assert_eq!(receipts.completed_cleanup_count(), 3);
+        assert!(receipts.get_cleanup_receipt("p1").is_some(), "pending must be kept");
+        assert!(receipts.get_cleanup_receipt("f1").is_some(), "failed must be kept");
+        assert!(receipts.get_cleanup_receipt("c1").is_none(), "oldest completed evicted");
+        assert!(receipts.get_cleanup_receipt("c2").is_none(), "second oldest completed evicted");
+        assert!(receipts.get_cleanup_receipt("c3").is_some());
+        assert!(receipts.get_cleanup_receipt("c5").is_some());
+
+        // Reloading oversized completed cleanup receipts prunes them and sets cleanup_pruned = true.
+        let mut raw_cleanup = Map::new();
+        raw_cleanup.insert("keep-pending".into(), json!({"sessionId": "sp", "state": "pending"}));
+        for i in 1..=5 {
+            raw_cleanup.insert(format!("done-{i}"), json!({"sessionId": format!("s{i}"), "state": "completed"}));
+        }
+        let raw = json!({"version": 4, "delivered": {}, "cleanupReceipts": raw_cleanup});
+        let (loaded, pruned) = TelegramPresentationReceipts::load_from_value_with_limits(&raw, 2, 10).unwrap();
+        assert!(pruned);
+        assert_eq!(loaded.completed_cleanup_count(), 2);
+        assert!(loaded.get_cleanup_receipt("keep-pending").is_some());
+    }
+
+    #[test]
+    fn write_topic_registry_atomic_creates_parent_dir_and_replaces_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nested").join("notifications").join("telegram-topics.json");
+        // Missing destination with expected_destination_exists=true fails closed.
+        assert!(write_topic_registry_atomic(&file, &json!({"version": 2, "topics": {}}), true).is_err());
+        // Missing destination creates parent directory and writes atomically (6ab966cc8c).
+        write_topic_registry_atomic(&file, &json!({"version": 2, "topics": {"s1": {"topicId": "10"}}}), false).unwrap();
+        assert!(file.exists());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // Existing destination replaces cleanly without leaving tmp debris.
+        write_topic_registry_atomic(&file, &json!({"version": 2, "topics": {"s1": {"topicId": "20"}}}), true).unwrap();
+        let reloaded: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(reloaded["topics"]["s1"]["topicId"], "20");
+        let tmps: Vec<_> = std::fs::read_dir(file.parent().unwrap()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(tmps.is_empty(), "no staging tmp debris left behind: {tmps:?}");
+    }
+
+    fn grace_record(topic_id: &str, chat_id: &str, expires_at: u64) -> TopicRecord {
+        TopicRecord {
+            topic_id: topic_id.to_string(),
+            authority_state: Some(TopicLifecycleState::DisconnectGrace),
+            binding_malformed: false,
+            archive_reason: None,
+            chat_id: Some(chat_id.to_string()),
+            telegram_binding: Some(TelegramTopicBinding { chat_id: chat_id.to_string(), transport: "telegram".to_string() }),
+            disconnect_grace_expires_at: Some(expires_at),
+            lease_owner: Some("host-a".to_string()),
+            lease_expires_at: Some(expires_at),
+        }
+    }
+
+    #[test]
+    fn disconnected_resume_authority_and_cas_retry_ownership_recheck() {
+        let mut reg = TopicRegistry::default();
+        reg.topics.insert("s1".into(), grace_record("101", "chat-1", 5_000));
+        let binding = TopicEndpointBinding { chat_id: "chat-1".into(), transport: Some("telegram".into()), logical_session_id: Some("s1".into()) };
+
+        // Active endpointAuthority stays Ambiguous (does not widen active inbound authority).
+        assert_eq!(reg.endpoint_authority(&binding), TopicEndpointAuthority::Ambiguous);
+        // Unexpired grace admits unique resume for host-a.
+        assert_eq!(reg.disconnected_resume_authority(&binding, "host-a", 4_000), TopicEndpointAuthority::Unique { session_id: "s1".into() });
+        // Expired grace fails closed.
+        assert_eq!(reg.disconnected_resume_authority(&binding, "host-a", 5_000), TopicEndpointAuthority::Ambiguous);
+        // Foreign live lease fails closed.
+        assert_eq!(reg.disconnected_resume_authority(&binding, "host-b", 4_000), TopicEndpointAuthority::Ambiguous);
+
+        // CAS retry where winner steals topic_id 101 for s2 rejects during bind retry (246a2317a6).
+        let mut reg_bind_race = reg.clone();
+        let mut bind_attempts = 0usize;
+        let outcome = recover_topic_binding_cas(&mut reg_bind_race, "s1", &binding, "host-a", 4_000, 60_000, Some("resume"), 3, |expected_gen, _| {
+            bind_attempts += 1;
+            let mut winner = reg.clone();
+            winner.registry_generation = expected_gen + 1;
+            winner.topics.insert("s2".into(), TopicRecord {
+                authority_state: Some(TopicLifecycleState::Active),
+                ..grace_record("101", "chat-1", 9_000)
+            });
+            Err(winner)
+        });
+        assert_eq!(outcome, RecoveryCasOutcome::RejectedOwnershipConflict);
+        assert_eq!(bind_attempts, 1);
+
+        // CAS retry where bind succeeds, then winner steals topic_id during lease renewal rejects (246a2317a6).
+        let mut reg_lease_race = reg.clone();
+        let mut calls = 0usize;
+        let outcome2 = recover_topic_binding_cas(&mut reg_lease_race, "s1", &binding, "host-a", 4_000, 60_000, Some("resume"), 3, |expected_gen, next| {
+            calls += 1;
+            if calls == 1 {
+                Ok(())
+            } else {
+                let mut winner = next.clone();
+                winner.registry_generation = expected_gen + 1;
+                winner.topics.insert("s2".into(), TopicRecord {
+                    authority_state: Some(TopicLifecycleState::Active),
+                    ..grace_record("101", "chat-1", 9_000)
+                });
+                Err(winner)
+            }
+        });
+        assert_eq!(outcome2, RecoveryCasOutcome::RejectedOwnershipConflict);
+        assert_eq!(calls, 2);
+
+        // Benign CAS retry without topic collision commits both bind and lease.
+        let mut reg_ok = reg.clone();
+        let mut ok_calls = 0usize;
+        let outcome3 = recover_topic_binding_cas(&mut reg_ok, "s1", &binding, "host-a", 4_000, 60_000, Some("resume"), 4, |expected_gen, _| {
+            ok_calls += 1;
+            if ok_calls == 1 {
+                let mut winner = reg.clone();
+                winner.registry_generation = expected_gen + 1;
+                Err(winner)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(outcome3, RecoveryCasOutcome::Committed);
+        assert_eq!(reg_ok.topics.get("s1").unwrap().authority_state, Some(TopicLifecycleState::Active));
+        assert_eq!(reg_ok.topics.get("s1").unwrap().lease_expires_at, Some(64_000));
+    }
+
+    #[test]
+    fn replay_admission_accepts_valid_retention_gaps_and_grace_resume() {
+        let mut reg = TopicRegistry::default();
+        reg.topics.insert("s1".into(), grace_record("101", "chat-1", 5_000));
+        let binding = TopicEndpointBinding { chat_id: "chat-1".into(), transport: Some("telegram".into()), logical_session_id: Some("s1".into()) };
+        let ctx = ReplayAdmissionContext {
+            session_id: "s1",
+            endpoint_binding: &binding,
+            owns_live_open_endpoint: true,
+            preserved_initiator_topic: false,
+            competing_live_claim: false,
+            competing_recovery_claim: false,
+            closed_endpoint: false,
+            host_id: "host-a",
+            now: 4_000,
+        };
+
+        // Valid retention gap + identity-less grace resume succeeds (#7727 + #7870).
+        let gapped_grace = json!({
+            "ok": true, "generation": 2, "lastSeq": 15,
+            "gap": {"kind": "sequence_gap", "fromSeq": 1, "toSeq": 10},
+            "events": [{"seq": 11, "payload": {"type": "assistant_delta", "text": "hi"}}]
+        });
+        assert_eq!(
+            evaluate_telegram_replay_admission(&gapped_grace, &reg, &ctx),
+            ReplayAdmissionOutcome::Admitted {
+                candidate_session_id: "s1".into(),
+                generation: 2,
+                last_seq: 15,
+                has_gap: true,
+                replay_identity_session_id: None,
+                identityless_admission: Some("resume"),
+                telegram_topics_enabled: false,
+            }
+        );
+
+        // Valid retention gap with identity_header succeeds even when grace is expired.
+        let expired_ctx = ReplayAdmissionContext { now: 6_000, ..ctx.clone() };
+        let gapped_with_id = json!({
+            "ok": true, "generation": 2, "lastSeq": 15,
+            "gap": {"kind": "sequence_gap", "fromSeq": 1, "toSeq": 10},
+            "events": [{"seq": 12, "payload": {"type": "identity_header", "sessionId": "s1", "telegramTopicsEnabled": true}}]
+        });
+        assert_eq!(
+            evaluate_telegram_replay_admission(&gapped_with_id, &reg, &expired_ctx),
+            ReplayAdmissionOutcome::Admitted {
+                candidate_session_id: "s1".into(),
+                generation: 2,
+                last_seq: 15,
+                has_gap: true,
+                replay_identity_session_id: Some("s1".into()),
+                identityless_admission: None,
+                telegram_topics_enabled: true,
+            }
+        );
+
+        // Identity-less gapped replay after grace expiry fails closed as InvalidReplay.
+        assert_eq!(evaluate_telegram_replay_admission(&gapped_grace, &reg, &expired_ctx), ReplayAdmissionOutcome::InvalidReplay);
+
+        // Malformed gaps (generation_reset, null, out-of-range) fail closed as InvalidReplay.
+        for bad_gap in [
+            json!(null),
+            json!({"kind": "generation_reset", "fromSeq": 1, "toSeq": 5}),
+            json!({"kind": "sequence_gap", "fromSeq": 0, "toSeq": 5}),
+            json!({"kind": "sequence_gap", "fromSeq": 6, "toSeq": 5}),
+            json!({"kind": "sequence_gap", "fromSeq": 1, "toSeq": 16}),
+        ] {
+            let bad = json!({"ok": true, "generation": 2, "lastSeq": 15, "gap": bad_gap, "events": []});
+            assert_eq!(evaluate_telegram_replay_admission(&bad, &reg, &ctx), ReplayAdmissionOutcome::InvalidReplay);
+        }
+    }
+
+    #[test]
+    fn joined_terminal_release_deduplicates_concurrent_stops_and_allows_retry_after_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let gate = Arc::new(JoinedTerminalReleaseGate::new());
+            let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let barrier = Arc::new(tokio::sync::Notify::new());
+
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                let g = Arc::clone(&gate);
+                let r = Arc::clone(&runs);
+                let b = Arc::clone(&barrier);
+                handles.push(tokio::spawn(async move {
+                    g.join_or_run(77, || async move {
+                        r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        b.notified().await;
+                        false
+                    })
+                    .await
+                }));
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            barrier.notify_one();
+            for h in handles {
+                assert!(!h.await.unwrap());
+            }
+            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "3 concurrent stops must join 1 release");
+
+            // After settlement, explicit retry runs a fresh release.
+            let retry_ok = gate
+                .join_or_run(77, || async {
+                    runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    true
+                })
+                .await;
+            assert!(retry_ok);
+            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn broker_lock_refusal_reader_and_path_free_formatting() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdk_dir = dir.path().join("sdk");
+        std::fs::create_dir_all(&sdk_dir).unwrap();
+        std::fs::write(
+            sdk_dir.join("broker.startup-exit.json"),
+            json!({
+                "reason": "startup-lock-refused",
+                "refusalCode": "host_unqualified",
+                "spawnAttemptNonce": "nonce-123",
+                "ownerPid": 8888,
+                "recordedAt": 1700000000000u64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rec = read_broker_startup_lock_refusal(dir.path()).unwrap();
+        assert_eq!(rec.refusal_code, Some(gjc_broker::lock_refusal::BrokerLockRefusalCode::HostUnqualified));
+        assert_eq!(rec.spawn_attempt_nonce.as_deref(), Some("nonce-123"));
+        assert_eq!(rec.owner_pid, Some(8888));
+
+        let msg = format_broker_lock_refusal_operator_error(rec.refusal_code, true);
+        assert_eq!(
+            msg,
+            "SDK broker startup refused existing lock, held by an owner whose liveness cannot be verified. Spawned broker cleanup was not verified."
+        );
+        let live_err = gjc_broker::lock_refusal::BrokerLockRefusedError {
+            message: "raw /secret/path/broker.lock".into(),
+            lock_path: "/secret/path/broker.lock".into(),
+            code: gjc_broker::lock_refusal::BrokerLockRefusalCode::LiveOwner,
+            owner_pid: 42,
+        };
+        let detail = format_daemon_broker_lock_refusal_detail(&live_err, false);
+        assert!(!detail.contains("/secret/path"), "{detail}");
+        assert_eq!(detail, "SDK broker startup refused existing lock, held by a live owner.");
+    }
+
+    #[test]
+    fn process_incarnation_and_utf8_subcommand_edges() {
+        assert!(is_process_incarnation(Some("linux:12345")));
+        assert!(is_process_incarnation(Some("darwin:1700000000:123456")));
+        assert!(is_process_incarnation(Some("windows:133500000000000000")));
+        assert!(!is_process_incarnation(Some("darwin:0:123")));
+        assert!(!is_process_incarnation(Some("windows:0123")));
+        assert!(!is_process_incarnation(None));
+        // Multibyte whitespace (ideographic space U+3000) must not panic.
+        assert_eq!(parse_subcommand("HEALTH\u{3000}telegram"), ("health".to_string(), "telegram".to_string()));
     }
 }

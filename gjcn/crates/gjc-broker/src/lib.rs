@@ -191,7 +191,7 @@ impl BrokerSettings {
             liveness_hard_exit: hard_exit,
             restart_request_id: None,
             restart_deadline_at: None,
-            ownership_probe: Arc::new(crate::ownership_probe::NoopOwnershipProbe),
+            ownership_probe: Arc::new(crate::ownership_probe::SessionOwnershipProbe),
         }
     }
 }

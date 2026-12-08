@@ -28,6 +28,12 @@ pub(super) struct BashHost {
     pub pending: u64,
 }
 
+impl BashHost {
+    pub(super) fn is_running(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+}
+
 impl State {
     /// `bash.execute`·`bash.abort`.
     pub(super) fn bash_control(&mut self, conn: &str, id: &str, operation: &str, input: Option<&Map<String, Value>>) {

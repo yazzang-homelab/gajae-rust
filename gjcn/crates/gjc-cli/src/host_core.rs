@@ -236,7 +236,18 @@ impl HostCore {
             meta.snaps.configure(state_root, &session_id);
         }
         meta.close_capability = super::host_lifecycle::close_capability(args.host_broker);
+        meta.revise_capability = super::host_lifecycle::revise_capability(args.host_broker);
         meta.abort_capability = std::env::var("GJC_LIFECYCLE_REQUEST_ID").ok().filter(|v| !v.is_empty()).or_else(|| index.as_ref().and_then(|i| i.abort_capability()));
+        let secure_local_authority = gjc_sdk::secure_local::try_get_secure_local_authority(paths.agent_dir());
+        let mut controls_state = super::controls::ControlsState::default();
+        super::controls::register_serving_endpoint(&session_id, controls_state.attached_counter.clone());
+        controls_state.created_at = rt
+            .session
+            .as_ref()
+            .and_then(|s| s.entries().first())
+            .and_then(|e| e.field("timestamp"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         meta.bash.tx = Some(restart_tx.clone());
         meta.paths = Some(paths.clone());
         // 세션이 쥔 스킬(원본 `session.skills`): 시작 때 찾고, `runtime.reload`가 다시 찾는다.
@@ -281,6 +292,9 @@ impl HostCore {
             flow: Flow::new(rt.cfg.finish_tools.clone()),
             master_verify: rt.master.as_deref().map(crate::master::MasterVerify::new),
             meta,
+            controls: controls_state,
+            secure_local_authority,
+            secure_local_grants: gjc_sdk::secure_local::SecureLocalGrantReplayFence::new(),
         }));
         state.borrow_mut().flow.hub = jobs;
         flow::refresh_context(rt, &mut state.borrow_mut());
@@ -428,6 +442,7 @@ impl HostCore {
             held: Vec::new(),
             cancel: cancel.clone(),
             client_cancel: false,
+            preflight_cancelled: false,
             abort_waiters: Vec::new(),
             has_activity: false,
             attached: Vec::new(),
@@ -582,6 +597,7 @@ impl HostCore {
     /// 닫는다: 수락기를 끊고, 색인 등록을 해제하고, 세션을 비우고 endpoint 파일을 지운다. `session_closed`는 내지 않는다(실측: 핸드셰이크 없음).
     pub(crate) async fn close(mut self, rt: &mut Runtime) {
         self.acceptor.abort();
+        super::controls::unregister_serving_endpoint(&self.session_id, &self.state.borrow().controls.attached_counter);
         if let Some(index) = self.index.take() {
             index.close().await;
         }

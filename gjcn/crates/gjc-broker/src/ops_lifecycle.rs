@@ -778,26 +778,38 @@ fn launch(broker: &Arc<Broker>, operation: &str, input: &Map<String, Value>, ide
             if candidates.iter().any(|s| s.ambiguous) || candidates.iter().filter(|s| s.live).count() > 1 {
                 return fail("endpoint_stale", "Session authority is ambiguous and cannot be resumed safely.");
             }
-            if let Some(live) = candidates.iter().find(|s| s.live) {
+            let is_handover_fence = |row: &IndexedSession| {
+                gjc_session::ownership::live_session_ownership_mode() == gjc_session::ownership::SessionOwnershipMode::Enforce
+                    && row.endpoint_generation == 0.0
+                    && row.pid as u32 != std::process::id()
+            };
+            if let Some(live) = candidates.iter().find(|s| s.live && !is_handover_fence(s)) {
                 return resume_live(broker, input, id, path, &requested_cwd, live);
             }
             let saved = match validate_saved_transcript(broker, &requested_cwd, Some(path), Some(id), "Saved", input.get("sessionIdentity")) {
                 Ok(t) => t,
                 Err(reply) => return reply,
             };
-            // 단일 소유자 점유 대기(single-owner H3, 5ab2506f03): 다른 프로세스가 세션을 점유 중이면
-            // 중복 호스트를 띄우지 않고 짧은 유예 동안 점유자의 endpoint 등록 또는 해제를 기다린다.
+            // 단일 소유자 점유·인계 울타리 대기(single-owner H3 / L1, 5ab2506f03):
+            // 다른 프로세스가 세션을 점유 중이거나 세대-0 인계 울타리를 세운 상태면 중복 호스트를 띄우지 않고
+            // 짧은 유예 동안 점유자의 실제 endpoint(세대 > 0) 등록 또는 해제를 기다린다.
             let wait_deadline = Instant::now() + Duration::from_millis(RESUME_HELD_WAIT_MS);
             loop {
-                match broker.settings.ownership_probe.probe_session_owner(Path::new(&saved.path)) {
-                    OwnerProbeResult::Free => break,
-                    OwnerProbeResult::Uncertain(msg) => return fail("unavailable", &msg),
-                    OwnerProbeResult::Held(holder) => {
-                        if let Ok(fresh_list) = broker.index_list_blocking(true)
-                            && let Some(live) = fresh_list.sessions.iter().find(|s| s.session_id == id && s.live && !s.ambiguous)
-                        {
-                            return resume_live(broker, input, id, path, &requested_cwd, live);
-                        }
+                let probe_res = broker.settings.ownership_probe.probe_session_owner(Path::new(&saved.path));
+                let fresh_list = broker.index_list_blocking(true).ok();
+                if let Some(list) = fresh_list.as_ref()
+                    && let Some(live) = list.sessions.iter().find(|s| s.session_id == id && s.live && !s.ambiguous && !is_handover_fence(s))
+                {
+                    return resume_live(broker, input, id, path, &requested_cwd, live);
+                }
+                let fence_active = fresh_list
+                    .as_ref()
+                    .and_then(|list| list.sessions.iter().find(|s| s.session_id == id && s.live && is_handover_fence(s)))
+                    .map(|row| gjc_sdk::client_controls::SessionHolder { surface: "tui".into(), pid: row.pid as u32 });
+                match (probe_res, fence_active) {
+                    (OwnerProbeResult::Free, None) => break,
+                    (OwnerProbeResult::Uncertain(msg), _) => return fail("unavailable", &msg),
+                    (OwnerProbeResult::Held(holder), _) | (OwnerProbeResult::Free, Some(holder)) => {
                         if Instant::now() >= wait_deadline {
                             return live_session_held_reply(
                                 &holder,

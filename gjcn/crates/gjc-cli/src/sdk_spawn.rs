@@ -19,7 +19,20 @@ const SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
 type Res<T> = Result<T, Failure>;
 
 fn usage() -> Failure {
-    Failure { kind: Kind::Usage, proof: Some(Proof::PreEffect), references: vec![], diagnostics: vec![] }
+    Failure {
+        kind: Kind::Usage,
+        proof: Some(Proof::PreEffect),
+        references: vec![],
+        diagnostics: vec![],
+        session_close: false,
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// 원본 `SdkMasterCliError`(코드별 종료 번호: 사용법은 2, 마스터 문맥은 1).
@@ -54,18 +67,28 @@ fn same_attestation(left: &Value, right: &Value) -> bool {
 /// `indexSeq`가 큰 행이 새 것이고, 유효 등록은 같은 프로세스의 세대 0 직접 행이 채택한 증명이어야 한다.
 fn newest_attestation_epoch(rows: &[IndexedSession], owner_session_id: &str) -> Option<String> {
     let has_direct = |effective: &IndexedSession| -> bool {
+        let Some(effective_role) = effective.master_role.as_ref() else { return false };
         rows.iter().any(|row| {
+            let Some(row_role) = row.master_role.as_ref() else { return false };
             row.session_id == effective.session_id
                 && row.endpoint_generation == 0.0
-                && row.pid == effective.master_role.as_ref().and_then(|m| m.get("launchPid")).and_then(Value::as_f64).unwrap_or(f64::NAN)
-                && process_identity(row) == effective.master_role.as_ref().and_then(|m| m.get("launchProcessIncarnation")).and_then(Value::as_str).map(str::to_string)
-                && row.master_role.is_some()
-                && effective.master_role.is_some()
-                && same_attestation(row.master_role.as_ref().unwrap(), effective.master_role.as_ref().unwrap())
+                && row.pid == effective_role.get("launchPid").and_then(Value::as_f64).unwrap_or(f64::NAN)
+                && process_identity(row)
+                    == effective_role
+                        .get("launchProcessIncarnation")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                && same_attestation(row_role, effective_role)
         })
     };
     let mut newest: Option<(f64, String)> = None;
     for row in rows {
+        if !(row.index_seq.is_finite()
+            && row.index_seq.fract() == 0.0
+            && row.index_seq.abs() <= 9_007_199_254_740_991.0)
+        {
+            continue;
+        }
         let Some(attestation) = row.master_role.as_ref() else { continue };
         let epoch = attestation.get("attestationEpoch").and_then(Value::as_str).unwrap_or_default();
         let ok = attestation.get("version") == Some(&json!(2))
@@ -153,7 +176,7 @@ fn spawn_failure(response: &Value, idempotency_key: &str) -> Failure {
 
 /// 원본 `renderSpawnTable`.
 fn render_table(rendered: &Value) -> String {
-    let mut lines = vec![format!("Result: {}", safe_text(rendered["code"].as_str().unwrap_or_default()))];
+    let mut lines = vec![format!("Result: {}", safe_text(rendered.get("code").and_then(Value::as_str).unwrap_or_default()))];
     for (key, label) in [("claimId", "Claim"), ("sessionId", "Child session"), ("substrateKind", "Substrate")] {
         if let Some(v) = rendered.get(key).and_then(Value::as_str) {
             lines.push(format!("{label}: {}", safe_text(v)));
@@ -176,13 +199,20 @@ fn execute(op: &Operation) -> Res<(Value, String)> {
     // 원본 `master_context_required`: 두 환경이 없으면 이 명령은 마스터 세션 바깥이다.
     let capability = std::env::var(gjc_tools::bash::MASTER_CAPABILITY_ENV).ok().filter(|v| !v.is_empty());
     let owner = std::env::var(gjc_tools::bash::MASTER_OWNER_SESSION_ENV).ok().filter(|v| !v.is_empty());
-    if capability.is_none() || owner.is_none() {
+    let (Some(capability), Some(owner)) = (capability, owner) else {
         return Err(master_failure("master_context_required"));
-    }
-    let (capability, owner) = (capability.unwrap(), owner.unwrap());
+    };
     let agent_dir = match op.str("agent-dir") {
         Some(dir) => PathBuf::from(dir),
-        None => gjc_session::Paths::from_env().map(|p| p.agent_dir().to_path_buf()).map_err(|_| Failure { kind: Kind::OperationFailed, proof: None, references: vec![], diagnostics: vec![] })?,
+        None => gjc_session::Paths::from_env()
+            .map(|p| p.agent_dir().to_path_buf())
+            .map_err(|_| Failure {
+                kind: Kind::OperationFailed,
+                proof: None,
+                references: vec![],
+                diagnostics: vec![],
+                session_close: false,
+            })?,
     };
     let Some(attestation_epoch) = index_attestation_epoch(&agent_dir, &owner) else {
         return Err(master_failure("master_context_required"));
@@ -191,15 +221,36 @@ fn execute(op: &Operation) -> Res<(Value, String)> {
     // 원본 `dispatchSpawnGlobal`: 브로커를 보장하고 global `session.spawn` 하나를 보낸다.
     // `--attach-only`는 이 호출의 `GJC_SDK_BROKER_AUTOSTART=0`과 같다(원본 `commands/sdk.ts` 1693).
     let mut options = EnsureOptions::new(&agent_dir);
-    if op.has("attach-only") {
+    let can_autostart = if op.has("attach-only") {
         // SAFETY: 이 프로세스는 짧은 CLI라 환경을 바꾸는 스레드가 없다.
         unsafe { std::env::set_var("GJC_SDK_BROKER_AUTOSTART", "0") };
+        false
     } else if gjc_broker::guard_operational_dir(&agent_dir).is_ok()
         && let Ok(exe) = std::env::current_exe()
     {
         options = options.launcher(gjc_sdk::broker::BrokerLauncher::gjc(exe));
-    }
-    let discovery = gjc_sdk::broker::ensure_broker(&options).map_err(|_| Failure { kind: Kind::OperationFailed, proof: None, references: vec![("idempotencyKey", idempotency_key.clone())], diagnostics: vec![] })?;
+        true
+    } else {
+        false
+    };
+    let started_at_ms = now_ms();
+    let discovery = gjc_sdk::broker::ensure_broker(&options).map_err(|_| {
+        if can_autostart
+            && let Some(info) = sdk_failure::detect_broker_lock_refusal(&agent_dir, None, Some(started_at_ms))
+        {
+            return sdk_failure::broker_lock_refusal_failure(
+                info,
+                Some(&json!({"idempotencyKey": idempotency_key})),
+            );
+        }
+        Failure {
+            kind: Kind::OperationFailed,
+            proof: None,
+            references: vec![("idempotencyKey", idempotency_key.clone())],
+            diagnostics: vec![],
+            session_close: false,
+        }
+    })?;
     let mut input = json!({
         "task": prompt,
         "masterCapability": capability,
@@ -261,8 +312,7 @@ fn resolve_against(base: &std::path::Path, rel: &str) -> String {
 fn parse_direct_args(tokens: &[String]) -> Result<DirectArgs, String> {
     let mut args = DirectArgs { cwd: None, prompt: None, model: None, profile: None, idempotency_key: None, json: false };
     let mut index = 3;
-    while index < tokens.len() {
-        let token = &tokens[index];
+    while let Some(token) = tokens.get(index) {
         index += 1;
         if token == "--json" {
             args.json = true;
@@ -469,5 +519,19 @@ mod tests {
         assert_eq!(resolve_against(Path::new("/a/b"), "../c"), "/a/c");
         assert_eq!(resolve_against(Path::new("/a/b"), "/x/y"), "/x/y");
         assert_eq!(resolve_against(Path::new("/a/b"), "./c"), "/a/b/c");
+    }
+
+    #[test]
+    fn newest_attestation_epoch_ignores_non_safe_integer_index_seq() {
+        let pid = std::process::id() as f64;
+        let inc = "linux:123";
+        let direct = row("s1", 0.0, 1.0, pid, inc, Some(role("s1", pid, inc, "E1")));
+        let valid_eff = row("s1", 2.0, 5.0, pid, inc, Some(role("s1", pid, inc, "E1")));
+        let bad_seq = row("s1", 3.0, f64::NAN, pid, inc, Some(role("s1", pid, inc, "E1")));
+        let frac_seq = row("s1", 4.0, 9.5, pid, inc, Some(role("s1", pid, inc, "E1")));
+        assert_eq!(
+            newest_attestation_epoch(&[direct, valid_eff, bad_seq, frac_seq], "s1").as_deref(),
+            Some("E1")
+        );
     }
 }
