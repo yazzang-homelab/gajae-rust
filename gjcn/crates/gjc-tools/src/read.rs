@@ -34,7 +34,6 @@ use gjc_core::{AgentTool, ImageContent, SessionScope, ToolContext, ToolError, To
 use serde_json::{Map, Value, json};
 
 use crate::edit_mode::ReadSummarySettings;
-use crate::hashline::{format_hash_line, js_trim, js_trim_end};
 use crate::meta::{Direction as MetaDirection, ResultBuilder, TruncationOptions, WindowOptions};
 use crate::path::{LineRange, expand_path, parse_range_token, resolve_path, split_path_and_sel};
 use crate::trunc::{
@@ -42,7 +41,7 @@ use crate::trunc::{
     truncate_text_columns,
 };
 use crate::truncate::{Direction, format_bytes};
-use crate::{join_err, req_str};
+use crate::{join_err, js_trim, js_trim_end, req_str};
 
 #[path = "read_archive.rs"]
 mod read_archive;
@@ -99,30 +98,21 @@ const DIR_CHILD_LIMIT: usize = 12;
 const DOC_EXTENSIONS: [&str; 9] = ["pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "rtf", "epub"];
 
 /// `read` 도구.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReadTool {
-    /// 세션의 edit 모드 상태. 있으면 표시 모드(앵커·줄 번호)와 설명이 현재 모델의 edit 모드를 따르고, 아래 두 필드는 쓰지 않는다.
+    /// 세션의 edit 모드 상태. 있으면 표시 모드(줄 번호)와 설명이 설정을 따르고, 아래 필드는 쓰지 않는다.
     pub ctx: Option<std::sync::Arc<crate::edit_mode::EditModeContext>>,
-    /// true면 `{N}|{line}` 줄 번호 접두를 붙인다(원본 `readLineNumbers`, 기본 false). hashline이 켜져 있으면 무시된다.
+    /// true면 `{N}|{line}` 줄 번호 접두를 붙인다(원본 `readLineNumbers`, 기본 false). `:raw`에서는 꺼진다.
     pub line_numbers: bool,
-    /// true면 `{N}{해시}|{line}` hashline 앵커 접두를 붙인다(원본 기본 편집 모드가 hashline이므로 기본 true). `:raw`에서는 꺼진다.
-    pub hash_lines: bool,
-}
-
-impl Default for ReadTool {
-    fn default() -> Self {
-        Self { ctx: None, line_numbers: false, hash_lines: true }
-    }
 }
 
 /// 원본 `resolveFileDisplayMode`의 결과.
 #[derive(Debug, Clone, Copy)]
 struct DisplayMode {
-    hash_lines: bool,
     line_numbers: bool,
     /// 구조 요약 설정(`read.summarize.*`).
     summary: ReadSummarySettings,
-    /// `immutable` 출처(URL 등)의 줄 번호 표시 여부: 앵커 없이 `readLineNumbers`만 따른다.
+    /// `immutable` 출처(URL 등)의 줄 번호 표시 여부: `readLineNumbers`를 따른다.
     immutable_numbers: bool,
     /// `fetch.enabled`.
     fetch_enabled: bool,
@@ -691,31 +681,28 @@ fn stream_result_window(result: &StreamResult, collect: Collect, start_line: usi
 // ─── 그리기 ──────────────────────────────────────────────────────────────
 
 /// 원본 `formatTextWithMode`.
-fn format_text_with_mode(text: &str, start_num: usize, hash_lines: bool, line_numbers: bool) -> String {
-    if hash_lines {
-        text.split('\n').enumerate().map(|(i, line)| format_hash_line(start_num + i, line)).collect::<Vec<_>>().join("\n")
-    } else if line_numbers {
+fn format_text_with_mode(text: &str, start_num: usize, line_numbers: bool) -> String {
+    if line_numbers {
         text.split('\n').enumerate().map(|(i, line)| format!("{}|{line}", start_num + i)).collect::<Vec<_>>().join("\n")
     } else {
         text.to_string()
     }
 }
 
-/// 원본 `renderReadWindow`의 한 조각. 줄 일부만 남은 조각에는 앵커를 붙이지 않는다.
-/// `number_partial`이 거짓이면 그런 조각에 줄 번호도 붙이지 않는다(다중 범위 쪽 규칙).
-fn render_segment(segment: &Segment, hash_lines: bool, line_numbers: bool, max_columns: usize, number_partial: bool, column_truncated: &mut bool) -> String {
-    let hash = hash_lines && !segment.is_partial();
-    let numbers = !hash && line_numbers && (number_partial || !segment.is_partial());
-    if !hash && max_columns > 0 {
+/// 원본 `renderReadWindow`의 한 조각.
+/// `number_partial`이 거짓이면 부분 줄 조각에 줄 번호를 붙이지 않는다(다중 범위 쪽 규칙).
+fn render_segment(segment: &Segment, line_numbers: bool, max_columns: usize, number_partial: bool, column_truncated: &mut bool) -> String {
+    let numbers = line_numbers && (number_partial || !segment.is_partial());
+    if max_columns > 0 {
         let (clipped, was_truncated) = truncate_text_columns(&segment.content, max_columns);
         *column_truncated |= was_truncated;
-        return format_text_with_mode(&clipped, segment.start_line, false, numbers);
+        return format_text_with_mode(&clipped, segment.start_line, numbers);
     }
-    format_text_with_mode(&segment.content, segment.start_line, hash, numbers)
+    format_text_with_mode(&segment.content, segment.start_line, numbers)
 }
 
-fn render_window_with(window: &ReadWindow, hash_lines: bool, line_numbers: bool, max_columns: usize, number_partial: bool, column_truncated: &mut bool) -> String {
-    let mut render = |segment: &Segment| render_segment(segment, hash_lines, line_numbers, max_columns, number_partial, column_truncated);
+fn render_window_with(window: &ReadWindow, line_numbers: bool, max_columns: usize, number_partial: bool, column_truncated: &mut bool) -> String {
+    let mut render = |segment: &Segment| render_segment(segment, line_numbers, max_columns, number_partial, column_truncated);
     match window.kind {
         WindowKind::Full | WindowKind::HeadOnly => window.head.as_ref().map(&mut render).unwrap_or_default(),
         WindowKind::TailOnly => window.tail.as_ref().map(&mut render).unwrap_or_default(),
@@ -735,8 +722,8 @@ fn render_window_with(window: &ReadWindow, hash_lines: bool, line_numbers: bool,
 }
 
 /// 원본 `renderReadWindow`.
-fn render_read_window(window: &ReadWindow, hash_lines: bool, line_numbers: bool, max_columns: usize) -> String {
-    render_window_with(window, hash_lines, line_numbers, max_columns, true, &mut false)
+fn render_read_window(window: &ReadWindow, line_numbers: bool, max_columns: usize) -> String {
+    render_window_with(window, line_numbers, max_columns, true, &mut false)
 }
 
 fn kib(bytes: usize) -> usize {
@@ -780,15 +767,6 @@ fn format_directional_footer(read_path: &str, window: &ReadWindow) -> String {
         ),
         (_, head, _) => format!("[Showing first {} of {total} lines (~{} KiB); {reread}", head.as_ref().map_or(0, |h| h.lines), kib(shown_bytes)),
     }
-}
-
-/// 원본 `formatOversizedLineWarning`.
-fn format_oversized_line_warning(read_path: &str, line_number: usize, line_bytes: usize, max_bytes: usize, full_file_lines: usize) -> String {
-    format!(
-        "[Line {line_number} is {}, exceeds {} limit. Hashline output requires full lines; cannot compute hashes for a truncated preview. Re-read {read_path}:1-{full_file_lines} or {read_path}:raw for the full file]",
-        format_bytes(line_bytes),
-        format_bytes(max_bytes)
-    )
 }
 
 fn retained_part(direction: Direction, unit: &str) -> String {
@@ -888,8 +866,7 @@ fn format_summary_cap_footer(read_path: &str, max_bytes: usize, total_lines: usi
 
 /// 원본 `#renderSummary`(`read.ts:2501`): 조각을 줄 단위로 펴고, 남긴 머리줄·접힘·남긴 꼬리줄이 `… {` / `}` 모양이면 `.. ` 한 줄로 합친 뒤
 /// 바이트 상한을 넘으면 연속한 가장자리 창만 남긴다.
-fn render_summary(summary: &gjc_ast::summary::SummaryResult, direction: Direction, hash_lines: bool, line_numbers: bool, cap_bytes: usize) -> RenderedSummary {
-    let line_numbers = if hash_lines { false } else { line_numbers };
+fn render_summary(summary: &gjc_ast::summary::SummaryResult, direction: Direction, line_numbers: bool, cap_bytes: usize) -> RenderedSummary {
     let mut raw: Vec<SummaryUnit> = Vec::new();
     for segment in &summary.segments {
         if segment.kind == "elided" {
@@ -927,9 +904,7 @@ fn render_summary(summary: &gjc_ast::summary::SummaryResult, direction: Directio
             SummaryUnit::Elided { start, end } => ("...".to_string(), "...".to_string(), end - start + 1),
             SummaryUnit::Merged { start, end, head, tail } => {
                 let merged = format!("{} .. {}", js_trim_end(head), js_trim(tail));
-                let model = if hash_lines {
-                    format!("{}-{}{}{merged}", crate::hashline::format_line_hash(*start, head), crate::hashline::format_line_hash(*end, tail), crate::hashline::HL_BODY_SEP)
-                } else if line_numbers {
+                let model = if line_numbers {
                     format!("{start}-{end}|{merged}")
                 } else {
                     merged.clone()
@@ -937,9 +912,7 @@ fn render_summary(summary: &gjc_ast::summary::SummaryResult, direction: Directio
                 (model, merged, end.saturating_sub(*start).saturating_sub(1))
             }
             SummaryUnit::Line { line, text } => {
-                let model = if hash_lines {
-                    format_hash_line(*line, text)
-                } else if line_numbers {
+                let model = if line_numbers {
                     format!("{line}|{text}")
                 } else {
                     text.clone()
@@ -1051,9 +1024,8 @@ impl TextRead<'_> {
         }
         // 원본 `resolveEffectiveDirection(…, "local-summary")`: 명시 값이 없으면 `head`.
         let direction = self.explicit_direction.unwrap_or(Direction::Head);
-        let hash_lines = self.display.hash_lines;
         let cap_bytes = (settings.max_kib * 1024.0).max(0.0) as usize;
-        let rendered = render_summary(&summary, direction, hash_lines, self.display.line_numbers, cap_bytes);
+        let rendered = render_summary(&summary, direction, self.display.line_numbers, cap_bytes);
         let footer = format_summary_elision_footer(self.local_read_path, rendered.elided_spans, rendered.elided_lines);
         let cap_footer = if rendered.capped { format_summary_cap_footer(self.local_read_path, cap_bytes, summary.total_lines as usize, direction) } else { String::new() };
         let model_text = [rendered.text.as_str(), rendered.omission_notice.as_str(), footer.as_str(), cap_footer.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
@@ -1123,11 +1095,10 @@ impl TextRead<'_> {
         }
 
         // ── head 방향: 원본의 옛 수집기 그대로(`read.ts:3259-3408`) ──
-        let should_add_hash_lines = !raw_selector && self.display.hash_lines;
-        let should_add_line_numbers = !raw_selector && !should_add_hash_lines && self.display.line_numbers;
+        let should_add_line_numbers = !raw_selector && self.display.line_numbers;
         let mut collected_lines = stream.lines;
         let mut column_truncated = 0usize;
-        if !raw_selector && !should_add_hash_lines {
+        if !raw_selector {
             let (clipped, was_truncated) = truncate_text_columns(&collected_lines.join("\n"), MAX_COLUMNS);
             if was_truncated {
                 collected_lines = clipped.split('\n').map(str::to_string).collect();
@@ -1159,7 +1130,7 @@ impl TextRead<'_> {
             ..Default::default()
         };
         let spill_eligible = !is_bare_receipt && collected_count > 0;
-        let format_text = |text: &str| format_text_with_mode(text, start_line_display, should_add_hash_lines, should_add_line_numbers);
+        let format_text = |text: &str| format_text_with_mode(text, start_line_display, should_add_line_numbers);
 
         let mut details = Map::new();
         let mut shown: Option<String> = Some(selected_content.clone());
@@ -1168,17 +1139,8 @@ impl TextRead<'_> {
         if first_line_exceeds_limit {
             let first_line_bytes = stream.first_line_byte_length.unwrap_or(0);
             let snippet = stream.first_line_preview.map_or(String::new(), |p| p.text);
-            if should_add_hash_lines {
-                output_text = format!(
-                    "[Line {start_line_display} is {}, exceeds {} limit. Hashline output requires full lines; cannot compute hashes for a truncated preview.]",
-                    format_bytes(first_line_bytes),
-                    format_bytes(max_bytes_for_read)
-                );
-                shown = None;
-            } else {
-                output_text = format_text(&snippet);
-                shown = Some(snippet.clone());
-            }
+            output_text = format_text(&snippet);
+            shown = Some(snippet.clone());
             if snippet.is_empty() {
                 output_text =
                     format!("[Line {start_line_display} is {}, exceeds {} limit. Unable to display a valid UTF-8 snippet.]", format_bytes(first_line_bytes), format_bytes(max_bytes_for_read));
@@ -1235,45 +1197,23 @@ impl TextRead<'_> {
         max_bytes_for_read: usize,
     ) -> ToolResult {
         let total_file_lines = stream.total_file_lines;
-        let mut window = stream_result_window(stream, collect, start_line, collect_end_exclusive);
+        let window = stream_result_window(stream, collect, start_line, collect_end_exclusive);
         // 절단 메타는 고른 구간 기준 좌표로 적는다. 본문은 파일 줄 번호를 쓴다.
-        let mut metadata_window = window.rebased(-isize::try_from(start_line).unwrap_or(isize::MAX));
+        let metadata_window = window.rebased(-isize::try_from(start_line).unwrap_or(isize::MAX));
         let directional_partial = window.has_partial_segment();
-        let should_add_hash_lines = !raw_selector && self.display.hash_lines;
-        let should_add_line_numbers = !raw_selector && !should_add_hash_lines && self.display.line_numbers;
+        let should_add_line_numbers = !raw_selector && self.display.line_numbers;
         let max_columns = if raw_selector { 0 } else { MAX_COLUMNS };
         let mut column_truncated = 0usize;
-        if !raw_selector && !should_add_hash_lines && window.segments().iter().any(|s| truncate_text_columns(&s.content, max_columns).1) {
+        if !raw_selector && window.segments().iter().any(|s| truncate_text_columns(&s.content, max_columns).1) {
             column_truncated = max_columns;
         }
         let selected_content = window.segments().iter().map(|s| s.content.as_str()).collect::<Vec<_>>().join("\n");
-        let partial_tail = window.partial_tail().cloned();
-        let partial_tail_warning = partial_tail.is_some() && should_add_hash_lines;
-        if partial_tail_warning {
-            window.output_lines_override = Some(0);
-            window.output_bytes_override = Some(0);
-            metadata_window.output_lines_override = Some(0);
-            metadata_window.output_bytes_override = Some(0);
-        }
-        let window_result = (window.kind != WindowKind::Full).then(|| {
-            let mut result = metadata_window.to_result(&selected_content);
-            if partial_tail_warning {
-                result.output_lines = Some(0);
-                result.output_bytes = Some(0);
-                result.last_line_exceeds_limit = Some(true);
-            }
-            result
-        });
-        let raw_window = render_read_window(&window, false, false, max_columns);
-        let mut output_text = match (&partial_tail, partial_tail_warning) {
-            (Some(partial), true) => {
-                format_oversized_line_warning(self.local_read_path, partial.start_line, partial.source_line_bytes.unwrap_or(partial.bytes), max_bytes_for_read, total_file_lines)
-            }
-            _ => render_read_window(&window, should_add_hash_lines, should_add_line_numbers, max_columns),
-        };
+        let window_result = (window.kind != WindowKind::Full).then(|| metadata_window.to_result(&selected_content));
+        let raw_window = render_read_window(&window, false, max_columns);
+        let mut output_text = render_read_window(&window, should_add_line_numbers, max_columns);
         let window_end = collect_end_exclusive.unwrap_or(total_file_lines).min(total_file_lines);
         let mut body_footer: Option<String> = None;
-        if is_bare_receipt && window.kind != WindowKind::Full && !partial_tail_warning {
+        if is_bare_receipt && window.kind != WindowKind::Full {
             let footer = format_directional_footer(self.local_read_path, &metadata_window);
             if !footer.is_empty() {
                 output_text.push_str(&format!("\n\n{footer}"));
@@ -1311,8 +1251,7 @@ impl TextRead<'_> {
         if direction != Direction::Head {
             return self.multi_range_in_memory(ranges, raw_selector, direction);
         }
-        let should_add_hash_lines = !raw_selector && self.display.hash_lines;
-        let should_add_line_numbers = !raw_selector && !should_add_hash_lines && self.display.line_numbers;
+        let should_add_line_numbers = !raw_selector && self.display.line_numbers;
         let mut blocks: Vec<String> = Vec::new();
         let mut notices: Vec<String> = Vec::new();
         let mut column_truncated = 0usize;
@@ -1328,7 +1267,7 @@ impl TextRead<'_> {
                 continue;
             }
             let mut collected_lines = stream.lines;
-            if !raw_selector && !should_add_hash_lines {
+            if !raw_selector {
                 let (clipped, was_truncated) = truncate_text_columns(&collected_lines.join("\n"), MAX_COLUMNS);
                 if was_truncated {
                     collected_lines = clipped.split('\n').map(str::to_string).collect();
@@ -1336,7 +1275,7 @@ impl TextRead<'_> {
                 }
             }
             content_line_count += collected_lines.len();
-            blocks.push(format_text_with_mode(&collected_lines.join("\n"), range.start, should_add_hash_lines, should_add_line_numbers));
+            blocks.push(format_text_with_mode(&collected_lines.join("\n"), range.start, should_add_line_numbers));
         }
         let mut output_text = blocks.join("\n\n…\n\n");
         if !notices.is_empty() {
@@ -1352,8 +1291,7 @@ impl TextRead<'_> {
         let text = String::from_utf8_lossy(self.bytes);
         let all_lines: Vec<&str> = text.split('\n').collect();
         let total_lines = all_lines.len();
-        let should_add_hash_lines = !raw_selector && self.display.hash_lines;
-        let should_add_line_numbers = !raw_selector && !should_add_hash_lines && self.display.line_numbers;
+        let should_add_line_numbers = !raw_selector && self.display.line_numbers;
         let max_columns = if raw_selector { 0 } else { MAX_COLUMNS };
         let mut column_truncated = false;
         let mut parts: Vec<String> = Vec::new();
@@ -1372,14 +1310,10 @@ impl TextRead<'_> {
             let block_max_bytes = DEFAULT_MAX_BYTES.max(block_max_lines * 512);
             let window = select_read_window(&block_text, block_lines, direction, block_max_lines, block_max_bytes).rebased(isize::try_from(range.start - 1).unwrap_or(isize::MAX));
             has_partial_segment |= window.has_partial_segment();
-            let mut block_output = render_window_with(&window, should_add_hash_lines, should_add_line_numbers, max_columns, false, &mut column_truncated);
-            if let Some(partial) = window.partial_tail() {
+            let mut block_output = render_window_with(&window, should_add_line_numbers, max_columns, false, &mut column_truncated);
+            if window.partial_tail().is_some() {
                 // 원본은 안내문의 경로로 `sourcePath`(절대 경로)를 쓴다.
-                block_output = if should_add_hash_lines {
-                    format_oversized_line_warning(self.absolute_path, partial.start_line, partial.source_line_bytes.unwrap_or(partial.bytes), block_max_bytes, total_lines)
-                } else {
-                    format!("{block_output}\n\n{}", format_directional_footer(self.absolute_path, &window))
-                };
+                block_output = format!("{block_output}\n\n{}", format_directional_footer(self.absolute_path, &window));
             }
             parts.push(block_output);
         }
@@ -1469,7 +1403,7 @@ fn read_directory(abs: &Path, parsed: &ParsedSel, explicit_direction: Option<Dir
     let window = select_read_window(&source, &source_lines, direction, RECEIPT_LINES, RECEIPT_BYTES);
     let segments = window.segments();
     let shown_bytes = segments.iter().map(|s| s.bytes).sum::<usize>() + segments.len().saturating_sub(1);
-    let mut output = render_read_window(&window, false, false, 0);
+    let mut output = render_read_window(&window, false, 0);
     let abs_text = abs.to_string_lossy();
     if window.kind != WindowKind::Full || tree.truncated {
         output.push_str(&format!(
@@ -1737,9 +1671,9 @@ impl ReadTool {
         match &self.ctx {
             Some(ctx) => {
                 let d = ctx.display(crate::edit_mode::DisplayOptions::default());
-                DisplayMode { hash_lines: d.hash_lines, line_numbers: d.line_numbers, summary: ctx.settings().read_summary, immutable_numbers: ctx.display(crate::edit_mode::DisplayOptions { raw: false, immutable: true }).line_numbers, fetch_enabled: ctx.settings().fetch_enabled, auto_resize_images: ctx.settings().auto_resize_images }
+                DisplayMode { line_numbers: d.line_numbers, summary: ctx.settings().read_summary, immutable_numbers: ctx.display(crate::edit_mode::DisplayOptions { raw: false, immutable: true }).line_numbers, fetch_enabled: ctx.settings().fetch_enabled, auto_resize_images: ctx.settings().auto_resize_images }
             }
-            None => DisplayMode { hash_lines: self.hash_lines, line_numbers: self.line_numbers, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true },
+            None => DisplayMode { line_numbers: self.line_numbers, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true },
         }
     }
 }
@@ -1757,7 +1691,7 @@ impl AgentTool for ReadTool {
             DESCRIPTION,
             "- Reading a file with an explicit selector returns lines prefixed with `line+hash` anchors",
             "- Reading a file with an explicit selector returns lines prefixed with line numbers: `41|def alpha():`.",
-            crate::edit_mode::FileDisplayMode { hash_lines: display.hash_lines, line_numbers: display.line_numbers },
+            crate::edit_mode::FileDisplayMode::new(display.line_numbers),
         )
     }
 
@@ -1774,7 +1708,6 @@ impl AgentTool for ReadTool {
             };
             let cwd = ctx.cwd.clone();
             let scope = ctx.scope.clone();
-            // 원본 `resolveFileDisplayMode`: hashline이 켜지면 일반 줄 번호는 쓰지 않는다.
             let display = self.display_mode();
             let call_id = tool_call_id.to_string();
             let artifacts = ctx.artifacts_dir.clone();
@@ -1815,16 +1748,15 @@ mod tests {
         finish_result(result, "read", None, &SpillConfig::default()).details.unwrap()
     }
 
-    /// 앵커 없는 일반 출력(hashline 끔).
+    /// 일반 출력.
     fn plain() -> ReadTool {
-        ReadTool { ctx: None, line_numbers: false, hash_lines: false }
+        ReadTool { ctx: None, line_numbers: false }
     }
 
     async fn read(dir: &Path, path: &str) -> Result<String, ToolError> {
         read_with(&plain(), dir, json!({ "path": path })).await
     }
 
-    /// hashline 기본값 그대로 읽는다.
     fn agent_url(id: &str) -> String {
         format!("agent:{}{id}", "//")
     }
@@ -1842,18 +1774,18 @@ mod tests {
         let msha: String = Sha256::digest(meta.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
         let sel = json!({"outputFilename": out, "metadataFilename": format!("{out}.meta.json"), "outputSizeBytes": body.len(), "outputSha256": sha, "metadataSizeBytes": meta.len(), "metadataSha256": msha});
         std::fs::write(dir.path().join("0-A.md.selector.json"), sel.to_string()).unwrap();
-        let r = read_agent(dir.path(), Some(dir.path()), &agent_url("0-A"), None, DisplayMode { hash_lines: false, line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true }).unwrap();
+        let r = read_agent(dir.path(), Some(dir.path()), &agent_url("0-A"), None, DisplayMode { line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true }).unwrap();
         assert!(r.joined_text().contains("\"ok\": true"));
         std::fs::write(dir.path().join(out), "x").unwrap();
-        let e = read_agent(dir.path(), Some(dir.path()), &agent_url("0-A"), None, DisplayMode { hash_lines: false, line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true }).unwrap_err();
+        let e = read_agent(dir.path(), Some(dir.path()), &agent_url("0-A"), None, DisplayMode { line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true }).unwrap_err();
         assert!(e.to_string().ends_with("size mismatch"), "{e}");
-        let e = read_agent(dir.path(), Some(dir.path()), &agent_url("0-B"), None, DisplayMode { hash_lines: false, line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true }).unwrap_err();
+        let e = read_agent(dir.path(), Some(dir.path()), &agent_url("0-B"), None, DisplayMode { line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true }).unwrap_err();
         assert!(e.to_string().ends_with("not found"), "{e}");
-        let e = read_agent(dir.path(), None, &agent_url("0-A"), None, DisplayMode { hash_lines: false, line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true }).unwrap_err();
+        let e = read_agent(dir.path(), None, &agent_url("0-A"), None, DisplayMode { line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true }).unwrap_err();
         assert_eq!(e.to_string(), "No session - agent outputs unavailable");
     }
 
-    async fn read_hl(dir: &Path, args: Value) -> Result<String, ToolError> {
+    async fn read_default(dir: &Path, args: Value) -> Result<String, ToolError> {
         read_with(&ReadTool::default(), dir, args).await
     }
 
@@ -1872,7 +1804,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let text = "첫줄\n둘째줄\n셋째줄\n";
         std::fs::write(d.path().join("f.txt"), text).unwrap();
-        let display = DisplayMode { hash_lines: true, line_numbers: false, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true };
+        let display = DisplayMode { line_numbers: true, summary: ReadSummarySettings::default(), immutable_numbers: false, fetch_enabled: true, auto_resize_images: true };
         for arg in ["f.txt", "f.txt:2-3", "f.txt:raw"] {
             let disk = read_blocking(d.path(), None, arg, None, display).unwrap();
             let (path_part, sel) = split_path_and_sel(arg);
@@ -1967,7 +1899,7 @@ mod tests {
         let out = read(d.path(), "f.txt:raw:2-3,3-4,10-11,500-501").await.unwrap();
         assert_eq!(out, "line2\nline3\nline4\n\n…\n\nline10\nline11\n[Range 500-501 is beyond end of file (31 lines total); skipped]");
         // 다중 범위에는 앞뒤 문맥을 붙이지 않는다. 범위가 하나로 합쳐지면 한 범위 읽기와 같다.
-        let out = read_hl(d.path(), json!({"path": "f.txt:5-6,20-21"})).await.unwrap();
+        let out = read_default(d.path(), json!({"path": "f.txt:5-6,20-21"})).await.unwrap();
         assert_eq!(out.lines().filter(|l| !l.is_empty() && *l != "…").count(), 4, "{out}");
         let merged = read(d.path(), "f.txt:5-7,6-9").await.unwrap();
         assert_eq!(merged, read(d.path(), "f.txt:5-9").await.unwrap());
@@ -1990,7 +1922,7 @@ mod tests {
     async fn line_number_mode_prefixes_with_real_line_numbers() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("f.txt"), numbered(10)).unwrap();
-        let tool = ReadTool { ctx: None, line_numbers: true, hash_lines: false };
+        let tool = ReadTool { ctx: None, line_numbers: true };
         let out = read_with(&tool, d.path(), json!({"path": "f.txt:5-6"})).await.unwrap();
         assert!(out.starts_with("4|line4\n5|line5\n6|line6\n7|line7"), "{out}");
         let raw = read_with(&tool, d.path(), json!({"path": "f.txt:raw:5-6"})).await.unwrap();
@@ -2143,36 +2075,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hashline_bare_read_matches_original_capture() {
+    async fn default_bare_and_range_reads_have_no_hashline_prefixes() {
         let d = tempfile::tempdir().unwrap();
         parity_file(d.path());
-        let out = read_hl(d.path(), json!({"path": "data.txt"})).await.unwrap();
-        assert!(out.starts_with("252gz|line 252 한글\n253vu|line 253 한글\n254dz|line 254 한글\n"), "{out}");
-        assert!(out.contains("\n300sr|line 300 한글\n301yy|\n\n[Showing last 50 of 301 lines (lines 252-301, ~1 KiB); omitted lines 1-251; re-read data.txt:1-301 or data.txt:raw for the full file]"), "{out}");
-        assert!(out.ends_with("data.txt:raw for the full file]"), "{out}");
-    }
-
-    #[tokio::test]
-    async fn hashline_range_read_matches_original_capture() {
-        let d = tempfile::tempdir().unwrap();
-        parity_file(d.path());
-        let out = read_hl(d.path(), json!({"path": "data.txt:5-7"})).await.unwrap();
+        let out = read_default(d.path(), json!({"path": "data.txt"})).await.unwrap();
+        assert!(out.starts_with("line 252 한글\nline 253 한글\nline 254 한글\n"), "{out}");
+        assert!(out.contains("\nline 300 한글\n\n\n[Showing last 50 of 301 lines (lines 252-301, ~1 KiB); omitted lines 1-251; re-read data.txt:1-301 or data.txt:raw for the full file]"), "{out}");
+        let out = read_default(d.path(), json!({"path": "data.txt:5-7"})).await.unwrap();
         assert_eq!(
             out,
-            "4as|line 4 한글\n5fr|line 5 한글\n6bm|line 6 한글\n7fx|line 7 한글\n8he|line 8 한글\n9yw|line 9 한글\n10dh|line 10 한글\n\n[Showing lines 4-10 of 301. Use :11 to continue]"
+            "line 4 한글\nline 5 한글\nline 6 한글\nline 7 한글\nline 8 한글\nline 9 한글\nline 10 한글\n\n[Showing lines 4-10 of 301. Use :11 to continue]"
         );
-    }
-
-    #[tokio::test]
-    async fn hashline_is_off_for_raw_and_oversized_line_gets_warning() {
-        let d = tempfile::tempdir().unwrap();
-        parity_file(d.path());
-        // 원본 실측(`parity/out/tool-details/orig`의 `data.txt:raw:5-6`): 4번째 줄부터 끝까지, 앵커 없이.
         let want: String = (4..=300).map(|i| format!("line {i} 한글\n")).collect();
-        assert_eq!(read_hl(d.path(), json!({"path": "data.txt:raw:5-6"})).await.unwrap(), want);
+        assert_eq!(read_default(d.path(), json!({"path": "data.txt:raw:5-6"})).await.unwrap(), want);
         std::fs::write(d.path().join("one.txt"), "가".repeat(20_000)).unwrap();
-        let out = read_hl(d.path(), json!({"path": "one.txt"})).await.unwrap();
-        assert_eq!(out, "[Line 1 is 58.6KB, exceeds 10.0KB limit. Hashline output requires full lines; cannot compute hashes for a truncated preview. Re-read one.txt:1-1 or one.txt:raw for the full file]");
+        let out = read_default(d.path(), json!({"path": "one.txt"})).await.unwrap();
+        assert!(!out.contains("Hashline output requires full lines"), "{out}");
+        assert!(out.contains("[Showing last "), "{out}");
     }
 
     #[tokio::test]
@@ -2214,15 +2133,15 @@ mod tests {
         std::fs::write(d.path().join("f.txt"), "a\nb\n").unwrap();
         let ctx = EditModeContext::new(EditSettings { read_line_numbers: false, ..EditSettings::default() }, Some("openai/gpt-5.4".into()));
         let tool = ReadTool { ctx: Some(ctx.clone()), ..ReadTool::default() };
-        // apply_patch 모드: 앵커도 줄 번호도 없다.
+        // apply_patch 모드: 줄 번호 없음.
         let text = read_with(&tool, d.path(), json!({"path": "f.txt:1-2"})).await.unwrap();
         assert!(text.starts_with("a\nb"), "{text}");
         assert!(!tool.description().contains("`line+hash` anchors") && !tool.description().contains("line numbers: `41|"));
-        // hashline 모드(모델이 바뀐 뒤): 앵커 접두와 앵커 설명 줄.
+        // glm 모델도 이제 replace 모드: hashline 앵커 없이 일반 출력.
         ctx.set_model(Some("zai/glm-4.6".into()));
         let text = read_with(&tool, d.path(), json!({"path": "f.txt:1-2"})).await.unwrap();
-        assert!(text.starts_with(&format!("1{}|a", crate::hashline::compute_line_hash("a"))), "{text}");
-        assert!(tool.description().contains("`line+hash` anchors"));
+        assert!(text.starts_with("a\nb"), "{text}");
+        assert!(!tool.description().contains("`line+hash` anchors"));
         // readLineNumbers만 켠 replace 모드: 줄 번호 접두와 줄 번호 설명 줄.
         let ctx = EditModeContext::new(EditSettings { read_line_numbers: true, mode: Some("replace".into()), ..EditSettings::default() }, None);
         let tool = ReadTool { ctx: Some(ctx), ..ReadTool::default() };
@@ -2251,12 +2170,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 요약은_hashline_앵커를_붙이고_접힌_줄은_구간_앵커로_낸다() {
+    async fn 요약은_줄_번호_모드에서_접힌_줄을_구간_줄번호로_낸다() {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("s.ts"), SUMMARY_TS).unwrap();
-        let text = read_hl(d.path(), json!({"path": "s.ts"})).await.unwrap();
-        let first = format!("1{}-5{}|export function a(x: number): number {{ .. }}", crate::hashline::compute_line_hash("export function a(x: number): number {"), crate::hashline::compute_line_hash("}"));
-        assert!(text.starts_with(&first), "{text}");
+        let tool = ReadTool { ctx: None, line_numbers: true };
+        let text = read_with(&tool, d.path(), json!({"path": "s.ts"})).await.unwrap();
+        assert!(text.starts_with("1-5|export function a(x: number): number { .. }"), "{text}");
     }
 
     #[tokio::test]

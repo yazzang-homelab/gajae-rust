@@ -253,7 +253,7 @@ struct Rendered {
 fn finalize_output(content: &str) -> (String, bool) {
     let re = regex::Regex::new(r"\n{3,}").expect("정적 정규식");
     let cleaned = re.replace_all(content, "\n\n");
-    let cleaned = crate::hashline::js_trim(&cleaned).to_string();
+    let cleaned = crate::js_trim(&cleaned).to_string();
     let units: Vec<u16> = cleaned.encode_utf16().collect();
     if units.len() > MAX_OUTPUT_CHARS {
         (String::from_utf16_lossy(&units[..MAX_OUTPUT_CHARS]), true)
@@ -263,7 +263,7 @@ fn finalize_output(content: &str) -> (String, bool) {
 }
 
 fn looks_like_html(content: &str) -> bool {
-    let t = crate::hashline::js_trim(content).to_lowercase();
+    let t = crate::js_trim(content).to_lowercase();
     t.starts_with("<!doctype") || t.starts_with("<html") || t.starts_with("<head") || t.starts_with("<body")
 }
 
@@ -390,8 +390,8 @@ fn is_low_quality(content: &str) -> bool {
     if content.encode_utf16().count() < 1024 && ["enable javascript", "javascript required", "turn on javascript", "please enable javascript", "browser not supported"].iter().any(|t| lower.contains(t)) {
         return true;
     }
-    let lines: Vec<&str> = content.split('\n').filter(|l| !crate::hashline::js_trim(l).is_empty()).collect();
-    let short = lines.iter().filter(|l| crate::hashline::js_trim(l).encode_utf16().count() < 40).count();
+    let lines: Vec<&str> = content.split('\n').filter(|l| !crate::js_trim(l).is_empty()).collect();
+    let short = lines.iter().filter(|l| crate::js_trim(l).encode_utf16().count() < 40).count();
     lines.len() > 10 && short as f64 / lines.len() as f64 > 0.7
 }
 
@@ -439,7 +439,7 @@ async fn render_url(url_in: &str, raw: bool) -> Rendered {
         let ext = if is_pdf { ".pdf".to_string() } else { extension_hint(&final_url, page.content_disposition.as_deref()) };
         let ext = if ext.is_empty() { ext_hint.clone() } else { ext };
         match super::read_doc::convert_bytes(&page.bytes, &ext) {
-            Ok(text) if !crate::hashline::js_trim(&text).is_empty() => {
+            Ok(text) if !crate::js_trim(&text).is_empty() => {
                 notes.push(if is_pdf { "Extracted PDF with native inspector".into() } else { "Converted with markit".into() });
                 return done(&mime, if is_pdf { "pdf" } else { "markit" }, &text, notes);
             }
@@ -461,11 +461,11 @@ async fn render_url(url_in: &str, raw: bool) -> Rendered {
     }
     if is_html && !raw {
         let markdown = super::read_html_md::html_to_markdown_clean(&raw_content);
-        let usable = markdown.as_ref().filter(|m| crate::hashline::js_trim(m).encode_utf16().count() > 100 && !is_low_quality(m));
+        let usable = markdown.as_ref().filter(|m| crate::js_trim(m).encode_utf16().count() > 100 && !is_low_quality(m));
         if let Some(m) = usable {
             return done(&mime, "native", m, notes);
         }
-        if let Some(m) = markdown.as_ref().filter(|m| crate::hashline::js_trim(m).encode_utf16().count() > 100) {
+        if let Some(m) = markdown.as_ref().filter(|m| crate::js_trim(m).encode_utf16().count() > 100) {
             // 품질이 낮은 변환: 원본은 문서 링크·llms.txt 대체를 더 시도하지만 여기서는 그대로 돌려준다.
             notes.push("Page appears to require JavaScript or is mostly navigation".into());
             return done(&mime, "native", m, notes);

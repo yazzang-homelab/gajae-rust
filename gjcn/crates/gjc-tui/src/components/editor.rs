@@ -28,7 +28,7 @@ use crate::autocomplete::{
 };
 use crate::bracketed_paste::{BracketedPasteHandler, PasteResult};
 use crate::component::Component;
-use crate::key_input::{extract_printable_text, matches_key};
+use crate::key_input::{extract_printable_text, is_bare_line_feed, matches_key};
 use crate::keybindings::with_keybindings;
 use crate::kill_ring::KillRing;
 use crate::symbols::SymbolTheme;
@@ -162,19 +162,47 @@ fn regex_of(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).unwrap_or_else(|e| panic!("정규식 오류 {pattern}: {e}")))
 }
 
-/// 불러온 글을 씻는다: CRLF/CR→LF, 탭 펼침, LF 말고 C0 제어 제거, NFC.
+/// 불러온 글을 씻는다: CRLF/CR→LF, 탭 펼침, LF 말고 C0 제어 제거, NFC(순수 ASCII는 NFC 생략 #8241).
 fn sanitize_loaded_text(text: &str) -> String {
+    if text.is_ascii()
+        && !text.bytes().any(|b| b == b'\r' || b == b'\t' || (b < 0x20 && b != b'\n'))
+    {
+        return text.to_string();
+    }
     let unified = text.replace("\r\n", "\n").replace('\r', "\n");
     let tabbed = replace_tabs(&unified);
     let cleaned: String = tabbed.chars().filter(|c| !matches!(*c as u32, 0..=9 | 0x0b..=0x1f)).collect();
-    nfc(&cleaned)
+    if cleaned.is_ascii() { cleaned } else { nfc(&cleaned) }
 }
 
-/// `line`의 `col`에 `text`를 끼우고 NFC로 정규화한다. 새 열(바이트)을 함께 돌려준다.
+/// `line`의 `col`에 `text`를 끼우고 NFC로 정규화한다. 새 열(바이트)을 함께 돌려준다(순수 ASCII 빠른 경로 #8241).
 fn insert_text_nfc_at(line: &str, cursor_col: usize, text: &str) -> (String, usize) {
-    let before_with_insert = nfc(&format!("{}{text}", &line[..cursor_col]));
+    if text.is_ascii() && line.is_ascii() {
+        if cursor_col >= line.len() {
+            let mut out = String::with_capacity(line.len() + text.len());
+            out.push_str(line);
+            out.push_str(text);
+            let col = out.len();
+            return (out, col);
+        }
+        let mut out = String::with_capacity(line.len() + text.len());
+        out.push_str(&line[..cursor_col]);
+        out.push_str(text);
+        out.push_str(&line[cursor_col..]);
+        return (out, cursor_col + text.len());
+    }
+    let before = &line[..cursor_col];
+    let after = &line[cursor_col..];
+    let before_with_insert = if text.is_ascii() && before.is_ascii() {
+        format!("{before}{text}")
+    } else {
+        nfc(&format!("{before}{text}"))
+    };
     let new_col = before_with_insert.len();
-    (nfc(&format!("{before_with_insert}{}", &line[cursor_col..])), new_col)
+    if after.is_empty() || after.is_ascii() {
+        return (format!("{before_with_insert}{after}"), new_col);
+    }
+    (nfc(&format!("{before_with_insert}{after}")), new_col)
 }
 
 /// `line[start..]`에서 UTF-16 단위 `units`만큼 나아간 바이트 위치(글자 경계, 서로게이트 중간이면 앞쪽).
@@ -259,6 +287,7 @@ pub struct Editor {
     border_visible: bool,
     border_style: EditorBorderStyle,
     closed_border_box: bool,
+    layout_cache: RefCell<Option<layout::LayoutCache>>,
     events: Vec<EditorEvent>,
     clock: u64,
 }
@@ -315,6 +344,7 @@ impl Editor {
             border_visible: true,
             border_style: EditorBorderStyle::Round,
             closed_border_box: false,
+            layout_cache: RefCell::new(None),
             events: Vec::new(),
             clock: 0,
         }
@@ -524,7 +554,9 @@ impl Editor {
         self.set_cursor_col(len);
     }
 
-    pub fn invalidate(&mut self) {}
+    pub fn invalidate(&mut self) {
+        *self.layout_cache.borrow_mut() = None;
+    }
 
     fn bump_document_version(&mut self) {
         self.doc_version += 1;

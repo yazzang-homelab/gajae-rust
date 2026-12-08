@@ -11,6 +11,7 @@ pub mod highlight;
 pub mod key_input;
 pub mod keybindings;
 pub mod keys;
+pub use crate::keys::is_bare_line_feed;
 pub mod overlay;
 pub mod kill_ring;
 pub mod marked;

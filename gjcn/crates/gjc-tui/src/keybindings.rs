@@ -1,9 +1,12 @@
 //! 키 바인딩 관리자(원본 `packages/tui/src/keybindings.ts`): 동작 ID ↔ 키 ID 대응, 사용자 재정의, 충돌 감지.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-use crate::key_input::{is_kitty_protocol_active, is_windows_terminal_session, matches_key_with};
+use crate::key_input::{
+    SHIFTED_ASCII_LETTERS, canonicalize_key_id, is_kitty_protocol_active, is_windows_terminal_session,
+    matches_key_with, resolve_key_match_candidates_with,
+};
 use crate::keys;
 
 /// 정의 하나: 기본 키 목록과 설명.
@@ -52,7 +55,6 @@ pub fn tui_keybindings() -> Vec<KeybindingDefinition> {
         d("tui.input.newLine", &["shift+enter"], "Insert newline"),
         d("tui.input.submit", &["enter"], "Submit input"),
         d("tui.input.tab", &["tab"], "Tab / autocomplete"),
-        d("tui.input.copy", &["ctrl+c"], "Copy selection"),
         d("tui.select.up", &["up"], "Move selection up"),
         d("tui.select.down", &["down"], "Move selection down"),
         d("tui.select.pageUp", &["pageUp"], "Selection page up"),
@@ -104,11 +106,20 @@ pub struct KeybindingsManager {
     user_bindings: UserBindings,
     keys_by_id: Vec<(String, Vec<String>)>,
     conflicts: Vec<KeybindingConflict>,
+    bindings_by_canonical_key: HashMap<String, HashSet<String>>,
+    bindings_by_shifted_symbol: HashMap<String, HashSet<String>>,
 }
 
 impl KeybindingsManager {
     pub fn new(definitions: Vec<KeybindingDefinition>, user_bindings: UserBindings) -> Self {
-        let mut m = Self { definitions, user_bindings, keys_by_id: Vec::new(), conflicts: Vec::new() };
+        let mut m = Self {
+            definitions,
+            user_bindings,
+            keys_by_id: Vec::new(),
+            conflicts: Vec::new(),
+            bindings_by_canonical_key: HashMap::new(),
+            bindings_by_shifted_symbol: HashMap::new(),
+        };
         m.rebuild();
         m
     }
@@ -116,6 +127,8 @@ impl KeybindingsManager {
     fn rebuild(&mut self) {
         self.keys_by_id.clear();
         self.conflicts.clear();
+        self.bindings_by_canonical_key.clear();
+        self.bindings_by_shifted_symbol.clear();
         let mut user_claims: Vec<(String, Vec<String>)> = Vec::new();
         for (keybinding, keys) in &self.user_bindings {
             if !self.definitions.iter().any(|d| &d.id == keybinding) {
@@ -143,6 +156,14 @@ impl KeybindingsManager {
                 None => normalize_keys(&def.default_keys),
                 Some(k) => normalize_keys(k),
             };
+            for key in &keys {
+                if let Some(canonical) = canonicalize_key_id(key) {
+                    self.bindings_by_canonical_key.entry(canonical).or_default().insert(def.id.clone());
+                }
+                if SHIFTED_SYMBOL_KEYS.contains(&key.as_str()) {
+                    self.bindings_by_shifted_symbol.entry(key.clone()).or_default().insert(def.id.clone());
+                }
+            }
             self.keys_by_id.push((def.id.clone(), keys));
         }
     }
@@ -157,19 +178,65 @@ impl KeybindingsManager {
     }
 
     pub fn matches_with(&self, data: &str, keybinding: &str, kitty: bool, windows_terminal: bool) -> bool {
-        let keys = self.keys_of(keybinding);
-        for key in keys {
-            if matches_key_with(data, key, kitty, windows_terminal) {
+        let b = data.as_bytes();
+        if b.len() == 1 {
+            let code = b[0];
+            if (0x20..=0x7e).contains(&code) {
+                let canonical = if code == 0x20 {
+                    "space"
+                } else if code.is_ascii_uppercase() {
+                    SHIFTED_ASCII_LETTERS[(code - b'A') as usize]
+                } else {
+                    data
+                };
+                return self.bindings_by_canonical_key.get(canonical).is_some_and(|set| set.contains(keybinding));
+            }
+            if code > 0x7f {
+                return false;
+            }
+            if code == 0x08 {
+                let resolved = if windows_terminal { "ctrl+backspace" } else { "backspace" };
+                return self.bindings_by_canonical_key.get(resolved).is_some_and(|set| set.contains(keybinding));
+            }
+            let resolved = resolve_key_match_candidates_with(data, kitty, windows_terminal);
+            if resolved.primary.as_deref().is_some_and(|p| self.bindings_by_canonical_key.get(p).is_some_and(|set| set.contains(keybinding))) {
+                return true;
+            }
+            return resolved.secondary.as_deref().is_some_and(|s| self.bindings_by_canonical_key.get(s).is_some_and(|set| set.contains(keybinding)));
+        }
+        if b.is_empty() || b[0] != 0x1b {
+            return false;
+        }
+
+        let resolved = resolve_key_match_candidates_with(data, kitty, windows_terminal);
+        if resolved.use_fallback {
+            let keys = self.keys_of(keybinding);
+            for key in keys {
+                if matches_key_with(data, key, kitty, windows_terminal) {
+                    return true;
+                }
+            }
+            // shift+- 가 미국 배열에서 `_`가 되는 식의 시프트 기호 키 처리
+            let Some(parsed) = keys::parse_key(data, kitty) else { return false };
+            let Some(key_name) = parsed.strip_prefix("shift+") else { return false };
+            if !SHIFTED_SYMBOL_KEYS.contains(&key_name) {
+                return false;
+            }
+            return keys.iter().any(|k| k == key_name);
+        }
+
+        if let Some(primary) = resolved.primary.as_deref() {
+            if self.bindings_by_canonical_key.get(primary).is_some_and(|set| set.contains(keybinding)) {
+                return true;
+            }
+            if let Some(key_name) = primary.strip_prefix("shift+")
+                && SHIFTED_SYMBOL_KEYS.contains(&key_name)
+                && self.bindings_by_shifted_symbol.get(key_name).is_some_and(|set| set.contains(keybinding))
+            {
                 return true;
             }
         }
-        // shift+- 가 미국 배열에서 `_`가 되는 식의 시프트 기호 키 처리
-        let Some(parsed) = keys::parse_key(data, kitty) else { return false };
-        let Some(key_name) = parsed.strip_prefix("shift+") else { return false };
-        if !SHIFTED_SYMBOL_KEYS.contains(&key_name) {
-            return false;
-        }
-        keys.iter().any(|k| k == key_name)
+        resolved.secondary.as_deref().is_some_and(|s| self.bindings_by_canonical_key.get(s).is_some_and(|set| set.contains(keybinding)))
     }
 
     pub fn get_keys(&self, keybinding: &str) -> Vec<String> {

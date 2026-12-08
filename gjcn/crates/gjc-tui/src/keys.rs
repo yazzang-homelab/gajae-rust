@@ -424,6 +424,14 @@ pub fn matches_legacy_sequence(data: &str, key_name: &str) -> bool {
 		.is_some_and(|&id| id == key_name)
 }
 
+/// Whether `data` is a bare line feed (`"\n"`): legacy Ctrl+J, or a terminal's
+/// Shift+Enter→LF mapping. `matches_key` reports it as `"enter"` so selectors confirm
+/// on it; text entry treats it as a newline instead.
+#[inline]
+pub fn is_bare_line_feed(data: &str) -> bool {
+	data == "\n"
+}
+
 /// Match input data against a key identifier string.
 ///
 /// Returns true when the bytes represent the specified key with modifiers.
@@ -631,6 +639,9 @@ fn parse_modify_other_keys(bytes: &[u8]) -> Option<(u32, i32)> {
 }
 
 fn matches_key_inner(bytes: &[u8], key_id: &str, kitty_protocol_active: bool) -> bool {
+	if bytes.is_empty() || (bytes.len() > 1 && bytes[0] != 0x1b) || (bytes.len() == 1 && bytes[0] > 0x7f) {
+		return false;
+	}
 	let Some(ParsedKeyId { key, modifier }) = parse_key_id(key_id) else {
 		return false;
 	};

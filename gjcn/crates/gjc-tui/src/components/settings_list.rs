@@ -143,6 +143,11 @@ impl SettingsList {
         }
     }
 
+    /// Flush any queued submenu completion/close callbacks immediately.
+    pub fn flush_submenu_done(&mut self) {
+        self.drain_done();
+    }
+
     /// 하위 메뉴가 부른 `done`을 처리한다(원본 `done` 콜백 본문).
     fn drain_done(&mut self) {
         let events: Vec<(usize, DoneEvent)> = std::mem::take(&mut *self.done_events.borrow_mut());

@@ -1056,11 +1056,16 @@ impl Tui {
             }
             data = current;
         }
-        if self.handle_mouse_input(&data) {
-            return;
-        }
-        if is_device_report(&data) {
-            return;
+        if data.as_bytes().first() == Some(&0x1b) {
+            if self.handle_mouse_input(&data) {
+                return;
+            }
+            if is_cell_size_response(&data) {
+                return;
+            }
+            if is_device_report(&data) {
+                return;
+            }
         }
         if self.on_debug.is_some() && with_keybindings(|k| k.matches(&data, "tui.global.debug")) {
             if let Some(cb) = &mut self.on_debug {
@@ -1082,7 +1087,7 @@ impl Tui {
             (f.wants_key_release(), true)
         };
         if has_handler {
-            if is_key_release(&data) && !wants_release {
+            if !wants_release && is_key_release(&data) {
                 return;
             }
             let handled = focused.borrow_mut().handle_input(&data);
@@ -1093,11 +1098,25 @@ impl Tui {
     }
 }
 
+/// `^\x1b\[6;(\d+);(\d+)t$` — terminal cell-size response (CSI 6;h;w t), never user input.
+fn is_cell_size_response(data: &str) -> bool {
+    let b = data.as_bytes();
+    if b.len() < 8 || b[0] != 0x1b || b[1] != b'[' || b[2] != b'6' || b[3] != b';' || b[b.len() - 1] != b't' {
+        return false;
+    }
+    let body = &data[4..data.len() - 1];
+    let Some((h, w)) = body.split_once(';') else { return false };
+    !h.is_empty() && !w.is_empty() && h.bytes().all(|c| c.is_ascii_digit()) && w.bytes().all(|c| c.is_ascii_digit())
+}
+
 /// `^\x1b\[\?[\d;]*[cS]$` — DA1/그래픽 보고는 입력이 아니다.
 fn is_device_report(data: &str) -> bool {
-    let Some(body) = data.strip_prefix("\x1b[?") else { return false };
-    let Some(last) = body.chars().last() else { return false };
-    (last == 'c' || last == 'S') && body[..body.len() - 1].bytes().all(|b| b.is_ascii_digit() || b == b';')
+    let b = data.as_bytes();
+    if b.len() < 4 || b[0] != 0x1b || b[1] != b'[' || b[2] != b'?' {
+        return false;
+    }
+    let last = b[b.len() - 1];
+    (last == b'c' || last == b'S') && b[3..b.len() - 1].iter().all(|&c| c.is_ascii_digit() || c == b';')
 }
 
 // ---- 렌더 ----
@@ -2154,5 +2173,24 @@ impl Tui {
         self.durable_line_count = self.durable_line_count.max(new_lines.len());
         self.record_durable_lines(&f.new_lines, &f.raw_lines, first_changed.max(0) as usize, render_end.max(0) as usize);
         self.transcript_identity_replaced = false;
+    }
+}
+
+#[cfg(test)]
+mod input_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn cell_size_and_device_reports_detected_only_on_esc() {
+        assert!(is_cell_size_response("\x1b[6;16;8t"));
+        assert!(is_cell_size_response("\x1b[6;0;8t"));
+        assert!(!is_cell_size_response("\x1b[6;;8t"));
+        assert!(!is_cell_size_response("6;16;8t"));
+        assert!(!is_cell_size_response("a"));
+
+        assert!(is_device_report("\x1b[?1;2c"));
+        assert!(is_device_report("\x1b[?6;0;16;8S"));
+        assert!(!is_device_report("\x1b[A"));
+        assert!(!is_device_report("hello"));
     }
 }

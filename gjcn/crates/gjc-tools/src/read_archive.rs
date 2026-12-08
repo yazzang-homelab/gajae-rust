@@ -143,7 +143,7 @@ fn tar_text(header: &[u8], start: usize, length: usize) -> String {
 /// 원본 `tarOctal`: 8진수가 아니면 `None`(NaN).
 fn tar_octal(header: &[u8], start: usize, length: usize) -> Option<u64> {
     let text = tar_text(header, start, length);
-    let text = crate::hashline::js_trim(&text);
+    let text = crate::js_trim(&text);
     if text.is_empty() {
         return Some(0);
     }

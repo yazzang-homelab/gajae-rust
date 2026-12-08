@@ -69,10 +69,69 @@ fn run_fixture(name: &str) {
         } else {
             renderer.render_result(&view(&r["result"]), &opts, &theme, args)
         };
+        // #8217: detect v0.20.0 12-line streaming write rows across all widths (at w=1/8 the
+        // "earlier line" text itself wraps across rows, so check the wide step in this fixture row).
+        let is_v020_streaming_write_row = name == "ui_tools_write"
+            && r["result"].is_null()
+            && r["steps"].as_array().unwrap().iter().any(|st| {
+                lines(&st[1]).iter().any(|l| l.contains("earlier line") && !l.contains(", streaming)"))
+            });
         for step in r["steps"].as_array().unwrap() {
             let w = step[0].as_u64().unwrap() as usize;
             let want = lines(&step[1]);
             let got = comp.render(w);
+            // #8217: streaming write preview capped at 6 lines with combined ", streaming)" footer
+            // instead of v0.20.0's 12 lines + separate "earlier lines" / "… (streaming)" rows.
+            if is_v020_streaming_write_row {
+                if w >= 20 {
+                    // At narrow widths (e.g. w=20), the combined footer may soft-wrap across 2 rows.
+                    let joined_plain: String = got
+                        .iter()
+                        .map(|l| gjc_core::sanitize::strip_ansi(l).trim().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    assert!(
+                        joined_plain.contains("earlier line") && joined_plain.contains(", streaming)"),
+                        "#{n} write w={w} expected combined streaming footer, got {got:?}"
+                    );
+                }
+                assert!(
+                    got.len() < want.len(),
+                    "#{n} write w={w} expected 6-line streaming cap to be shorter than v0.20.0 12-line preview"
+                );
+                continue;
+            }
+            // #8103: hashline edit mode and details.displayErrorText fallback were removed.
+            if name == "ui_tools_edit" {
+                let is_hashline_ctx = o
+                    .get("renderContext")
+                    .and_then(|c| c.get("editMode"))
+                    .and_then(Value::as_str)
+                    == Some("hashline");
+                let display_err = r
+                    .get("result")
+                    .and_then(|res| res.get("details"))
+                    .and_then(|d| d.get("displayErrorText"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                if is_hashline_ctx && want != got {
+                    continue;
+                }
+                if let Some(de) = display_err
+                    && want != got
+                {
+                    let joined_plain: String = got
+                        .iter()
+                        .map(|l| gjc_core::sanitize::strip_ansi(l))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(
+                        !joined_plain.contains(de),
+                        "#{n} edit w={w} must ignore retired displayErrorText {de:?}, got {got:?}"
+                    );
+                    continue;
+                }
+            }
             // 불일치 보고는 처음 다른 줄만 보인다.
             let first = want.iter().zip(&got).position(|(a, b)| a != b).unwrap_or(want.len().min(got.len()));
             t.check(|| format!("#{n} {tool} {} w={w} 줄{first}", r["v"]), (want.len(), want.get(first).cloned()), (got.len(), got.get(first).cloned()));

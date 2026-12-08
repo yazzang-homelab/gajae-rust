@@ -9,6 +9,9 @@ use serde_json::Value;
 
 use super::{SearchError, SearchParams, SearchResponse, Source};
 
+/// 원본 `providers/codex.ts`의 `DEFAULT_MODEL_PREFERENCES` (#7862).
+pub const CODEX_DEFAULT_MODEL_PREFERENCES: [&str; 3] = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"];
+
 /// 원본 `SEARCH_API_TIMEOUT_MS`·`SEARCH_LLM_TIMEOUT_MS`·`SEARCH_HARD_TIMEOUT_MS`.
 pub const API_TIMEOUT_MS: u64 = 15_000;
 pub const LLM_TIMEOUT_MS: u64 = 120_000;
@@ -487,4 +490,166 @@ pub async fn tavily(p: &SearchParams) -> Result<SearchResponse, SearchError> {
         auth_mode: Some("api_key".into()),
         ..SearchResponse::default()
     })
+}
+
+// ---------- Keenable (#7160 / #7849) ----------
+
+pub const KEENABLE_SEARCH_URL: &str = "https://api.keenable.ai/v1/search";
+pub const KEENABLE_PUBLIC_SEARCH_URL: &str = "https://api.keenable.ai/v1/search/public";
+pub const KEENABLE_APP_TITLE: &str = "Gajae-Code";
+const KEENABLE_DEFAULT_NUM_RESULTS: usize = 10;
+const KEENABLE_MAX_NUM_RESULTS: usize = 50;
+const KEENABLE_MAX_ERROR_MESSAGE_CHARS: usize = 200;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+fn keenable_malformed<T>(detail: &str) -> Result<T, SearchError> {
+    Err(SearchError::provider("keenable", format!("Keenable API returned malformed response body ({detail})"), Some(502)))
+}
+
+fn is_unicode_format_char(c: char) -> bool {
+    let cp = u32::from(c);
+    matches!(
+        cp,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// 원본 `boundErrorMessage`: 공백·제어(`Cc`)·서식(`Cf`) 문자를 단일 공백으로 접고 200 UTF-16 코드 유닛으로 자른다.
+pub(super) fn bound_error_message(text: &str) -> String {
+    let mut collapsed = String::with_capacity(text.len());
+    let mut in_ws = true;
+    for c in text.chars() {
+        if c.is_whitespace() || c.is_control() || is_unicode_format_char(c) {
+            if !in_ws {
+                collapsed.push(' ');
+                in_ws = true;
+            }
+        } else {
+            collapsed.push(c);
+            in_ws = false;
+        }
+    }
+    if collapsed.ends_with(' ') {
+        collapsed.pop();
+    }
+    if super::utf16_len(&collapsed) <= KEENABLE_MAX_ERROR_MESSAGE_CHARS {
+        collapsed
+    } else {
+        format!("{}…", super::utf16_head(&collapsed, KEENABLE_MAX_ERROR_MESSAGE_CHARS - 1))
+    }
+}
+
+fn keenable_error_message(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
+        Value::Object(_) => ["message", "error", "detail"].iter().find_map(|k| v.get(*k).and_then(keenable_error_message)),
+        _ => None,
+    }
+}
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 에포크 밀리초 → JS `Date.prototype.toISOString()` (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+pub(super) fn iso8601_utc_from_epoch_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let millis = ms.rem_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{millis:03}Z")
+}
+
+/// 원본 `keenable.ts`의 `buildRequestBody`.
+pub(super) fn build_keenable_request_body(query: &str, num: Option<f64>, recency: Option<&str>, now_ms: i64) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert("query".into(), query.into());
+    body.insert("max_results".into(), clamp_num(num, KEENABLE_DEFAULT_NUM_RESULTS, KEENABLE_MAX_NUM_RESULTS).into());
+    if let Some(days) = recency.and_then(|r| match r {
+        "day" => Some(1i64),
+        "week" => Some(7),
+        "month" => Some(30),
+        "year" => Some(365),
+        _ => None,
+    }) {
+        body.insert("published_after".into(), iso8601_utc_from_epoch_ms(now_ms - days * DAY_MS).into());
+    }
+    Value::Object(body)
+}
+
+/// 원본 `parseSearchResponse` + `toSource` + unusable-rows 검사 (#7849).
+pub(super) fn parse_keenable_response(value: &Value, max_results: usize) -> Result<Vec<Source>, SearchError> {
+    let Some(record) = value.as_object() else {
+        return keenable_malformed("expected a JSON object");
+    };
+    let Some(results) = record.get("results").and_then(Value::as_array) else {
+        return keenable_malformed("results must be an array");
+    };
+    let mut sources = Vec::new();
+    for row in results {
+        let Some(obj) = row.as_object() else { continue };
+        let Some(url) = obj.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) else { continue };
+        let title = obj.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).unwrap_or(url).to_string();
+        let snippet = obj.get("snippet").and_then(Value::as_str).map(collapse_ws).filter(|s| !s.is_empty());
+        let published_date = obj.get("published_at").and_then(Value::as_str).map(str::to_string);
+        sources.push(Source { title, url: url.to_string(), snippet, age_seconds: date_to_age_seconds(published_date.as_deref()), published_date });
+    }
+    if !results.is_empty() && sources.is_empty() {
+        return keenable_malformed("no result has a URL");
+    }
+    sources.truncate(max_results);
+    Ok(sources)
+}
+
+pub(super) async fn keenable_at(p: &SearchParams, api_key: Option<String>, search_url: &str, public_url: &str) -> Result<SearchResponse, SearchError> {
+    let n = clamp_num(num_results(p), KEENABLE_DEFAULT_NUM_RESULTS, KEENABLE_MAX_NUM_RESULTS);
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let body = build_keenable_request_body(&p.query, num_results(p), p.recency.as_deref(), now_ms);
+    let endpoint = if api_key.is_some() { search_url } else { public_url };
+    let mut req = client().post(endpoint).header("Content-Type", "application/json").header("X-Keenable-Title", KEENABLE_APP_TITLE);
+    if let Some(key) = &api_key {
+        req = req.header("X-API-Key", key);
+    }
+    let (status, text, _) = send(p, req.body(body.to_string())).await?;
+    if !(200..300).contains(&status) {
+        if let Some(c) = classify_http_error("keenable", status, &text) {
+            return Err(c);
+        }
+        let mut message = text.trim().to_string();
+        if message.is_empty() {
+            message = reqwest::StatusCode::from_u16(status).ok().and_then(|s| s.canonical_reason()).unwrap_or_default().to_string();
+        } else if let Some(m) = serde_json::from_str::<Value>(&text).ok().as_ref().and_then(keenable_error_message) {
+            message = m;
+        }
+        return Err(SearchError::provider("keenable", format!("Keenable API error ({status}): {}", bound_error_message(&message)), Some(status)));
+    }
+    let payload: Value = serde_json::from_str(&text).map_err(|e| SearchError::plain(format!("JSON Parse error: {e}")))?;
+    let sources = parse_keenable_response(&payload, n)?;
+    Ok(SearchResponse { provider: "keenable".into(), sources, auth_mode: api_key.map(|_| "api_key".into()), ..SearchResponse::default() })
+}
+
+pub async fn keenable(p: &SearchParams) -> Result<SearchResponse, SearchError> {
+    keenable_at(p, env_key("KEENABLE_API_KEY"), KEENABLE_SEARCH_URL, KEENABLE_PUBLIC_SEARCH_URL).await
 }

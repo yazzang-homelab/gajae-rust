@@ -1272,3 +1272,256 @@ async fn after_훅은_검증_실패_막힘_도구_오류의_결과에도_불린�
     assert!(seen.iter().any(|(id, _, text)| id == "blocked" && text == "no"));
     assert_eq!(result_texts(&out).len(), 3);
 }
+
+#[tokio::test]
+async fn step_boundary_messages_delivered_before_next_llm_call_not_after_final_answer() {
+    let (mut h, _) = counting_harness(vec![
+        assistant(vec![call("c1", "count", json!({"x": "1"}))], StopReason::ToolUse),
+        assistant(vec![text("done")], StopReason::Stop),
+    ]);
+    let live = Arc::new(LiveConfig::default());
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let d = delivered.clone();
+    live.set_step_boundary_messages(Some(Arc::new(move || {
+        let n = d.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            vec![Message::user_text("bg job finished")]
+        } else {
+            vec![Message::user_text("should not be polled after final answer")]
+        }
+    })));
+    h.cfg.live = Some(live.clone());
+    let (out, _) = run(&h.cfg, Cancel::new()).await;
+    assert_eq!(out.reason, EndReason::Completed);
+    // Polled only once (after tool step), never after final answer.
+    assert_eq!(delivered.load(Ordering::SeqCst), 1);
+    let seen = h.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    // Second LLM call sees [user, assistant, toolResult, user(boundary)].
+    assert_eq!(seen[1], vec!["user", "assistant", "toolResult", "user"]);
+}
+
+#[tokio::test]
+async fn step_boundary_messages_respect_steering_admission_fence() {
+    let (mut h, _) = counting_harness(vec![
+        assistant(vec![call("c1", "count", json!({"x": "1"}))], StopReason::ToolUse),
+        assistant(vec![text("done")], StopReason::Stop),
+    ]);
+    let live = Arc::new(LiveConfig::default());
+    let polls = Arc::new(AtomicUsize::new(0));
+    let p = polls.clone();
+    live.set_steering_admission_fence(Some(Arc::new(|| true)));
+    live.set_step_boundary_messages(Some(Arc::new(move || {
+        p.fetch_add(1, Ordering::SeqCst);
+        vec![Message::user_text("fenced")]
+    })));
+    h.cfg.live = Some(live);
+    let (out, _) = run(&h.cfg, Cancel::new()).await;
+    assert_eq!(out.reason, EndReason::Completed);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+}
+
+fn irc_message(peer: &str, text: &str) -> Message {
+    Message::User(gjc_core::UserMessage {
+        content: gjc_core::UserContent::Text(text.into()),
+        synthetic: None,
+        attribution: None,
+        timestamp: 1,
+        custom: Some(Box::new(gjc_core::CustomMeta {
+            custom_type: "irc:incoming".into(),
+            display: true,
+            details: Some(json!({ "from": peer })),
+        })),
+        provider_payload: None,
+    })
+}
+
+#[tokio::test]
+async fn irc_only_steering_deferred_instead_of_interrupting_tools() {
+    let mut h = harness(vec![
+        assistant(vec![call("c1", "excl", json!({"x": "1"})), call("c2", "excl", json!({"x": "2"}))], StopReason::ToolUse),
+        assistant(vec![text("done")], StopReason::Stop),
+    ]);
+    let irc_queue = Arc::new(Mutex::new(vec![irc_message("alice", "ping")]));
+    let requeued = Arc::new(Mutex::new(Vec::<Message>::new()));
+    let q_take = irc_queue.clone();
+    // Return IRC message only during tool execution (after first poll at loop start).
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    let pc = poll_count.clone();
+    h.cfg.steering = Some(Arc::new(move || {
+        let n = pc.fetch_add(1, Ordering::SeqCst);
+        if n == 1 {
+            std::mem::take(&mut *q_take.lock().unwrap())
+        } else {
+            vec![]
+        }
+    }));
+    let live = Arc::new(LiveConfig::default());
+    let rq = requeued.clone();
+    live.set_requeue_steering(Some(Arc::new(move |msgs| {
+        rq.lock().unwrap().extend(msgs);
+    })));
+    h.cfg.live = Some(live);
+    let (out, _) = run(&h.cfg, Cancel::new()).await;
+    assert_eq!(out.reason, EndReason::Completed);
+    // Both exclusive tools finished naturally instead of being skipped!
+    assert_eq!(result_texts(&out), vec![("c1".into(), "ok:1".into(), false), ("c2".into(), "ok:2".into(), false)]);
+    assert_eq!(requeued.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn irc_steering_without_requeue_labels_skipped_tool_with_peer() {
+    let mut h = harness(vec![
+        assistant(vec![call("c1", "excl", json!({"x": "1"})), call("c2", "excl", json!({"x": "2"}))], StopReason::ToolUse),
+        assistant(vec![text("done")], StopReason::Stop),
+    ]);
+    let poll_count = Arc::new(AtomicUsize::new(0));
+    h.cfg.steering = Some(Arc::new(move || {
+        if poll_count.fetch_add(1, Ordering::SeqCst) == 1 {
+            vec![irc_message("bob", "hey")]
+        } else {
+            vec![]
+        }
+    }));
+    let (out, _) = run(&h.cfg, Cancel::new()).await;
+    assert_eq!(out.reason, EndReason::Completed);
+    assert_eq!(
+        result_texts(&out),
+        vec![
+            ("c1".into(), "ok:1".into(), false),
+            ("c2".into(), "Skipped due to queued incoming IRC message from bob.".into(), true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn venice_deepseek_malformed_tool_call_retries_once_with_required_tool_choice() {
+    let seen_choices = Arc::new(Mutex::new(Vec::<Option<gjc_core::ToolChoice>>::new()));
+    let sc = seen_choices.clone();
+    let attempt_num = Arc::new(AtomicUsize::new(0));
+    let an = attempt_num.clone();
+    let mut m = model();
+    m.provider = "venice".into();
+    m.id = "deepseek-v3".into();
+
+    let mut bad = AssistantMessage::empty("openai-completions", "venice", "deepseek-v3");
+    bad.stop_reason = StopReason::Error;
+    bad.error_code = Some("venice_deepseek_malformed_tool_call".into());
+    bad.error_message = Some("malformed DSML".into());
+    let mut good = AssistantMessage::empty("openai-completions", "venice", "deepseek-v3");
+    good.content = vec![text("recovered")];
+    good.stop_reason = StopReason::Stop;
+    good.usage = Usage { input: 1, output: 1, total_tokens: 2, ..Default::default() };
+
+    let mut h = harness(vec![]);
+    h.cfg.model = m;
+    h.cfg.stream_fn = Arc::new(move |_m, _ctx, opts, _c| {
+        sc.lock().unwrap().push(opts.tool_choice);
+        let n = an.fetch_add(1, Ordering::SeqCst);
+        let partial = Arc::new(AssistantMessage::empty("openai-completions", "venice", "deepseek-v3"));
+        if n == 0 {
+            let msg = bad.clone();
+            Box::pin(futures::stream::iter(vec![
+                AssistantMessageEvent::Start { partial: partial.clone() },
+                AssistantMessageEvent::TextDelta { content_index: 0, delta: "leaked".into(), partial },
+                AssistantMessageEvent::Error { reason: ErrorReason::Error, error: msg },
+            ]))
+        } else {
+            let msg = good.clone();
+            Box::pin(futures::stream::iter(vec![
+                AssistantMessageEvent::Start { partial },
+                AssistantMessageEvent::Done { reason: DoneReason::Stop, message: msg },
+            ]))
+        }
+    });
+    let (out, _) = run(&h.cfg, Cancel::new()).await;
+    assert_eq!(out.reason, EndReason::Completed);
+    assert_eq!(attempt_num.load(Ordering::SeqCst), 2);
+    assert_eq!(*seen_choices.lock().unwrap(), vec![None, Some(gjc_core::ToolChoice::Required)]);
+    // Rejected Venice DeepSeek attempt was discarded from context/new_messages.
+    assert_eq!(out.new_messages.len(), 2);
+}
+
+#[tokio::test]
+async fn canonical_event_processor_acknowledges_and_aborts_on_error() {
+    let (mut h, ran) = counting_harness(vec![
+        assistant(vec![call("c1", "count", json!({"x": "1"}))], StopReason::ToolUse),
+        assistant(vec![text("done")], StopReason::Stop),
+    ]);
+    let live = Arc::new(LiveConfig::default());
+    let acked = Arc::new(AtomicUsize::new(0));
+    let a = acked.clone();
+    live.set_canonical_event_processor(Some(Arc::new(move |ev| {
+        let a = a.clone();
+        let is_assistant_end = matches!(ev, AgentEvent::MessageEnd { message: Message::Assistant(_) });
+        Box::pin(async move {
+            a.fetch_add(1, Ordering::SeqCst);
+            if is_assistant_end {
+                Err("session held".into())
+            } else {
+                Ok(())
+            }
+        })
+    })));
+    h.cfg.live = Some(live.clone());
+    let (out, _) = run(&h.cfg, Cancel::new()).await;
+    assert_eq!(out.reason, EndReason::Cancelled);
+    // Tool call must NOT execute when canonical admission failed on assistant message_end.
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert!(acked.load(Ordering::SeqCst) >= 3);
+    // History revision bumped for committed prompt + assistant message.
+    assert!(live.history_revision() >= 2);
+}
+
+#[tokio::test]
+async fn queue_signals_separate_arrival_and_queue_change_waiters() {
+    let signals = Arc::new(AgentQueueSignals::new());
+    let cancel = Cancel::new();
+
+    let s1 = signals.clone();
+    let c1 = cancel.clone();
+    let follow_up_wait = tokio::spawn(async move { s1.wait_for_follow_up_arrival(&c1).await });
+
+    let s2 = signals.clone();
+    let c2 = cancel.clone();
+    let change_wait = tokio::spawn(async move { s2.wait_for_queue_change(&c2).await });
+
+    tokio::task::yield_now().await;
+    // Queue change does NOT wake follow-up arrival waiter.
+    signals.notify_queue_change();
+    tokio::time::timeout(Duration::from_secs(1), change_wait).await.unwrap().unwrap();
+    assert!(!follow_up_wait.is_finished());
+
+    // Follow-up arrival wakes follow-up waiter immediately.
+    signals.notify_follow_up_arrival();
+    tokio::time::timeout(Duration::from_secs(1), follow_up_wait).await.unwrap().unwrap();
+}
+
+#[test]
+fn json_byte_charging_and_otel_provider_mapping_and_api_key_resolution() {
+    for sample in ["hello", "line1\nline2", "quote\"and\\slash", "한글 UTF-8 🚀", "\u{0000}\u{0007}\u{000b}\t\r\n"] {
+        let encoded = serde_json::to_string(sample).unwrap();
+        assert_eq!(json_string_encoded_bytes(sample), encoded.len(), "mismatch for {sample:?}");
+    }
+    let obj = json!({"a": [1, true, false, null, "한글\n\"x\""], "b": {"k": "\u{0001}"}});
+    let exact = serde_json::to_string(&obj).unwrap().len();
+    assert_eq!(json_value_bytes_within(&obj, exact), Some(exact));
+    assert_eq!(json_value_bytes_within(&obj, exact - 1), None);
+
+    // #8197: removed google-antigravity and google-gemini-cli pass through unchanged instead of gcp.gemini
+    assert_eq!(map_provider_name_to_otel(Some("google")), Some("gcp.gemini"));
+    assert_eq!(map_provider_name_to_otel(Some("google-vertex")), Some("gcp.vertex_ai"));
+    assert_eq!(map_provider_name_to_otel(Some("amazon-bedrock")), Some("aws.bedrock"));
+    assert_eq!(map_provider_name_to_otel(Some("openai-codex")), Some("openai"));
+    assert_eq!(map_provider_name_to_otel(Some("xai")), Some("x_ai"));
+    assert_eq!(map_provider_name_to_otel(Some("google-antigravity")), Some("google-antigravity"));
+    assert_eq!(map_provider_name_to_otel(Some("google-gemini-cli")), Some("google-gemini-cli"));
+
+    // #8100: ApiKeyResolution
+    let bare = ApiKeyResolution::Bare("sk-1".into());
+    assert_eq!(bare.api_key(), "sk-1");
+    assert_eq!(bare.credential_id(), None);
+    let resolved = ApiKeyResolution::Resolved(ResolvedApiKey { api_key: "sk-2".into(), credential_id: Some(42) });
+    assert_eq!(resolved.api_key(), "sk-2");
+    assert_eq!(resolved.credential_id(), Some(42));
+}

@@ -1,7 +1,7 @@
 //! edit 모드 해석기와 파일 표시 모드. 원본 `utils/edit-mode.ts`·`utils/file-display-mode.ts`를 그대로 옮겼다.
 //!
 //! 우선순위(원본 `resolveEditModeDetails`): `GJC_EDIT_VARIANT`/`PI_EDIT_VARIANT` 환경 변수(무효 값은 오류) →
-//! 맞는 `edit.modelVariants` 규칙(무효 값은 오류) → `auto`가 아닌 `edit.mode` 설정 → 모델 계열 → `hashline`.
+//! 맞는 `edit.modelVariants` 규칙(무효 값은 오류) → `auto`가 아닌 `edit.mode` 설정 → 모델 계열 → `replace`.
 //! 모델 카탈로그 추천(`getCatalogEditMode`)은 원본도 연결하지 않은 확장 지점이라 없다.
 //!
 //! [`EditModeContext`]는 edit·read·search·write 도구가 같이 쥐는 공유 상태다. 모델이 바뀌면 [`EditModeContext::set_model`]만
@@ -15,17 +15,16 @@ use serde_json::Value;
 /// 실행할 수 있는 edit 모드(원본 `EditMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditMode {
+    /// 기본 편집 모드(원본 `DEFAULT_EDIT_MODE`).
+    #[default]
     Replace,
     Patch,
-    /// 줄 번호+해시 앵커 패치(원본 `DEFAULT_EDIT_MODE`).
-    #[default]
-    Hashline,
     Vim,
     ApplyPatch,
 }
 
 /// 원본 `EDIT_MODES` 순서(`Object.keys(EDIT_MODE_IDS)`): 오류 문구에 이 차례로 나온다.
-pub const EDIT_MODES: [EditMode; 5] = [EditMode::ApplyPatch, EditMode::Hashline, EditMode::Patch, EditMode::Replace, EditMode::Vim];
+pub const EDIT_MODES: [EditMode; 4] = [EditMode::ApplyPatch, EditMode::Patch, EditMode::Replace, EditMode::Vim];
 
 impl EditMode {
     /// 설정·환경 변수에 쓰는 이름.
@@ -33,7 +32,6 @@ impl EditMode {
         match self {
             EditMode::Replace => "replace",
             EditMode::Patch => "patch",
-            EditMode::Hashline => "hashline",
             EditMode::Vim => "vim",
             EditMode::ApplyPatch => "apply_patch",
         }
@@ -64,8 +62,7 @@ impl ModelEditFamily {
     pub fn builtin_mode(self) -> Option<EditMode> {
         match self {
             ModelEditFamily::Gpt | ModelEditFamily::Codex => Some(EditMode::ApplyPatch),
-            ModelEditFamily::Claude | ModelEditFamily::Deepseek | ModelEditFamily::Qwen => Some(EditMode::Replace),
-            ModelEditFamily::Minimax | ModelEditFamily::Glm | ModelEditFamily::Kimi => Some(EditMode::Hashline),
+            ModelEditFamily::Claude | ModelEditFamily::Deepseek | ModelEditFamily::Qwen | ModelEditFamily::Minimax | ModelEditFamily::Glm | ModelEditFamily::Kimi => Some(EditMode::Replace),
             ModelEditFamily::Unknown => None,
         }
     }
@@ -90,7 +87,7 @@ static KIMI: LazyLock<Regex> = LazyLock::new(|| family_regex(r"^(?:kimi|moonshot
 /// 원본 `detectModelEditFamily`: 공급자 접두를 무시하고 마지막 경로 조각만 본다.
 pub fn detect_model_edit_family(model_id: Option<&str>) -> ModelEditFamily {
     let Some(model_id) = model_id.filter(|m| !m.is_empty()) else { return ModelEditFamily::Unknown };
-    let normalized = crate::hashline::js_trim(model_id).to_lowercase();
+    let normalized = crate::js_trim(model_id).to_lowercase();
     let model = normalized.split('/').rfind(|s| !s.is_empty()).unwrap_or(&normalized);
     let table: [(&LazyLock<Regex>, ModelEditFamily); 8] = [
         (&CODEX, ModelEditFamily::Codex),
@@ -135,8 +132,6 @@ pub struct EditSettings {
     pub mode: Option<String>,
     /// `edit.modelVariants`: (패턴, 값) 순서 그대로. 값은 JS `String(value)`로 이미 바꾼 것이다.
     pub model_variants: Vec<(String, String)>,
-    /// `readHashLines`가 명시적으로 `false`인가.
-    pub read_hash_lines_off: bool,
     /// `readLineNumbers`(기본 false).
     pub read_line_numbers: bool,
     /// `edit.fuzzyMatch`(기본 true).
@@ -174,7 +169,7 @@ impl Default for ReadSummarySettings {
 
 impl Default for EditSettings {
     fn default() -> Self {
-        Self { mode: None, model_variants: Vec::new(), read_hash_lines_off: false, read_line_numbers: false, fuzzy_match: true, fuzzy_threshold: crate::fuzzy::DEFAULT_FUZZY_THRESHOLD, read_summary: ReadSummarySettings::default(), fetch_enabled: true, auto_resize_images: true }
+        Self { mode: None, model_variants: Vec::new(), read_line_numbers: false, fuzzy_match: true, fuzzy_threshold: crate::fuzzy::DEFAULT_FUZZY_THRESHOLD, read_summary: ReadSummarySettings::default(), fetch_enabled: true, auto_resize_images: true }
     }
 }
 
@@ -190,14 +185,13 @@ fn js_string(v: &Value) -> String {
 }
 
 impl EditSettings {
-    /// 병합된 설정 객체(`edit.*`, `readHashLines`, `readLineNumbers`)에서 읽는다. `get`은 점 경로 조회다.
+    /// 병합된 설정 객체(`edit.*`, `readLineNumbers`)에서 읽는다. `get`은 점 경로 조회다.
     pub fn from_lookup<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> Self {
         let mut s = Self { mode: get("edit.mode").and_then(Value::as_str).map(str::to_string), ..Self::default() };
         // 원본 `#editModelVariants`: 평범한 객체만 받는다.
         if let Some(Value::Object(map)) = get("edit.modelVariants") {
             s.model_variants = map.iter().map(|(k, v)| (k.clone(), js_string(v))).collect();
         }
-        s.read_hash_lines_off = get("readHashLines").and_then(Value::as_bool) == Some(false);
         s.read_line_numbers = get("readLineNumbers").and_then(Value::as_bool) == Some(true);
         if let Some(b) = get("edit.fuzzyMatch").and_then(Value::as_bool) {
             s.fuzzy_match = b;
@@ -239,7 +233,7 @@ impl EditSettings {
 
 /// 원본 `resolveForcedEnvEditMode`: 환경 변수 강제. 비었거나 `auto`면 `None`, 무효 값은 오류.
 pub fn resolve_forced_env_edit_mode() -> Result<Option<EditMode>, String> {
-    let raw = ["GJC_EDIT_VARIANT", "PI_EDIT_VARIANT"].iter().find_map(|k| std::env::var(k).ok().map(|v| crate::hashline::js_trim(&v).to_string()).filter(|v| !v.is_empty()));
+    let raw = ["GJC_EDIT_VARIANT", "PI_EDIT_VARIANT"].iter().find_map(|k| std::env::var(k).ok().map(|v| crate::js_trim(&v).to_string()).filter(|v| !v.is_empty()));
     match raw {
         None => Ok(None),
         Some(raw) if raw == "auto" => Ok(None),
@@ -269,14 +263,21 @@ pub fn resolve_edit_mode_details(settings: &EditSettings, model_id: Option<&str>
     if let Some(mode) = family.builtin_mode() {
         return Ok(ResolvedEditMode { mode, source: EditModeSource::BuiltinFamily, model_id: model, family: Some(family), matched_rule: None });
     }
-    Ok(ResolvedEditMode { mode: EditMode::Hashline, source: EditModeSource::Fallback, model_id: model, family: Some(family), matched_rule: None })
+    Ok(ResolvedEditMode { mode: EditMode::Replace, source: EditModeSource::Fallback, model_id: model, family: Some(family), matched_rule: None })
 }
 
 /// 원본 `FileDisplayMode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileDisplayMode {
     pub line_numbers: bool,
+    /// Wave 1 compat shim for `gjc-cli/src/runtime.rs` (#8103: always `false`; drop in Wave 2).
     pub hash_lines: bool,
+}
+
+impl FileDisplayMode {
+    pub const fn new(line_numbers: bool) -> Self {
+        Self { line_numbers, hash_lines: false }
+    }
 }
 
 /// 원본 `resolveFileDisplayMode`의 호출 옵션.
@@ -288,15 +289,12 @@ pub struct DisplayOptions {
     pub immutable: bool,
 }
 
-/// 읽기·검색 도구 설명의 표시 모드별 변형 캐시(hashline 원문 하나에서 한 줄만 바꾼다).
+/// 읽기·검색 도구 설명의 표시 모드별 변형 캐시.
 pub(crate) type DescriptionCache = [OnceLock<String>; 2];
 
-/// 원본 `read.md`·`search.md`는 표시 모드에 따라 앵커 설명 줄 하나만 다르다: hashline이면 `base` 그대로,
-/// 줄 번호만이면 그 줄을 `numbers_bullet`로 바꾸고, 둘 다 아니면 그 줄을 뺀다. `anchor_marker`는 그 줄의 머리글이다.
+/// 원본 `read.md`·`search.md`는 표시 모드에 따라 줄 번호 설명 줄만 다르다:
+/// 줄 번호가 켜져 있으면 `anchor_marker` 줄을 `numbers_bullet`로 바꾸고, 꺼져 있으면 그 줄을 뺀다.
 pub(crate) fn display_description(cache: &'static DescriptionCache, base: &'static str, anchor_marker: &str, numbers_bullet: &str, display: FileDisplayMode) -> &'static str {
-    if display.hash_lines {
-        return base;
-    }
     let index = usize::from(!display.line_numbers);
     cache[index].get_or_init(|| {
         let mut out: Vec<&str> = Vec::new();
@@ -370,17 +368,15 @@ impl EditModeContext {
         self.resolve_details().map(|d| d.mode)
     }
 
-    /// 설명·스키마 조회처럼 오류를 낼 수 없는 자리: 실패하면 기본 hashline.
+    /// 설명·스키마 조회처럼 오류를 낼 수 없는 자리: 실패하면 기본 replace.
     pub fn mode_or_default(&self) -> EditMode {
         self.resolve().unwrap_or_default()
     }
 
     /// 원본 `resolveFileDisplayMode`.
     pub fn display(&self, options: DisplayOptions) -> FileDisplayMode {
-        let mode = self.mode_or_default();
         let inner = self.inner();
-        let hash_lines = !options.raw && !options.immutable && inner.has_edit_tool && mode == EditMode::Hashline && !inner.settings.read_hash_lines_off;
-        FileDisplayMode { hash_lines, line_numbers: !options.raw && (hash_lines || inner.settings.read_line_numbers) }
+        FileDisplayMode::new(!options.raw && inner.settings.read_line_numbers)
     }
 }
 
@@ -453,10 +449,14 @@ mod tests {
         assert_eq!(resolve_edit_mode_details(&none, Some("gpt-5.4")).unwrap().mode, EditMode::ApplyPatch);
         assert_eq!(resolve_edit_mode_details(&none, Some("claude-3")).unwrap().mode, EditMode::Replace);
         let r = resolve_edit_mode_details(&none, Some("mystery")).unwrap();
-        assert_eq!((r.mode, r.source), (EditMode::Hashline, EditModeSource::Fallback));
-        assert_eq!(resolve_edit_mode_details(&none, None).unwrap().mode, EditMode::Hashline);
-        // `auto`와 무효 설정값은 계열로 넘어간다.
+        assert_eq!((r.mode, r.source), (EditMode::Replace, EditModeSource::Fallback));
+        assert_eq!(resolve_edit_mode_details(&none, None).unwrap().mode, EditMode::Replace);
+        assert_eq!(resolve_edit_mode_details(&none, Some("MiniMax-M2")).unwrap().mode, EditMode::Replace);
+        assert_eq!(resolve_edit_mode_details(&none, Some("glm-4.6")).unwrap().mode, EditMode::Replace);
+        assert_eq!(resolve_edit_mode_details(&none, Some("kimi-k2")).unwrap().mode, EditMode::Replace);
+        // `auto`와 무효 설정값(`hashline` 포함)은 계열로 넘어간다.
         assert_eq!(resolve_edit_mode_details(&settings(json!({"edit": {"mode": "auto"}})), Some("gpt-5")).unwrap().source, EditModeSource::BuiltinFamily);
+        assert_eq!(resolve_edit_mode_details(&settings(json!({"edit": {"mode": "hashline"}})), Some("gpt-5")).unwrap().mode, EditMode::ApplyPatch);
         assert_eq!(resolve_edit_mode_details(&settings(json!({"edit": {"mode": "bogus"}})), Some("gpt-5")).unwrap().mode, EditMode::ApplyPatch);
         // 환경 변수가 전부를 이긴다. PI_는 GJC_ 다음이다.
         unsafe { std::env::set_var("PI_EDIT_VARIANT", "patch") };
@@ -476,11 +476,18 @@ mod tests {
         clear_env();
         unsafe { std::env::set_var("GJC_EDIT_VARIANT", "bogus") };
         assert_eq!(resolve_edit_mode_details(&EditSettings::default(), None).unwrap_err(), "Invalid GJC_EDIT_VARIANT: bogus");
+        unsafe { std::env::set_var("GJC_EDIT_VARIANT", "hashline") };
+        assert_eq!(resolve_edit_mode_details(&EditSettings::default(), None).unwrap_err(), "Invalid GJC_EDIT_VARIANT: hashline");
         clear_env();
         let s = settings(json!({"edit": {"modelVariants": {"claude": "bogus"}}}));
         assert_eq!(
             resolve_edit_mode_details(&s, Some("claude-sonnet-4")).unwrap_err(),
-            "Invalid edit.modelVariants value \"bogus\" for pattern \"claude\" (expected one of: apply_patch, hashline, patch, replace, vim)"
+            "Invalid edit.modelVariants value \"bogus\" for pattern \"claude\" (expected one of: apply_patch, patch, replace, vim)"
+        );
+        let hs = settings(json!({"edit": {"modelVariants": {"claude": "hashline"}}}));
+        assert_eq!(
+            resolve_edit_mode_details(&hs, Some("claude-sonnet-4")).unwrap_err(),
+            "Invalid edit.modelVariants value \"hashline\" for pattern \"claude\" (expected one of: apply_patch, patch, replace, vim)"
         );
         // 맞지 않는 모델에는 영향이 없고, 위험한 패턴은 건너뛴다.
         assert!(resolve_edit_mode_details(&s, Some("gpt-5")).is_ok());
@@ -493,17 +500,15 @@ mod tests {
         let _g = lock();
         clear_env();
         let ctx = EditModeContext::new(EditSettings::default(), Some("glm-4.6".into()));
-        assert_eq!(ctx.display(DisplayOptions::default()), FileDisplayMode { line_numbers: true, hash_lines: true });
-        assert_eq!(ctx.display(DisplayOptions { raw: true, immutable: false }), FileDisplayMode { line_numbers: false, hash_lines: false });
-        assert!(!ctx.display(DisplayOptions { raw: false, immutable: true }).hash_lines);
+        assert_eq!(ctx.display(DisplayOptions::default()), FileDisplayMode::new(false));
+        assert_eq!(ctx.display(DisplayOptions { raw: true, immutable: false }), FileDisplayMode::new(false));
         ctx.set_model(Some("claude-sonnet-4".into()));
-        assert_eq!(ctx.display(DisplayOptions::default()), FileDisplayMode { line_numbers: false, hash_lines: false });
+        assert_eq!(ctx.display(DisplayOptions::default()), FileDisplayMode::new(false));
         let ln = EditModeContext::new(settings(json!({"readLineNumbers": true})), Some("claude-sonnet-4".into()));
-        assert_eq!(ln.display(DisplayOptions::default()), FileDisplayMode { line_numbers: true, hash_lines: false });
+        assert_eq!(ln.display(DisplayOptions::default()), FileDisplayMode::new(true));
+        assert_eq!(ln.display(DisplayOptions { raw: true, immutable: false }), FileDisplayMode::new(false));
+        assert_eq!(ln.display(DisplayOptions { raw: false, immutable: true }), FileDisplayMode::new(true));
         let off = EditModeContext::new(settings(json!({"readHashLines": false})), Some("glm-4.6".into()));
-        assert_eq!(off.display(DisplayOptions::default()), FileDisplayMode { line_numbers: false, hash_lines: false });
-        ctx.set_model(Some("glm-4.6".into()));
-        ctx.set_has_edit_tool(false);
-        assert!(!ctx.display(DisplayOptions::default()).hash_lines);
+        assert_eq!(off.display(DisplayOptions::default()), FileDisplayMode::new(false));
     }
 }

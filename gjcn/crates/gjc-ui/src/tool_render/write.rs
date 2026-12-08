@@ -18,8 +18,10 @@ use crate::theme::Theme;
 use crate::theme_keys::ThemeColor;
 use crate::theme_tui::highlight_code;
 
+// Streaming and final previews share one row budget: a streaming preview taller
+// than the collapsed result shrinks the transcript when the call completes, which
+// the live frontier pads with blank rows (`#8217`).
 const WRITE_PREVIEW_LINES: usize = 6;
-const WRITE_STREAMING_PREVIEW_LINES: usize = 12;
 
 fn count_lines(text: &str) -> usize {
     if text.is_empty() { 0 } else { text.split('\n').count() }
@@ -48,18 +50,21 @@ fn format_streaming_content(content: &str, language: Option<&str>, theme: &Theme
     let display = display_write_content(content);
     let lines: Vec<&str> = display.split('\n').collect();
     let total = lines.len();
-    let start = total.saturating_sub(WRITE_STREAMING_PREVIEW_LINES);
+    let start = total.saturating_sub(WRITE_PREVIEW_LINES);
+    let hidden = start;
     let highlighted = highlight_code(&lines[start..].join("\n"), language);
     let width = total.to_string().len();
     let mut text = String::from("\n\n");
-    if start > 0 {
-        text.push_str(&format!("{}\n", theme.fg(ThemeColor::Dim, &format!("… ({start} earlier line{})", if start == 1 { "" } else { "s" }))));
-    }
     for (i, line) in highlighted.iter().enumerate() {
         let gutter = theme.fg(ThemeColor::Dim, &format!("{}│", pad_start(start + i + 1, width)));
         text.push_str(&format!(" {gutter}{}\n", replace_tabs(line)));
     }
-    text.push_str(&theme.fg(ThemeColor::Dim, "… (streaming)"));
+    let earlier = if hidden > 0 {
+        format!("{hidden} earlier line{}, ", if hidden == 1 { "" } else { "s" })
+    } else {
+        String::new()
+    };
+    text.push_str(&theme.fg(ThemeColor::Dim, &format!("… ({earlier}streaming)")));
     text
 }
 

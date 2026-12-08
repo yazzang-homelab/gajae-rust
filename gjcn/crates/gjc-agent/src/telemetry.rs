@@ -248,5 +248,22 @@ pub struct RunTelemetry {
     pub coverage: Value,
 }
 
+/// Map a provider identifier to its OpenTelemetry `gen_ai.system` label
+/// (upstream `packages/agent/src/telemetry.ts::mapProviderNameToOtel`, updated in #8197
+/// to drop removed `google-antigravity` and `google-gemini-cli` providers).
+pub fn map_provider_name_to_otel(provider: Option<&str>) -> Option<&str> {
+    match provider {
+        None => None,
+        Some("") => Some(""),
+        Some("amazon-bedrock") => Some("aws.bedrock"),
+        Some("google") => Some("gcp.gemini"),
+        Some("google-vertex") => Some("gcp.vertex_ai"),
+        Some("mistral") => Some("mistral_ai"),
+        Some("openai-codex") => Some("openai"),
+        Some("xai") => Some("x_ai"),
+        Some(other) => Some(other),
+    }
+}
+
 /// 실행이 끝날 때 집계를 내려놓는 자리. 루프가 `agent_end`를 내보내기 전에 채우고, 그 이벤트를 받는 쪽이 비운다.
 pub type RunTelemetrySlot = std::sync::Arc<std::sync::Mutex<Option<RunTelemetry>>>;

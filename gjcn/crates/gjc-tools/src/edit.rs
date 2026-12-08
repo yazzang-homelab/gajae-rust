@@ -1,6 +1,5 @@
 //! edit 도구. 모드는 원본 `edit.mode` 해석(`crate::edit_mode`)이 정한다. 설명·스키마·와이어 이름은 호출 시점의 모드를 따른다.
-//! - `hashline`(기본, 원본 `DEFAULT_EDIT_MODE`): `{_i?, input, path?}`. 패치 언어 구현은 `crate::hashline`.
-//! - `replace`: `{path, edits:[{old_text,new_text,all?}]}`.
+//! - `replace`(기본, 원본 `DEFAULT_EDIT_MODE`): `{path, edits:[{old_text,new_text,all?}]}`.
 //! - `patch`: `{path, edits:[{op?,rename?,diff?}]}`, `apply_patch`: `{input}`. 실행은 `crate::edit_patch`.
 //! - `vim`: 해석은 되지만 실행은 미구현이다.
 //!
@@ -24,11 +23,9 @@ use crate::write::atomic_write;
 use crate::{join_err, req_str};
 
 const REPLACE_DESCRIPTION: &str = include_str!("../prompts/edit.md");
-const HASHLINE_DESCRIPTION: &str = include_str!("../prompts/edit_hashline.md");
 const PATCH_DESCRIPTION: &str = include_str!("../prompts/edit_patch.md");
 const APPLY_PATCH_DESCRIPTION: &str = include_str!("../prompts/edit_apply_patch.md");
 const APPLY_PATCH_GRAMMAR: &str = include_str!("../prompts/apply_patch.lark");
-const HASHLINE_GRAMMAR: &str = include_str!("../prompts/hashline.lark");
 /// 원본 `MAX_EDIT_FILE_BYTES`.
 const MAX_EDIT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const DIFF_CONTEXT_LINES: usize = 4;
@@ -58,7 +55,7 @@ impl Default for EditTool {
 
 /// JS `Number.parseFloat`: 앞 공백을 걷고 가장 긴 십진 접두를 읽는다(없으면 `None`).
 fn js_parse_float(raw: &str) -> Option<f64> {
-    let t = crate::hashline::js_trim_start(raw);
+    let t = crate::js_trim_start(raw);
     let bytes = t.as_bytes();
     let mut end = 0;
     let mut best = None;
@@ -543,7 +540,7 @@ fn parse_patch_matcher_entry(entry: &Value) -> Option<(Option<&str>, Option<&str
     Some((op, text("rename")?, text("diff")?))
 }
 
-fn matcher_entries_for(mode: EditMode, args: &Value, cwd: &std::path::Path) -> Option<Vec<MatcherEntry>> {
+fn matcher_entries_for(mode: EditMode, args: &Value, _cwd: &std::path::Path) -> Option<Vec<MatcherEntry>> {
     let record = args.as_object()?;
     let mut entries: Vec<MatcherEntry> = Vec::new();
     match mode {
@@ -569,28 +566,6 @@ fn matcher_entries_for(mode: EditMode, args: &Value, cwd: &std::path::Path) -> O
                 }
                 let digest = if op == Some("create") { Some(crate::patch::diff_parse::normalize_create_content(diff)) } else { added_patch_digest(diff) };
                 add_matcher_digest(&mut entries, rename.unwrap_or(path), digest);
-            }
-        }
-        EditMode::Hashline => {
-            let input = record.get("input")?.as_str()?;
-            let path = match record.get("path") {
-                None => None,
-                Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return None,
-            };
-            for section in crate::hashline::input::split_hashline_inputs(input, Some(cwd), path).ok()? {
-                // 아직 스트리밍 중인 구역(앵커 없는 끝 연산 등)은 파싱되지 않아 아무것도 더하지 않는다. 앞선 완결 구역의 항목은 남는다.
-                let Ok(edits) = crate::hashline::parser::parse_hashline(&section.diff) else { continue };
-                let inserted: Vec<String> = edits
-                    .into_iter()
-                    .filter_map(|edit| match edit {
-                        crate::hashline::HashlineEdit::Insert { text, .. } => Some(text),
-                        crate::hashline::HashlineEdit::Delete { .. } => None,
-                    })
-                    .collect();
-                if !inserted.is_empty() {
-                    add_matcher_digest(&mut entries, &section.path, Some(inserted.join("\n")));
-                }
             }
         }
         EditMode::ApplyPatch => {
@@ -627,9 +602,8 @@ impl AgentTool for EditTool {
 
     fn description(&self) -> &str {
         match self.mode() {
-            // vim은 실행 미구현이라 설명은 기본 모드(hashline)를 쓴다.
-            EditMode::Hashline | EditMode::Vim => HASHLINE_DESCRIPTION,
-            EditMode::Replace => REPLACE_DESCRIPTION.trim_end(),
+            // vim은 실행 미구현이라 설명은 기본 모드(replace)를 쓴다.
+            EditMode::Replace | EditMode::Vim => REPLACE_DESCRIPTION.trim_end(),
             EditMode::Patch => PATCH_DESCRIPTION.trim_end(),
             EditMode::ApplyPatch => APPLY_PATCH_DESCRIPTION.trim_end(),
         }
@@ -637,10 +611,7 @@ impl AgentTool for EditTool {
 
     fn parameters(&self) -> Value {
         match self.mode() {
-            EditMode::Hashline | EditMode::Vim => {
-                json!({"type": "object", "properties": {"_i": {"type": "string"}, "input": {"type": "string"}, "path": {"type": "string"}}, "required": ["input"], "additionalProperties": true})
-            }
-            EditMode::Replace => replace_schema(),
+            EditMode::Replace | EditMode::Vim => replace_schema(),
             EditMode::Patch => patch_schema(),
             EditMode::ApplyPatch => apply_patch_schema(),
         }
@@ -651,11 +622,10 @@ impl AgentTool for EditTool {
         (self.mode() == EditMode::ApplyPatch).then_some("apply_patch")
     }
 
-    /// 원본 `customFormat`: apply_patch·hashline 모드의 lark 문법.
+    /// 원본 `customFormat`: apply_patch 모드의 lark 문법.
     fn custom_format(&self) -> Option<Value> {
         match self.mode() {
             EditMode::ApplyPatch => Some(grammar(APPLY_PATCH_GRAMMAR)),
-            EditMode::Hashline => Some(grammar(HASHLINE_GRAMMAR)),
             _ => None,
         }
     }
@@ -682,11 +652,6 @@ impl AgentTool for EditTool {
             let scope = ctx.scope.clone();
             let (fuzzy, threshold) = (self.fuzzy, self.fuzzy_threshold);
             match mode {
-                EditMode::Hashline => {
-                    let input = req_str(&args, "input")?.to_string();
-                    let path = args.get("path").and_then(Value::as_str).map(str::to_string);
-                    tokio::task::spawn_blocking(move || crate::hashline::exec::execute_hashline(&cwd, scope.as_deref(), &input, path.as_deref())).await.map_err(join_err)?
-                }
                 EditMode::Replace => {
                     let path = req_str(&args, "path")?.to_string();
                     let edits = parse_edits(&args)?;
@@ -701,7 +666,7 @@ impl AgentTool for EditTool {
                     let entries = parse_patch_entries(&args)?;
                     tokio::task::spawn_blocking(move || execute_patch_entries(&PatchEnv { cwd: &cwd, scope: scope.as_deref(), fuzzy, threshold }, &path, &entries)).await.map_err(join_err)?
                 }
-                EditMode::Vim => Err(ToolError::new("edit mode \"vim\" is not implemented in gjcn; set edit.mode to hashline, replace, patch, or apply_patch.")),
+                EditMode::Vim => Err(ToolError::new("edit mode \"vim\" is not implemented in gjcn; set edit.mode to replace, patch, or apply_patch.")),
             }
         })
     }
@@ -827,26 +792,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hashline_is_the_default_mode_with_original_schema() {
+    async fn replace_is_the_default_mode_with_original_schema() {
         let t = EditTool::default();
-        assert_eq!(t.mode(), EditMode::Hashline);
-        assert_eq!(t.parameters(), json!({"type": "object", "properties": {"_i": {"type": "string"}, "input": {"type": "string"}, "path": {"type": "string"}}, "required": ["input"], "additionalProperties": true}));
-        assert!(t.description().starts_with("Your patch language is a compact, line-anchored edit format."));
+        assert_eq!(t.mode(), EditMode::Replace);
+        assert_eq!(t.parameters(), replace_schema());
+        assert_eq!(t.custom_format(), None);
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "f.txt", "a\nb\n");
-        let anchor = format!("2{}", crate::hashline::compute_line_hash("b"));
-        let r = t.execute("t", json!({"_i": "x", "input": format!("§f.txt\n≔{anchor}\nB")}), ToolContext::new(d.path())).await.unwrap();
+        let r = t.execute("t", json!({"_i": "x", "path": "f.txt", "edits": [{"old_text": "b", "new_text": "B"}]}), ToolContext::new(d.path())).await.unwrap();
         assert!(!r.is_error);
         assert_eq!(read(d.path(), "f.txt"), "a\nB\n");
         let e = t.execute("t", json!({}), ToolContext::new(d.path())).await.unwrap_err();
-        assert_eq!(e.0, "Missing required parameter: input");
+        assert_eq!(e.0, "Missing required parameter: path");
         assert_eq!(edit_tool(EditMode::Replace).mode(), EditMode::Replace);
     }
 
     #[test]
     fn 모드마다_설명_스키마_와이어_이름이_다르다() {
         let mut seen = std::collections::HashSet::new();
-        for (mode, wire, grammar) in [(EditMode::Hashline, None, true), (EditMode::Replace, None, false), (EditMode::Patch, None, false), (EditMode::ApplyPatch, Some("apply_patch"), true)] {
+        for (mode, wire, grammar) in [(EditMode::Replace, None, false), (EditMode::Patch, None, false), (EditMode::ApplyPatch, Some("apply_patch"), true)] {
             let t = edit_tool(mode);
             assert_eq!(t.custom_wire_name(), wire, "{mode:?}");
             assert_eq!(t.custom_format().is_some(), grammar, "{mode:?}");
@@ -872,7 +836,7 @@ mod tests {
         assert_eq!(t.mode(), EditMode::ApplyPatch);
         assert_eq!(t.custom_wire_name(), Some("apply_patch"));
         ctx.set_model(Some("zai/glm-4.6".into()));
-        assert_eq!(t.mode(), EditMode::Hashline);
+        assert_eq!(t.mode(), EditMode::Replace);
     }
 
     #[tokio::test]
@@ -935,22 +899,6 @@ mod tests {
         // 엄격 객체: 모르는 키·잘못된 op는 전체가 없음.
         assert_eq!(entries(EditMode::Patch, json!({"path": "a.ts", "edits": [{"diff": "+x", "extra": 1}]})), None);
         assert_eq!(entries(EditMode::Patch, json!({"path": "a.ts", "edits": [{"op": "merge", "diff": "+x"}]})), None);
-    }
-
-    #[test]
-    fn hashline_모드는_삽입_본문만_구역별로_뽑는다() {
-        let a = crate::hashline::compute_line_hash("a");
-        let input = format!("§src/a.ts\n»1{a}\nconsole.log(1)\nlet x = 2\n");
-        assert_eq!(entries(EditMode::Hashline, json!({"input": input})), Some(vec![pair("src/a.ts", "console.log(1)\nlet x = 2")]));
-        // 머리가 없으면 `path`가 대신하고, 머리도 `path`도 없으면(오류) 없음이다.
-        let bare = format!("»1{a}\nfoo()\n");
-        assert_eq!(entries(EditMode::Hashline, json!({"input": bare, "path": "b.ts"})), Some(vec![pair("b.ts", "foo()")]));
-        assert_eq!(entries(EditMode::Hashline, json!({"input": "nothing here"})), None);
-        assert_eq!(entries(EditMode::Hashline, json!({"input": 5})), None);
-        assert_eq!(entries(EditMode::Hashline, json!({"input": bare, "path": 5})), None);
-        // 아직 스트리밍 중인 구역은 건너뛰고 앞의 완결 구역은 남는다.
-        let partial = format!("§a.ts\n»1{a}\nok()\n§b.ts\n»\n");
-        assert_eq!(entries(EditMode::Hashline, json!({"input": partial})), Some(vec![pair("a.ts", "ok()")]));
     }
 
     #[test]

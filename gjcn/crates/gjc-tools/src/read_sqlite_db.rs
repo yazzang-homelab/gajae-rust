@@ -310,13 +310,13 @@ impl Db {
 /// 원본 `resolveOrderClause`.
 fn resolve_order(order: Option<&str>, columns: &[String]) -> Result<String, ToolError> {
     let Some(order) = order else { return Ok(String::new()) };
-    let trimmed = crate::hashline::js_trim(order);
+    let trimmed = crate::js_trim(order);
     if trimmed.is_empty() {
         return Ok(String::new());
     }
     let (column, direction) = match trimmed.rfind(':') {
         None => (trimmed, "asc".to_string()),
-        Some(i) => (&trimmed[..i], crate::hashline::js_trim(&trimmed[i + 1..]).to_lowercase()),
+        Some(i) => (&trimmed[..i], crate::js_trim(&trimmed[i + 1..]).to_lowercase()),
     };
     if !columns.iter().any(|c| c == column) {
         return Err(ToolError::new(format!("SQLite order column '{column}' not found in table schema")));

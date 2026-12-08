@@ -8,12 +8,41 @@
 const ESC: char = '\x1b';
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
+/// Paste-mode recovery bounds: a lost/corrupted end marker (ssh/tmux truncation)
+/// must not hang input forever or grow memory unboundedly.
+const PASTE_INACTIVITY_TIMEOUT_MS: u64 = 1000;
+const PASTE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Raw-paste classification holds CR/LF-bearing, ESC-free input briefly so
+/// adjacent stdin reads from one unmarked paste can be considered together.
+/// Fixed from the first break-bearing read (not an inactivity debounce).
+const RAW_PASTE_CLASSIFICATION_TIMEOUT_MS: u64 = 10;
 const SGR_QUARANTINE_MAX_BYTES: usize = 256;
 const SGR_QUARANTINE_TIMEOUT_MS: u64 = 100;
 const PROBE_FRAGMENT_HOLD_MAX_MS: u64 = 500;
 const PROBE_FRAGMENT_MAX_BYTES: usize = 256;
 const PROBE_ESCAPE_HOLD_MAX_MS: u64 = 150;
 const PROBE_REPLY_WINDOW_MS: u64 = 2500;
+
+/// Options for [`StdinBuffer::with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StdinBufferOptions {
+    /// Incomplete escape-sequence flush timeout (default: 10ms).
+    pub timeout_ms: u64,
+    /// Paste-mode inactivity watchdog (default: 1000ms).
+    pub paste_timeout_ms: u64,
+    /// Paste-mode UTF-8 byte cap (default: 64 MiB).
+    pub paste_byte_limit: usize,
+}
+
+impl Default for StdinBufferOptions {
+    fn default() -> Self {
+        Self {
+            timeout_ms: 10,
+            paste_timeout_ms: PASTE_INACTIVITY_TIMEOUT_MS,
+            paste_byte_limit: PASTE_MAX_BYTES,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StdinEvent {
@@ -34,7 +63,10 @@ fn utf16_len(s: &str) -> usize {
 
 /// 터미널 탐침 응답으로만 끝날 수 있는 미완 시퀀스(종결자 없는 OSC, 마지막 바이트 없는 비공개 CSI)인가.
 fn is_incomplete_probe_reply_prefix(buffer: &str) -> bool {
-    if utf16_len(buffer) > PROBE_FRAGMENT_MAX_BYTES {
+    if buffer.as_bytes().first() != Some(&0x1b) {
+        return false;
+    }
+    if buffer.len() > PROBE_FRAGMENT_MAX_BYTES && utf16_len(buffer) > PROBE_FRAGMENT_MAX_BYTES {
         return false;
     }
     if let Some(rest) = buffer.strip_prefix("\x1b]") {
@@ -42,17 +74,58 @@ fn is_incomplete_probe_reply_prefix(buffer: &str) -> bool {
     }
     if let Some(rest) = buffer.strip_prefix("\x1b[") {
         let rest = rest.strip_prefix('?').unwrap_or(rest);
-        return rest.chars().all(|c| c.is_ascii_digit() || c == ';');
+        return rest.bytes().all(|b| b.is_ascii_digit() || b == b';');
+    }
+    false
+}
+
+/// Whether `text` has two completed logical line breaks (three line segments).
+///
+/// A single Enter may be batched with surrounding keystrokes in one stdin read,
+/// so one break is ambiguous and must stay on the key path. CRLF counts as one
+/// logical break. Content after the second break completes the third segment;
+/// until then the classification window keeps buffering.
+fn is_raw_multiline_burst(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut breaks = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let code = bytes[i];
+        if code == b'\r' {
+            breaks += 1;
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if code == b'\n' {
+            breaks += 1;
+            i += 1;
+            continue;
+        }
+        if breaks >= 2 {
+            return true;
+        }
+        i += 1;
     }
     false
 }
 
 /// 완결된 SGR 마우스 보고(`\x1b[<숫자;숫자;숫자[Mm]`)인가.
 pub fn is_sgr_mouse_sequence(seq: &str) -> bool {
-    let Some(rest) = seq.strip_prefix("\x1b[<") else { return false };
-    let Some(body) = rest.strip_suffix(['M', 'm']) else { return false };
-    let parts: Vec<&str> = body.split(';').collect();
-    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    let b = seq.as_bytes();
+    if b.len() < 9 || b[0] != 0x1b || b[1] != b'[' || b[2] != b'<' {
+        return false;
+    }
+    let last = b[b.len() - 1];
+    if last != b'M' && last != b'm' {
+        return false;
+    }
+    let body = &seq[3..seq.len() - 1];
+    let mut parts = body.split(';');
+    let ok = |p: Option<&str>| p.is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()));
+    ok(parts.next()) && ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
 }
 
 fn is_sgr_mouse_prefix(seq: &str) -> bool {
@@ -153,7 +226,11 @@ fn is_complete_csi(data: &str) -> Completeness {
 
 /// `\x1b[숫자(:숫자*)?(:숫자+)?u` 꼴의 수식어 없는 kitty 출력 글자 코드포인트.
 fn parse_unmodified_kitty_printable_codepoint(seq: &str) -> Option<u32> {
-    let rest = seq.strip_prefix("\x1b[")?.strip_suffix('u')?;
+    let bytes = seq.as_bytes();
+    if bytes.len() < 4 || bytes[0] != 0x1b || bytes[1] != b'[' || bytes[bytes.len() - 1] != b'u' {
+        return None;
+    }
+    let rest = &seq[2..seq.len() - 1];
     let b = rest.as_bytes();
     let mut i = 0;
     while i < b.len() && b[i].is_ascii_digit() {
@@ -200,8 +277,9 @@ fn continues_as_string_terminator(remaining: &[char], index: usize) -> bool {
 }
 
 fn split_resolved_escape_run(buffer: &str) -> Vec<String> {
-    if buffer.chars().count() >= 2 && buffer.chars().all(|c| c == ESC) {
-        buffer.chars().map(String::from).collect()
+    let bytes = buffer.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == 0x1b && bytes.iter().all(|&b| b == 0x1b) {
+        vec![ESC.to_string(); bytes.len()]
     } else {
         vec![buffer.to_string()]
     }
@@ -214,6 +292,18 @@ struct Extracted {
 }
 
 fn extract_complete_sequences(buffer: &str, known_escape_run_length: usize) -> Extracted {
+    // Fast path for a single non-ESC ASCII keystroke (common typing case, #8241).
+    let bytes = buffer.as_bytes();
+    if bytes.len() == 1 && bytes[0] != 0x1b {
+        return Extracted { sequences: vec![buffer.to_string()], remainder: String::new(), escape_run_remainder: 0 };
+    }
+    if known_escape_run_length == 0 && !bytes.contains(&0x1b) {
+        return Extracted {
+            sequences: buffer.chars().map(String::from).collect(),
+            remainder: String::new(),
+            escape_run_remainder: 0,
+        };
+    }
     let chars: Vec<char> = buffer.chars().collect();
     let mut sequences: Vec<String> = Vec::new();
     let mut pos = 0usize;
@@ -343,6 +433,8 @@ enum TimerKind {
     Flush,
     SgrEnd,
     LeadMeta,
+    PasteWatchdog,
+    RawPaste,
 }
 
 struct Timer {
@@ -357,8 +449,14 @@ pub struct StdinBuffer {
     buffered_escape_run_length: usize,
     timeout: Option<u64>,
     timeout_ms: u64,
+    paste_timeout_ms: u64,
+    paste_byte_limit: usize,
     paste_mode: bool,
     paste_buffer: String,
+    paste_bytes: usize,
+    paste_watchdog: Option<u64>,
+    raw_paste_candidate: String,
+    raw_paste_timer: Option<u64>,
     pending_kitty_printable_codepoint: Option<u32>,
     decoder: Utf8Decoder,
     decoder_has_pending_utf8: bool,
@@ -379,13 +477,23 @@ pub struct StdinBuffer {
 impl StdinBuffer {
     /// `timeout_ms`: 시퀀스 완성을 기다리는 최대 시간(원본 기본 10ms).
     pub fn new(timeout_ms: u64) -> Self {
+        Self::with_options(StdinBufferOptions { timeout_ms, ..StdinBufferOptions::default() })
+    }
+
+    pub fn with_options(options: StdinBufferOptions) -> Self {
         Self {
             buffer: String::new(),
             buffered_escape_run_length: 0,
             timeout: None,
-            timeout_ms,
+            timeout_ms: options.timeout_ms,
+            paste_timeout_ms: options.paste_timeout_ms,
+            paste_byte_limit: options.paste_byte_limit,
             paste_mode: false,
             paste_buffer: String::new(),
+            paste_bytes: 0,
+            paste_watchdog: None,
+            raw_paste_candidate: String::new(),
+            raw_paste_timer: None,
             pending_kitty_printable_codepoint: None,
             decoder: Utf8Decoder::default(),
             decoder_has_pending_utf8: false,
@@ -402,6 +510,11 @@ impl StdinBuffer {
             next_timer_id: 1,
             out: Vec::new(),
         }
+    }
+
+    /// Whether a bracketed paste has started and its end marker has not arrived yet.
+    pub fn pasting(&self) -> bool {
+        self.paste_mode
     }
 
     fn set_timer(&mut self, ms: u64, kind: TimerKind) -> u64 {
@@ -444,6 +557,18 @@ impl StdinBuffer {
                         self.emit_data_sequence(seq);
                     }
                 }
+                TimerKind::PasteWatchdog => {
+                    if self.paste_watchdog == Some(timer.id) {
+                        self.paste_watchdog = None;
+                        self.abort_paste();
+                    }
+                }
+                TimerKind::RawPaste => {
+                    if self.raw_paste_timer == Some(timer.id) {
+                        self.raw_paste_timer = None;
+                        self.flush_raw_paste_candidate();
+                    }
+                }
             }
         }
         self.now = self.now.max(now);
@@ -473,7 +598,12 @@ impl StdinBuffer {
     }
 
     pub fn get_buffer(&self) -> &str {
-        &self.buffer
+        // A raw candidate only exists while `self.buffer` is empty.
+        if !self.raw_paste_candidate.is_empty() {
+            &self.raw_paste_candidate
+        } else {
+            &self.buffer
+        }
     }
 
     /// 입력을 먹이고 완성된 이벤트를 돌려준다.
@@ -530,7 +660,7 @@ impl StdinBuffer {
             }
         }
 
-        if s.is_empty() && self.buffer.is_empty() {
+        if s.is_empty() && self.buffer.is_empty() && self.raw_paste_candidate.is_empty() {
             if !decoded_from_buffer {
                 self.emit_data_sequence(String::new());
             }
@@ -544,15 +674,42 @@ impl StdinBuffer {
             }
         }
 
-        self.buffer.push_str(&s);
-
         if self.paste_mode {
-            let moved = std::mem::take(&mut self.buffer);
-            self.paste_buffer.push_str(&moved);
-            self.buffered_escape_run_length = 0;
-            self.finish_paste_if_ended();
+            self.consume_paste_chunk(&s);
             return;
         }
+
+        if !self.raw_paste_candidate.is_empty() {
+            if s.contains(ESC) {
+                // Escape-bearing input cannot belong to an unmarked raw paste.
+                // Replay the ambiguous prefix as keys before parsing the escape.
+                self.flush_raw_paste_candidate();
+            } else {
+                self.raw_paste_candidate.push_str(&s);
+                if is_raw_multiline_burst(&self.raw_paste_candidate) {
+                    self.classify_raw_paste_candidate();
+                }
+                return;
+            }
+        }
+
+        if self.buffer.is_empty()
+            && !s.contains(ESC)
+            && (s.contains('\r') || s.contains('\n'))
+        {
+            // Hold the first break-bearing read briefly. A split raw paste can
+            // then accumulate enough logical lines to classify; an ordinary
+            // Enter is replayed unchanged when the fixed window expires.
+            self.raw_paste_candidate = s;
+            if is_raw_multiline_burst(&self.raw_paste_candidate) {
+                self.classify_raw_paste_candidate();
+            } else {
+                self.arm_raw_paste_timer();
+            }
+            return;
+        }
+
+        self.buffer.push_str(&s);
 
         let paste_scan_from = self.buffered_escape_run_length.saturating_sub(BRACKETED_PASTE_START.len());
         let found = if paste_scan_from <= self.buffer.len() {
@@ -574,12 +731,13 @@ impl StdinBuffer {
                 }
             }
             self.pending_kitty_printable_codepoint = None;
-            let after = self.buffer[start + BRACKETED_PASTE_START.len()..].to_string();
-            self.paste_mode = true;
-            self.paste_buffer = after;
+            let first_chunk = self.buffer[start + BRACKETED_PASTE_START.len()..].to_string();
             self.buffer.clear();
             self.buffered_escape_run_length = 0;
-            self.finish_paste_if_ended();
+            self.paste_mode = true;
+            self.paste_buffer.clear();
+            self.paste_bytes = 0;
+            self.consume_paste_chunk(&first_chunk);
             return;
         }
 
@@ -600,17 +758,105 @@ impl StdinBuffer {
         }
     }
 
-    fn finish_paste_if_ended(&mut self) {
-        let Some(end) = self.paste_buffer.find(BRACKETED_PASTE_END) else { return };
-        let pasted = self.paste_buffer[..end].to_string();
-        let remaining = self.paste_buffer[end + BRACKETED_PASTE_END.len()..].to_string();
+    /// Accumulate pasted text until the end marker. The marker search resumes
+    /// just before the new chunk so one that straddles reads is still found
+    /// without rescanning the whole paste.
+    fn consume_paste_chunk(&mut self, chunk: &str) {
+        let mut search_from = self.paste_buffer.len().saturating_sub(BRACKETED_PASTE_END.len() - 1);
+        while search_from > 0 && !self.paste_buffer.is_char_boundary(search_from) {
+            search_from -= 1;
+        }
+        self.paste_buffer.push_str(chunk);
+        if let Some(rel) = self.paste_buffer[search_from..].find(BRACKETED_PASTE_END) {
+            let end_index = search_from + rel;
+            self.finish_paste(end_index, end_index + BRACKETED_PASTE_END.len());
+            return;
+        }
+        self.paste_bytes += chunk.len();
+        if self.paste_bytes > self.paste_byte_limit {
+            self.abort_paste();
+            return;
+        }
+        self.arm_paste_watchdog();
+    }
+
+    /// Deliver the paste ending at `content_end`; input from `remaining_start` on
+    /// was read after it and takes the normal route.
+    fn finish_paste(&mut self, content_end: usize, remaining_start: usize) {
+        let content = self.paste_buffer[..content_end].to_string();
+        let remaining = self.paste_buffer[remaining_start..].to_string();
+        self.clear_paste_watchdog();
         self.paste_mode = false;
         self.paste_buffer.clear();
+        self.paste_bytes = 0;
         self.pending_kitty_printable_codepoint = None;
-        self.out.push(StdinEvent::Paste(pasted));
+        self.out.push(StdinEvent::Paste(content));
         if !remaining.is_empty() {
             self.process_inner(Input::Str(&remaining));
         }
+    }
+
+    /// Re-arm the paste-mode inactivity watchdog after pasted text arrives.
+    fn arm_paste_watchdog(&mut self) {
+        self.clear_paste_watchdog();
+        let id = self.set_timer(self.paste_timeout_ms, TimerKind::PasteWatchdog);
+        self.paste_watchdog = Some(id);
+    }
+
+    fn clear_paste_watchdog(&mut self) {
+        if let Some(id) = self.paste_watchdog.take() {
+            self.timers.retain(|t| t.id != id);
+        }
+    }
+
+    /// Recover from a paste whose end marker never arrived (dropped or corrupted
+    /// in transit, or past the byte cap): exit paste mode and deliver the
+    /// accumulated bytes as a paste.
+    fn abort_paste(&mut self) {
+        let len = self.paste_buffer.len();
+        self.finish_paste(len, len);
+    }
+
+    /// Start one fixed window from the first break-bearing raw read.
+    fn arm_raw_paste_timer(&mut self) {
+        if self.raw_paste_timer.is_some() {
+            return;
+        }
+        let id = self.set_timer(RAW_PASTE_CLASSIFICATION_TIMEOUT_MS, TimerKind::RawPaste);
+        self.raw_paste_timer = Some(id);
+    }
+
+    fn take_raw_paste_candidate(&mut self) -> String {
+        if let Some(id) = self.raw_paste_timer.take() {
+            self.timers.retain(|t| t.id != id);
+        }
+        std::mem::take(&mut self.raw_paste_candidate)
+    }
+
+    /// Deliver a classified raw multiline burst as one paste.
+    fn classify_raw_paste_candidate(&mut self) {
+        let content = self.take_raw_paste_candidate();
+        self.pending_kitty_printable_codepoint = None;
+        self.out.push(StdinEvent::Paste(content));
+    }
+
+    /// Replay an ambiguous raw candidate as the original per-key data events.
+    fn flush_raw_paste_candidate(&mut self) {
+        for seq in self.take_raw_paste_sequences() {
+            self.emit_data_sequence(seq);
+        }
+    }
+
+    fn take_raw_paste_sequences(&mut self) -> Vec<String> {
+        let content = self.take_raw_paste_candidate();
+        if content.is_empty() {
+            return Vec::new();
+        }
+        let mut result = extract_complete_sequences(&content, 0);
+        if !result.remainder.is_empty() {
+            result.sequences.push(result.remainder);
+        }
+        result.sequences
     }
 
     fn begin_sgr_quarantine(&mut self) {
@@ -747,8 +993,12 @@ impl StdinBuffer {
         }
         self.probe_hold_started_at = None;
         let pending_meta = self.consume_pending_single_utf8_lead_as_meta();
+        // A raw candidate only exists while `self.buffer` is empty.
+        let raw_sequences = self.take_raw_paste_sequences();
         if self.buffer.is_empty() {
-            return pending_meta.into_iter().collect();
+            let mut out: Vec<String> = pending_meta.into_iter().collect();
+            out.extend(raw_sequences);
+            return out;
         }
         if is_sgr_mouse_prefix(&self.buffer) {
             self.buffer.clear();
@@ -769,8 +1019,11 @@ impl StdinBuffer {
         self.clear_timeout();
         self.buffer.clear();
         self.buffered_escape_run_length = 0;
+        self.clear_paste_watchdog();
+        self.take_raw_paste_candidate();
         self.paste_mode = false;
         self.paste_buffer.clear();
+        self.paste_bytes = 0;
         self.pending_kitty_printable_codepoint = None;
         self.sgr_quarantine = false;
         self.sgr_quarantine_bytes = 0;

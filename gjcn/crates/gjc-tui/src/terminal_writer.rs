@@ -11,6 +11,11 @@ use std::time::{Duration, Instant};
 
 const MAX_TTY_WRITE_CHUNK_BYTES: usize = 16 * 1024;
 
+/// Re-assert UTF-8 console code pages before rendering a frame on Windows (`#7760`).
+/// A no-op on Unix, where terminals operate directly on UTF-8 PTY byte streams.
+#[inline]
+pub fn restore_console_code_pages_for_render() {}
+
 struct Inner {
     back: Mutex<Vec<u8>>,
     pending: AtomicUsize,

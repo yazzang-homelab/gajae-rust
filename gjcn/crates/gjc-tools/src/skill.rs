@@ -29,8 +29,8 @@ use gjc_core::{AgentTool, ToolContext, ToolError, ToolResult};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use crate::hashline::exec::wrap_untrusted_content;
-use crate::hashline::js_trim;
+use crate::js_trim;
+use crate::prompt_text::wrap_untrusted_content;
 pub use discovery::SkillPolicy;
 use discovery::{DiscoverOptions, LoadedSkill, SourceScope};
 

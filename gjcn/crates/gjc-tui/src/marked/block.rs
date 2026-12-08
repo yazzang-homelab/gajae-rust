@@ -694,6 +694,9 @@ impl Lexer {
     }
 
     fn t_lheading(&mut self, src: &str) -> Option<Token> {
+        if !has_setext_underline_before_paragraph_stop(src) {
+            return None;
+        }
         let cap = rules().lheading.exec(src)?;
         let text = js_trim(gs(&cap, 1)).to_string();
         let mut t = Token::new(Ty::Heading, rtrim(g0(&cap), '\n'));
@@ -722,6 +725,28 @@ impl Lexer {
     }
 }
 
+/// Skip the setext-heading rule for paragraphs with no underline line (`#7776`).
+///
+/// Mirrors `SETEXT_FIRST_STOP_REGEX` from upstream `packages/tui/src/components/markdown.ts`:
+/// finds whichever comes first after a newline — a setext underline (`=+` or `-+`) or a
+/// GFM `lheading` paragraph stop. Returns `true` only when the underline comes first.
+pub(crate) fn has_setext_underline_before_paragraph_stop(src: &str) -> bool {
+    if !src.contains('\n') {
+        return false;
+    }
+    static SETEXT_FIRST_STOP: OnceLock<regex::Regex> = OnceLock::new();
+    let re = SETEXT_FIRST_STOP.get_or_init(|| {
+        regex::Regex::new(
+            r"\n(?: {0,3}(?:=+|-+) *(?:\n|\z)|(\s*?\n| {4}| {0,3}(?:\t|#|>|`{3,}|~{3,}|(?:[*+-]|\d{1,9}[.)]) |<[^\n>]+>\n|\|?(?:[:\- ]*\|)+[:\- ]*\n)))",
+        )
+        .expect("SETEXT_FIRST_STOP regex")
+    });
+    match re.captures(src) {
+        Some(caps) => caps.get(1).is_none(),
+        None => false,
+    }
+}
+
 fn is_blank_line(s: &str) -> bool {
     s.chars().all(|c| c == ' ' || c == '\t')
 }
@@ -739,5 +764,67 @@ fn remove_task(s: &str) -> String {
     match rules().list_replace_task.exec(s) {
         Some(c) => s[g0(&c).len()..].to_string(),
         None => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod setext_guard_tests {
+    use super::*;
+
+    #[test]
+    fn setext_guard_matches_unguarded_lheading_across_edge_cases() {
+        let lines = [
+            "Title",
+            "two words",
+            "",
+            " ",
+            "===",
+            "---",
+            "   --- ",
+            "    ---",
+            "--- x",
+            "=",
+            "- item",
+            "- ",
+            "-",
+            "1. item",
+            "* * *",
+            "***",
+            "> quote",
+            "# atx",
+            "#tag",
+            "```",
+            "~~~",
+            "| a | b |",
+            "|---|---|",
+            "<div>",
+            "<!-- note -->",
+        ];
+        // Verify guard never produces a false negative vs unguarded rules().lheading on any 1/2/3-line sample.
+        for first in lines {
+            if rules().lheading.exec(first).is_some() {
+                assert!(has_setext_underline_before_paragraph_stop(first), "false negative on {first:?}");
+            }
+            for second in lines {
+                let s2 = format!("{first}\n{second}");
+                if rules().lheading.exec(&s2).is_some() {
+                    assert!(has_setext_underline_before_paragraph_stop(&s2), "false negative on {s2:?}");
+                }
+                for third in lines {
+                    let s3 = format!("{first}\n{second}\n{third}");
+                    if rules().lheading.exec(&s3).is_some() {
+                        assert!(has_setext_underline_before_paragraph_stop(&s3), "false negative on {s3:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setext_guard_rejects_long_plain_paragraph_without_underline() {
+        let paragraph = "word word word word word word word word word word word word\n".repeat(334);
+        assert!(!has_setext_underline_before_paragraph_stop(&paragraph));
+        let heading = format!("{paragraph}===\n\nbody");
+        assert!(has_setext_underline_before_paragraph_stop(&heading));
     }
 }

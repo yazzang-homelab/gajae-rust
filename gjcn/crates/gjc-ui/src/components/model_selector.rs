@@ -74,9 +74,91 @@ pub struct ModelItem {
     pub always_on: bool,
     /// 고를 수 있는 수준(`getSelectableThinkingLevels`).
     pub levels: Vec<String>,
+    /// Whether "off" is a valid thinking level for this model (`None` infers from `model_id`, e.g. Fable 5.2+ always-on).
+    pub supports_thinking_off: Option<bool>,
     /// 과금 경로 글(`metered API` 등).
     pub billing: Option<String>,
     pub fuzzy: Option<f64>,
+}
+
+/// Read-once catalog cache scoped to a single synchronous pass (upstream `#scopedCatalogReader`, #7971).
+pub struct ScopedCatalogReader<T, F> {
+    loader: Option<F>,
+    cached: Option<Vec<T>>,
+}
+
+impl<T, F: FnOnce() -> Vec<T>> ScopedCatalogReader<T, F> {
+    pub fn new(loader: F) -> Self {
+        Self { loader: Some(loader), cached: None }
+    }
+
+    pub fn get(&mut self) -> &[T] {
+        if self.cached.is_none() {
+            let loaded = self.loader.take().map(|f| f()).unwrap_or_default();
+            self.cached = Some(loaded);
+        }
+        self.cached.as_deref().unwrap_or(&[])
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.cached.is_some()
+    }
+}
+
+fn parse_anthropic_semver(version: &str) -> Option<(u8, u8)> {
+    let mut parts = version.split(['.', '-']);
+    let major: u8 = parts.next()?.parse().ok()?;
+    let minor: u8 = match parts.next() {
+        Some(m) => m.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() || major > 9 || minor > 10 {
+        return None;
+    }
+    Some((major, minor))
+}
+
+/// Fable 5.2+ thinks adaptively whenever `thinking` is omitted and rejects an explicit
+/// `type: "disabled"`, so selectors must not offer `"off"` for these models (#7778).
+pub fn is_anthropic_thinking_always_on(model_id: &str) -> bool {
+    static ANTHROPIC_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"claude-(opus|sonnet|fable|haiku)-(\d{1,2}(?:[.-]\d{1,2}){0,2})\b")
+            .expect("정규식")
+    });
+    let canonical = model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail);
+    let Some(caps) = ANTHROPIC_RE.captures(canonical) else { return false };
+    if &caps[1] != "fable" {
+        return false;
+    }
+    let Some((major, minor)) = parse_anthropic_semver(&caps[2]) else { return false };
+    (major, minor) >= (5, 2)
+}
+
+/// Whether `"off"` is an honest selectable thinking level for `model_id` (#7778).
+pub fn model_supports_thinking_off(model_id: &str) -> bool {
+    !is_anthropic_thinking_always_on(model_id)
+}
+
+/// Build selectable thinking levels for a model, omitting `"off"` when unsupported (#7778).
+pub fn selectable_thinking_levels(
+    model_id: &str,
+    supported_efforts: &[&str],
+    supports_thinking_off: Option<bool>,
+) -> Vec<String> {
+    let allow_off = supports_thinking_off.unwrap_or_else(|| model_supports_thinking_off(model_id));
+    let mut levels = Vec::with_capacity(supported_efforts.len() + usize::from(allow_off));
+    if allow_off {
+        levels.push("off".to_string());
+    }
+    for &effort in supported_efforts {
+        if effort == "off" && !allow_off {
+            continue;
+        }
+        if !levels.iter().any(|existing| existing == effort) {
+            levels.push(effort.to_string());
+        }
+    }
+    levels
 }
 
 impl ModelItem {
@@ -695,6 +777,15 @@ impl ModelSelector {
         preferred.and_then(|p| levels.iter().position(|l| *l == p)).unwrap_or(0)
     }
 
+    fn effective_levels(item: &ModelItem) -> Vec<String> {
+        let allow_off = item.supports_thinking_off.unwrap_or_else(|| model_supports_thinking_off(&item.model_id));
+        if allow_off {
+            item.levels.clone()
+        } else {
+            item.levels.iter().filter(|l| l.as_str() != "off").cloned().collect()
+        }
+    }
+
     /// 원본 `#handleSelect`.
     fn handle_select(&mut self, item: ModelItem, role: Option<&'static str>, thinking: Option<String>, roles: Option<Vec<&'static str>>) {
         let item_level = thinking.clone().or_else(|| item.thinking_level.clone());
@@ -703,8 +794,8 @@ impl ModelSelector {
             Some(rs) => rs.iter().any(|r| Self::requires_explicit(&item, Some(r))),
             None => Self::requires_explicit(&item, role),
         };
-        if !explicit && needs {
-            let levels = item.levels.clone();
+        let levels = Self::effective_levels(&item);
+        if !explicit && needs && !levels.is_empty() {
             self.thinking_index = self.initial_thinking_index(&item, &levels, role, roles.as_deref());
             self.pending_thinking = Some(PendingThinking { item, role, roles, levels });
             return;
@@ -714,7 +805,7 @@ impl ModelSelector {
             return;
         };
         let current = role_index(role_id).and_then(|i| self.data.roles.get(i).and_then(Option::as_ref)).map_or("inherit".to_string(), |a| a.level.clone());
-        let selected = item_level.unwrap_or_else(|| if current == "inherit" || item.levels.contains(&current) { current } else { "inherit".to_string() });
+        let selected = item_level.unwrap_or_else(|| if current == "inherit" || levels.contains(&current) { current } else { "inherit".to_string() });
         let selector = if roles.is_some() || role_id != "default" { format_selector(&item.selector, Some(&selected)) } else { item.selector.clone() };
         let selection = ModelSelection { provider: item.provider.clone(), model_id: item.model_id.clone(), role: Some(role_id), roles: roles.clone(), thinking_level: Some(selected.clone()), selector };
         if roles.is_none() {

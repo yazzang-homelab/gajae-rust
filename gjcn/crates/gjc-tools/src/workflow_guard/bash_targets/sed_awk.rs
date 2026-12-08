@@ -13,7 +13,8 @@
 use super::code::{skip_noise, CodeLang};
 use super::consts::*;
 use super::shell::{
-    interpreter_statement_end, is_device_sink_path, shell_syntax_position, shell_word_has_expansion,
+    has_unquoted_glob_characters, interpreter_statement_end, is_device_sink_path,
+    shell_syntax_position, shell_word_has_expansion,
 };
 use super::ExtractedTargets;
 use std::sync::LazyLock;
@@ -760,14 +761,28 @@ pub(super) fn collect_interpreter_one_liner_writes(
             }
         }
         let options = interpreter_code_options(&binary);
+        // 모델링하지 않은 옵션 단어가 뒤따르는 `--`를 값으로 삼킬 수 있으므로 그 뒤 `--`를 종료 표지로 믿지 않는다.
+        let mut saw_unmodeled_option = false;
         let mut index = 0;
         while index < parts.len() {
             let part = parts[index].clone();
+            let flag_word = part.replace(['\'', '"'], "");
             // 모듈/디버거 스위치(-wM 포함)는 스캔 안 된 코드를 실행한다.
             if binary == "perl" && PERL_MODULE_RE.is_match(&part) {
                 targets.explicit_mutation = true;
                 targets.unknown = true;
                 return;
+            }
+            // Node/Bun 프리로드 플래그는 스캔할 수 없는 모듈을 적재하므로 모든 철자에서 fail-closed.
+            if NODE_PRELOAD_RE.is_match(&binary) {
+                if flag_word == "--" && !saw_unmodeled_option {
+                    break;
+                }
+                if NODE_PRELOAD_FLAG_RE.is_match(&flag_word) {
+                    targets.explicit_mutation = true;
+                    targets.unknown = true;
+                    return;
+                }
             }
             let raw_script: Option<String>;
             let option = options.iter().copied().find(|candidate| {
@@ -789,11 +804,18 @@ pub(super) fn collect_interpreter_one_liner_writes(
                     );
                 }
             } else {
-                let long_option = options
+                let equals_form_option = options
                     .iter()
                     .find(|c| c.starts_with("--") && part.starts_with(&format!("{}=", c)));
-                match long_option {
+                match equals_form_option {
                     None => {
+                        let original_word = words.get(index).map(String::as_str).unwrap_or(&part);
+                        if flag_word.starts_with('-')
+                            || has_unquoted_glob_characters(original_word)
+                            || shell_word_has_expansion(original_word)
+                        {
+                            saw_unmodeled_option = true;
+                        }
                         index += 1;
                         continue;
                     }
@@ -806,12 +828,6 @@ pub(super) fn collect_interpreter_one_liner_writes(
                 index += 1;
                 continue;
             };
-            // Node preload(-r/--require)은 스캔 불가한 외부 파일을 적재한다 — fail-closed.
-            if matches!(option, Some("-r") | Some("--require")) && NODE_PRELOAD_RE.is_match(&binary) {
-                targets.explicit_mutation = true;
-                targets.unknown = true;
-                return;
-            }
             let script = clean_interpreter_code_word(&raw_script);
             if script.is_none()
                 || (!raw_script.starts_with("$'") && shell_word_has_expansion(&raw_script))

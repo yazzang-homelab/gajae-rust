@@ -219,6 +219,11 @@ pub(super) static SHELL_DOT_SOURCE_RE: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"(?:^|[;&|\n])\s*(?:(?:if|then|do)\s+)?\.\s+(?:["'$`]|[A-Za-z0-9_./~])"#)
 });
 
+/// 원본 `NODE_PRELOAD_FLAG_RE`: 스캔되지 않는 모듈을 미리 적재하는 Node/Bun 플래그.
+pub(super) static NODE_PRELOAD_FLAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?:-r|--require|--import|--loader|--experimental-loader|--preload)(?:=|$)|^-r.")
+});
+
 /// 원본 `PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE` (156줄).
 pub(super) static PYTHON_DYNAMIC_EXECUTION_IDENTIFIER_RE: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?:exec|eval|execfile|__import__|exec_module|import_module|run_path|run_module|getattr|setattr|__getattr__|__getattribute__)(?-u:\b)")

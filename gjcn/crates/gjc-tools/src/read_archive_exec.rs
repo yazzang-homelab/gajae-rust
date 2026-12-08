@@ -170,7 +170,7 @@ fn read_directory(archive: &Archive, r: &Resolved, sub: &str, limit: Option<usiz
     let output = if results.is_empty() { "(empty archive directory)".to_string() } else { results.join("\n") };
     let line_refs: Vec<&str> = results.iter().map(String::as_str).collect();
     let window = select_read_window(&output, &line_refs, direction, usize::MAX, DEFAULT_MAX_BYTES);
-    let rendered = prepend_suffix_notice(render_read_window(&window, false, false, 0), r.suffix.as_ref());
+    let rendered = prepend_suffix_notice(render_read_window(&window, false, 0), r.suffix.as_ref());
     let mut details = base_details(r);
     details.insert("isDirectory".into(), json!(true));
     let full = window.kind == WindowKind::Full;
