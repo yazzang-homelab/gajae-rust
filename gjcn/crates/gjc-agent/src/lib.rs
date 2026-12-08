@@ -27,11 +27,13 @@
 
 mod display_safe;
 mod prompt_prefix;
+pub mod queue_signals;
 mod telemetry;
 mod validate;
 
 pub use prompt_prefix::PromptPrefixTracker;
-pub use telemetry::{RunTelemetry, RunTelemetrySlot};
+pub use queue_signals::AgentQueueSignals;
+pub use telemetry::{RunTelemetry, RunTelemetrySlot, map_provider_name_to_otel};
 use telemetry::{ChatUsage, RunCollector, Stopwatch, ToolStatus};
 
 pub use validate::{Dialect, validate_tool_arguments, validate_tool_arguments_with, validate_tool_call_arguments};
@@ -53,6 +55,141 @@ pub type EventStream = Pin<Box<dyn Stream<Item = AssistantMessageEvent> + Send>>
 pub type StreamFn = Arc<dyn Fn(&Model, &Context, &StreamOptions, Cancel) -> EventStream + Send + Sync>;
 /// 큐에 쌓인 사용자 메시지를 꺼내는 함수(스티어링·팔로업).
 pub type QueueFn = Arc<dyn Fn() -> Vec<Message> + Send + Sync>;
+/// Re-enqueue deferred steering messages (e.g. IRC-sourced exchanges deferred to the next tool boundary).
+pub type RequeueFn = Arc<dyn Fn(Vec<Message>) + Send + Sync>;
+/// Predicate that fences steering/step-boundary admission when returning `true`.
+pub type FenceFn = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Session-owned canonical event acknowledgment hook (`subscribeCanonicalEvents` #7676).
+pub type CanonicalEventProcessor = Arc<dyn Fn(&AgentEvent) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
+
+/// API key paired with the stored credential row id (`packages/ai/src/types.ts::ResolvedApiKey`, #8100).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedApiKey {
+    pub api_key: String,
+    pub credential_id: Option<i64>,
+}
+
+/// Result of a per-request API key lookup (`packages/agent/src/types.ts::ApiKeyResolution`, #8100).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiKeyResolution {
+    Bare(String),
+    Resolved(ResolvedApiKey),
+}
+
+impl ApiKeyResolution {
+    pub fn api_key(&self) -> &str {
+        match self {
+            Self::Bare(k) => k,
+            Self::Resolved(r) => &r.api_key,
+        }
+    }
+
+    pub fn credential_id(&self) -> Option<i64> {
+        match self {
+            Self::Bare(_) => None,
+            Self::Resolved(r) => r.credential_id,
+        }
+    }
+}
+
+/// Detect whether `message` is an IRC-sourced custom message (`irc:incoming` or `irc:autoreply`)
+/// and return its peer name from `details.from` (`be88cca5e5`).
+pub fn extract_irc_source(message: &Message) -> Option<&str> {
+    let Message::User(user) = message else { return None };
+    let custom = user.custom.as_deref()?;
+    if custom.custom_type != "irc:incoming" && custom.custom_type != "irc:autoreply" {
+        return None;
+    }
+    custom.details.as_ref()?.get("from")?.as_str()
+}
+
+/// Determine the source of a steering batch: first IRC peer name if any message is IRC-sourced,
+/// otherwise `"user"` (`be88cca5e5`).
+pub fn determine_steering_source(messages: &[Message]) -> &str {
+    for msg in messages {
+        if let Some(peer) = extract_irc_source(msg) {
+            return peer;
+        }
+    }
+    "user"
+}
+
+/// Format the skipped tool-result message matching upstream `createSkippedToolResult(source)` (`be88cca5e5`).
+pub fn skipped_tool_result_message(source: Option<&str>) -> String {
+    match source {
+        None | Some("user") => SKIPPED_MESSAGE.to_string(),
+        Some(peer) => format!("Skipped due to queued incoming IRC message from {peer}."),
+    }
+}
+
+/// Exact UTF-8 JSON-encoded byte length of `text` (including surrounding quotes) without
+/// allocating a serialized copy (`managedChargeStringBytes`, #7780).
+pub fn json_string_encoded_bytes(text: &str) -> usize {
+    let mut bytes = text.len() + 2;
+    for &b in text.as_bytes() {
+        // JSON only escapes `"`, `\`, and C0 controls (< 0x20); nothing above 0x5c is escaped.
+        if b > 0x5c {
+            continue;
+        }
+        if b == b'"' || b == b'\\' {
+            bytes += 1;
+        } else if b < 0x20 {
+            bytes += if (0x08..=0x0d).contains(&b) && b != 0x0b { 1 } else { 5 };
+        }
+    }
+    bytes
+}
+
+/// Measure the serialized JSON byte length of `value` without materializing a JSON string,
+/// returning `None` as soon as the running total exceeds `limit` (`managedJsonByteLengthWithin`, #7780).
+pub fn json_value_bytes_within(value: &Value, limit: usize) -> Option<usize> {
+    fn charge(value: &Value, total: &mut usize, limit: usize) -> bool {
+        let add = |n: usize, total: &mut usize| -> bool {
+            *total = total.saturating_add(n);
+            *total <= limit
+        };
+        match value {
+            Value::Null => add(4, total),
+            Value::Bool(true) => add(4, total),
+            Value::Bool(false) => add(5, total),
+            Value::Number(n) => add(n.to_string().len(), total),
+            Value::String(s) => add(json_string_encoded_bytes(s), total),
+            Value::Array(items) => {
+                if !add(2, total) {
+                    return false;
+                }
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 && !add(1, total) {
+                        return false;
+                    }
+                    if !charge(item, total, limit) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Value::Object(map) => {
+                if !add(2, total) {
+                    return false;
+                }
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 && !add(1, total) {
+                        return false;
+                    }
+                    if !add(json_string_encoded_bytes(k) + 1, total) {
+                        return false;
+                    }
+                    if !charge(v, total, limit) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+    let mut total = 0usize;
+    charge(value, &mut total, limit).then_some(total)
+}
 /// 컨텍스트 유지보수 함수. 다음 모델 요청에 보낼 컨텍스트를 받아 결과를 돌려준다.
 /// 부르는 시점에 앞선 이벤트는 모두 채널에 들어가 있다.
 pub type MaintainFn = Arc<dyn Fn(Vec<Message>) -> Pin<Box<dyn Future<Output = Maintenance> + Send>> + Send + Sync>;
@@ -259,11 +396,21 @@ pub struct LiveState {
     pub model: Option<(Box<Model>, Option<String>)>,
 }
 
+#[derive(Default)]
+struct LiveHooks {
+    step_boundary_messages: Option<QueueFn>,
+    requeue_steering: Option<RequeueFn>,
+    steering_admission_fence: Option<FenceFn>,
+    canonical_event_processor: Option<CanonicalEventProcessor>,
+}
+
 /// 실행 중에 바뀔 수 있는 요청 구성. 루프는 모델 요청과 도구 실행마다 여기를 먼저 본다
 /// (원본: 활성 도구 목록·시스템 프롬프트·세션 cwd가 같은 실행 안에서 바뀌면 다음 모델 호출부터 반영된다).
 #[derive(Default)]
 pub struct LiveConfig {
     state: std::sync::Mutex<LiveState>,
+    hooks: std::sync::Mutex<LiveHooks>,
+    history_revision: std::sync::atomic::AtomicU64,
 }
 
 impl LiveConfig {
@@ -278,6 +425,54 @@ impl LiveConfig {
     /// 덮어쓰기를 꺼내 비운다. 실행이 끝난 뒤 `LoopConfig`에 합칠 때 쓴다.
     pub fn take(&self) -> LiveState {
         std::mem::take(&mut *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// Supplies asynchronous messages (e.g. background job results) to deliver at the
+    /// next step boundary of the active turn (`setStepBoundaryMessageProvider`, #209818d948).
+    pub fn set_step_boundary_messages(&self, provider: Option<QueueFn>) {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).step_boundary_messages = provider;
+    }
+
+    /// Re-enqueues IRC-sourced steering messages deferred to the next tool boundary (`be88cca5e5`).
+    pub fn set_requeue_steering(&self, requeue: Option<RequeueFn>) {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).requeue_steering = requeue;
+    }
+
+    /// While returning `true`, the loop does not dequeue steering or step-boundary messages.
+    pub fn set_steering_admission_fence(&self, fence: Option<FenceFn>) {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).steering_admission_fence = fence;
+    }
+
+    /// Session-owned canonical event acknowledgment processor (`subscribeCanonicalEvents`, #7676).
+    pub fn set_canonical_event_processor(&self, processor: Option<CanonicalEventProcessor>) {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).canonical_event_processor = processor;
+    }
+
+    /// Committed message history revision alone (`Agent::historyRevision`, #7793).
+    /// Prompt, tool, and model updates do not advance this counter.
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Advance the committed message history revision counter and return the new revision.
+    pub fn bump_history_revision(&self) -> u64 {
+        self.history_revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+    }
+
+    fn step_boundary_messages(&self) -> Option<QueueFn> {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).step_boundary_messages.clone()
+    }
+
+    fn requeue_steering(&self) -> Option<RequeueFn> {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).requeue_steering.clone()
+    }
+
+    fn steering_admission_fence(&self) -> Option<FenceFn> {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).steering_admission_fence.clone()
+    }
+
+    fn canonical_event_processor(&self) -> Option<CanonicalEventProcessor> {
+        self.hooks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).canonical_event_processor.clone()
     }
 }
 
@@ -379,11 +574,60 @@ impl Run<'_> {
         let _ = self.tx.send(e);
     }
 
-    fn commit(&mut self, m: Message) {
-        self.emit(AgentEvent::MessageStart { message: m.clone() });
-        self.emit(AgentEvent::MessageEnd { message: m.clone() });
+    async fn emit_canonical(&self, e: AgentEvent) -> Result<(), String> {
+        let processor = self.cfg.live.as_ref().and_then(|l| l.canonical_event_processor());
+        let ack = processor.as_ref().map(|p| p(&e));
+        self.emit(e);
+        if let Some(fut) = ack
+            && let Err(err) = fut.await
+        {
+            self.cancel.cancel();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn is_steering_fenced(&self) -> bool {
+        self.cfg
+            .live
+            .as_ref()
+            .and_then(|l| l.steering_admission_fence())
+            .is_some_and(|fence| fence())
+    }
+
+    fn take_step_boundary_messages(&self) -> Vec<Message> {
+        if self.cancel.is_cancelled() || self.is_steering_fenced() {
+            return Vec::new();
+        }
+        self.cfg
+            .live
+            .as_ref()
+            .and_then(|l| l.step_boundary_messages())
+            .map(|q| q())
+            .unwrap_or_default()
+    }
+
+    fn requeue_steering_if_configured(&self, messages: Vec<Message>) -> Result<(), Vec<Message>> {
+        if let Some(requeue) = self.cfg.live.as_ref().and_then(|l| l.requeue_steering()) {
+            requeue(messages);
+            Ok(())
+        } else {
+            Err(messages)
+        }
+    }
+
+    fn bump_history_revision(&self) {
+        if let Some(live) = &self.cfg.live {
+            live.bump_history_revision();
+        }
+    }
+
+    async fn commit(&mut self, m: Message) {
+        let _ = self.emit_canonical(AgentEvent::MessageStart { message: m.clone() }).await;
+        let _ = self.emit_canonical(AgentEvent::MessageEnd { message: m.clone() }).await;
         self.context.push(m.clone());
         self.new_messages.push(m);
+        self.bump_history_revision();
     }
 
     fn finish(self, reason: EndReason) -> LoopOutcome {
@@ -453,6 +697,8 @@ impl Run<'_> {
             Some(gjc_core::ToolChoice::None)
         } else if mode.force_auto_tool_choice {
             Some(gjc_core::ToolChoice::Auto)
+        } else if mode.force_required_tool_choice {
+            Some(gjc_core::ToolChoice::Required)
         } else {
             mode.forced.map(gjc_core::ToolChoice::Named)
         };
@@ -468,6 +714,9 @@ impl Run<'_> {
             hook();
         }
         let mut stream = (self.cfg.stream_fn)(&model, &ctx, options, self.cancel.clone());
+        // Venice DeepSeek can reject a text-bearing attempt at EOF (`#7807`). Keep it staged
+        // until the terminal decision so a malformed-call retry can discard it cleanly.
+        let defer_venice_deepseek_publish = model.provider == "venice" && model.id.to_ascii_lowercase().contains("deepseek");
         // 아직 내보내지 않은 이벤트(원본 시도 트랜잭션의 배치). 첫 내용 이벤트가 오면 내보낸다(`published`).
         let mut staged: Vec<AgentEvent> = Vec::new();
         if mode.leading_turn_start {
@@ -502,7 +751,7 @@ impl Run<'_> {
                     }
                     // 글·생각·도구 호출 이벤트가 나가는 순간 이 응답은 공개된 것이다: 이미 화면에 나간 호출은 조용히 다시 뽑지 않고
                     // 호출별로 거절한다(원본 `commitCallbacksAndUpdates`).
-                    if !published {
+                    if !published && !defer_venice_deepseek_publish {
                         published = true;
                         for event in std::mem::take(&mut staged) {
                             // 원본은 시작 이벤트를 첫 내용 이벤트가 올 때 내보내며, 그때의 부분 메시지를 싣는다(실측: `message_start`의 content에 첫 블록이 이미 있다).
@@ -523,7 +772,12 @@ impl Run<'_> {
                     // 감시 훅은 갱신 이벤트를 낸 뒤(원본: 표시 이벤트가 나간 다음 `#ttsrManager.checkDelta`) 같은 이벤트로 부른다.
                     let hit = self.cfg.stream_guard.as_ref().and_then(|guard| guard(&other));
                     if self.cfg.emit_message_updates {
-                        self.emit(AgentEvent::MessageUpdate { message: message.clone(), assistant_message_event: other });
+                        let update = AgentEvent::MessageUpdate { message: message.clone(), assistant_message_event: other };
+                        if defer_venice_deepseek_publish && !published {
+                            staged.push(update);
+                        } else {
+                            self.emit(update);
+                        }
                     }
                     if let Some(GuardAction::Notify(rules)) = &hit {
                         self.emit(AgentEvent::TtsrTriggered { rules: rules.clone(), interrupted: false });
@@ -600,18 +854,24 @@ impl Run<'_> {
     /// 받아들인 응답을 이력에 넣고 `message_end`를 낸다. 내보내지 않고 쥐고 있던 이벤트(`message_start` 등)가 먼저 나간다.
     /// 저장·방출되는 메시지에서는 일시 증거(`escaped_unicode_argument_evidence`)를 벗긴다(원본 `stripUnicodeEscapeEvidence`).
     /// 돌려주는 메시지는 증거가 남은 채라 호출 실행이 쓴다.
-    fn commit_attempt(&mut self, attempt: Attempt) -> AssistantMessage {
+    async fn commit_attempt(&mut self, attempt: Attempt) -> (AssistantMessage, bool) {
         let Attempt { message: msg, staged, .. } = attempt;
+        let mut canonical_failed = false;
         for event in staged {
-            self.emit(event);
+            if self.emit_canonical(event).await.is_err() {
+                canonical_failed = true;
+            }
         }
         let mut stored = msg.clone();
         strip_unicode_escape_evidence(&mut stored);
         let message = Message::Assistant(stored);
-        self.emit(AgentEvent::MessageEnd { message: message.clone() });
+        if self.emit_canonical(AgentEvent::MessageEnd { message: message.clone() }).await.is_err() {
+            canonical_failed = true;
+        }
         self.context.push(message.clone());
         self.new_messages.push(message);
-        msg
+        self.bump_history_revision();
+        (msg, canonical_failed)
     }
 
     fn emit_tool_result(&mut self, call: &ToolCall, result: ToolResult, dispatched: bool) -> ToolResultMessage {
@@ -712,7 +972,7 @@ impl Run<'_> {
                 }
                 self.telemetry.begin_tool(&call.name);
                 let prepared = match self.prepare(assistant, call) {
-                    Ok((tool, args)) => self.before_tool_call(assistant, call, tool, args, &mut assistant_abort).await,
+                    Ok((tool, args)) => self.before_tool_call(assistant, call, tool, args, &tool_cancel, &mut assistant_abort).await,
                     Err(failure) => Prepared::Failed(failure.0, failure.1),
                 };
                 match prepared {
@@ -825,9 +1085,25 @@ impl Run<'_> {
                 // 확인 뒤에야 처리해 결과부터 꺼낸 프롬프트에도 간다(실측). 결과를 내기 전에 확인해 그 차례를 그대로 만든다.
                 let finish_tools = self.cfg.finish_tools.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
                 if steering.is_empty() && !finish_tools && !self.cancel.is_cancelled() {
-                    steering = self.take_steering();
-                    if !steering.is_empty() {
-                        tool_cancel.cancel();
+                    let polled = self.poll_steering_raw();
+                    if !polled.is_empty() {
+                        // IRC-only steering batch is deferred to the next tool boundary instead of
+                        // interrupting running tools (`be88cca5e5`).
+                        let all_irc = polled.iter().all(|m| extract_irc_source(m).is_some());
+                        if all_irc {
+                            match self.requeue_steering_if_configured(polled) {
+                                Ok(()) => {}
+                                Err(fallback) => {
+                                    self.emit(AgentEvent::SteeringTaken { count: fallback.len() });
+                                    steering = fallback;
+                                    tool_cancel.cancel();
+                                }
+                            }
+                        } else {
+                            self.emit(AgentEvent::SteeringTaken { count: polled.len() });
+                            steering = polled;
+                            tool_cancel.cancel();
+                        }
                     }
                 }
                 // 도구가 실행을 끊었으면(계획 승인 요청) 결과의 `message_end`는 `turn_end` 뒤로 간다(실측).
@@ -846,6 +1122,7 @@ impl Run<'_> {
         }
 
         // 결과가 없는 호출을 채운다: 루프 취소면 aborted, 스티어링이면 skipped.
+        let skip_source = (!steering.is_empty()).then(|| determine_steering_source(&steering).to_string());
         for (i, call) in calls.iter().enumerate() {
             if done.get(i).copied().unwrap_or(false) {
                 continue;
@@ -856,7 +1133,11 @@ impl Run<'_> {
             if !aborted {
                 self.telemetry.orphan_tool(&call.name, ToolStatus::Skipped);
             }
-            let text = if aborted { "Tool execution was aborted." } else { SKIPPED_MESSAGE };
+            let text = if aborted {
+                "Tool execution was aborted.".to_string()
+            } else {
+                skipped_tool_result_message(skip_source.as_deref())
+            };
             // 원본의 채움 결과(`createAbortedToolExecutionResult`·`createSkippedToolResult`)는 빈 `details`를 싣는다.
             let result = ToolResult::error(text).with_details(json!({}));
             results.push(self.emit_tool_result_ending(call, result, dispatched.get(i).copied().unwrap_or(false), aborted));
@@ -872,6 +1153,7 @@ impl Run<'_> {
         call: &ToolCall,
         tool: Arc<dyn AgentTool>,
         args: Value,
+        tool_cancel: &Cancel,
         assistant_abort: &mut Option<String>,
     ) -> Prepared {
         let Some(hook) = &self.cfg.before_tool_call else { return Prepared::Ready(tool, args) };
@@ -882,7 +1164,7 @@ impl Run<'_> {
             tool: tool.clone(),
             args: args.clone(),
             cwd: live.cwd.unwrap_or_else(|| self.cfg.cwd.clone()),
-            cancel: self.cancel.clone(),
+            cancel: tool_cancel.clone(),
             tx: self.tx.clone(),
         };
         if let Some(result) = hook(context).await
@@ -897,7 +1179,8 @@ impl Run<'_> {
             }
             return Prepared::Blocked(reason);
         }
-        if self.cancel.is_cancelled() {
+        // Non-abortable tools must also be fenced after asynchronous dispatch waits (`agent-loop.ts:5729`).
+        if self.cancel.is_cancelled() || tool_cancel.is_cancelled() {
             return Prepared::Blocked(CANCELLED_BEFORE_DISPATCH_MESSAGE.into());
         }
         Prepared::Ready(tool, args)
@@ -931,9 +1214,17 @@ impl Run<'_> {
         }
     }
 
+    /// Poll steering queue without emitting `SteeringTaken` (respects `steering_admission_fence`).
+    fn poll_steering_raw(&self) -> Vec<Message> {
+        if self.is_steering_fenced() {
+            return Vec::new();
+        }
+        self.cfg.steering.as_ref().map(|q| q()).unwrap_or_default()
+    }
+
     /// 스티어링 줄을 비우고, 꺼낸 것이 있으면 그 자리를 이벤트 차례에 남긴다.
     fn take_steering(&self) -> Vec<Message> {
-        let taken = self.cfg.steering.as_ref().map(|q| q()).unwrap_or_default();
+        let taken = self.poll_steering_raw();
         if !taken.is_empty() {
             self.emit(AgentEvent::SteeringTaken { count: taken.len() });
         }
@@ -1077,6 +1368,8 @@ struct RequestMode {
     disable_tools: bool,
     /// `tool_choice`를 `auto`로 보낸다(composer 정책 복구 턴).
     force_auto_tool_choice: bool,
+    /// `tool_choice`를 `required`로 보낸다(Venice DeepSeek 오형 도구 호출 1회 재시도, #7807).
+    force_required_tool_choice: bool,
     /// 논리 턴이 잡아 둔 강제 도구(`resolve`). 재샘플은 같은 값을 다시 쓴다.
     forced: Option<&'static str>,
     /// 첫 턴의 재샘플이 시도 트랜잭션에 담는 `turn_start`(원본: 첫 시도만 `firstTurn`이라 `turn_start`를 내지 않고, 재시도는 낸다).
@@ -1223,7 +1516,7 @@ pub async fn agent_loop(prompts: Vec<Message>, history: Vec<Message>, cfg: &Loop
     run.emit(AgentEvent::AgentStart);
     run.emit(AgentEvent::TurnStart);
     for p in prompts {
-        run.commit(p);
+        run.commit(p).await;
     }
 
     let mut pending: Vec<Message> = run.take_steering();
@@ -1238,6 +1531,7 @@ pub async fn agent_loop(prompts: Vec<Message>, history: Vec<Message>, cfg: &Loop
     let mut pending_recovery: Option<PendingRecovery> = cfg.escaped_recovery.then_some(PendingRecovery { kind: RecoveryKind::EscapedNonAscii, synthetic: None });
     let mut malformed_tool_recovery_attempted = false;
     let mut composer_recovery_attempted = false;
+    let mut retried_malformed_venice_call = false;
     // 현재 턴이 `\uXXXX` 인자 때문에 연속으로 다시 샘플된 횟수. 응답이 이 검사를 지나면 0으로 돌아간다(턴마다 따로 본다).
     let mut escaped_resample_attempt = 0u32;
     // 논리 턴이 한 번 꺼낸 강제 도구를 재샘플에도 그대로 쓴다(원본 `escapedNonAsciiToolChoiceCaptured`).
@@ -1264,15 +1558,18 @@ pub async fn agent_loop(prompts: Vec<Message>, history: Vec<Message>, cfg: &Loop
             if std::mem::take(&mut pending_follow_up) {
                 run.emit(AgentEvent::TurnStart);
                 for m in std::mem::take(&mut pending) {
-                    run.commit(m);
+                    run.commit(m).await;
                 }
             } else {
                 for m in std::mem::take(&mut pending) {
-                    run.commit(m);
+                    run.commit(m).await;
                 }
                 if !first_turn && turn_started {
                     run.emit(AgentEvent::TurnStart);
                 }
+            }
+            if run.cancel.is_cancelled() {
+                break;
             }
             first_turn = false;
 
@@ -1296,7 +1593,7 @@ pub async fn agent_loop(prompts: Vec<Message>, history: Vec<Message>, cfg: &Loop
                         let mut e = AssistantMessage::empty(m.api.as_str(), &m.provider, &m.id);
                         e.stop_reason = StopReason::Error;
                         e.error_message = Some(error);
-                        run.commit(Message::Assistant(e));
+                        run.commit(Message::Assistant(e)).await;
                         return run.finish(EndReason::MaintenanceFailed);
                     }
                 }
@@ -1326,14 +1623,36 @@ pub async fn agent_loop(prompts: Vec<Message>, history: Vec<Message>, cfg: &Loop
             }
             // 오형·composer 복구 요청은 대기 중인 도구 선택을 쓰지 않는다. 이스케이프 재샘플은 논리 턴이 잡아 둔 선택을 다시 쓴다.
             let forced = if recovery_kind.is_some() && !was_escaped_recovery { None } else { *captured_forced.get_or_insert_with(|| run.take_forced_tool()) };
+            let force_required_tool_choice = retried_malformed_venice_call
+                && forced.is_none()
+                && matches!(cfg.options.tool_choice, None | Some(gjc_core::ToolChoice::Auto));
             let mode = RequestMode {
                 synthetic: pending_recovery.as_ref().and_then(|r| r.synthetic.clone()),
                 disable_tools: was_malformed_recovery,
                 force_auto_tool_choice: recovery_kind == Some(RecoveryKind::ComposerBashPolicy),
+                force_required_tool_choice,
                 forced,
                 leading_turn_start: resample_retry && logical_turn_is_first,
             };
             let attempt = run.stream_assistant(&mode).await;
+
+            // Retry once when Venice DeepSeek returns a rejected malformed-tool-call completion
+            // before offering any tool call for dispatch (`#7807`).
+            if !retried_malformed_venice_call
+                && !cfg.options.fallback_managed
+                && (!attempt.published || attempt.rejected)
+                && cfg.options.tool_choice != Some(gjc_core::ToolChoice::None)
+                && !run.cancel.is_cancelled()
+                && attempt.message.provider == "venice"
+                && attempt.message.stop_reason == StopReason::Error
+                && attempt.message.error_code.as_deref() == Some("venice_deepseek_malformed_tool_call")
+                && attempt.message.tool_calls().next().is_none()
+            {
+                retried_malformed_venice_call = true;
+                resampling = true;
+                continue;
+            }
+            retried_malformed_venice_call = false;
 
             // `\uXXXX`로 이스케이프된 비ASCII 인자: 이 응답을 이력·이벤트에 남기지 않고 버린 뒤 같은 턴을 다시 요청한다.
             // 손으로 쓴 16진은 숫자 한 칸이 틀려도 다른, 똑같이 유효한 글자가 되어 사후에 검증도 복구도 할 수 없다. 호출별 오류로
@@ -1400,8 +1719,13 @@ pub async fn agent_loop(prompts: Vec<Message>, history: Vec<Message>, cfg: &Loop
             escaped_resample_attempt = 0;
             captured_forced = None;
 
-            let mut assistant = run.commit_attempt(attempt);
+            let (mut assistant, canonical_failed) = run.commit_attempt(attempt).await;
             model_has_responded = true;
+            // Preserve an accepted stopReason after a post-acceptance drain (#7681);
+            // only a canonical admission failure aborts the message before tool dispatch (#7676).
+            if canonical_failed && !matches!(assistant.stop_reason, StopReason::Error | StopReason::Aborted) {
+                assistant.stop_reason = StopReason::Aborted;
+            }
             // 호출 실행은 증거가 남은 복사본(`calls`)을 쓰고, `turn_end`로 나가는 메시지에서는 증거를 벗긴다.
             let calls: Vec<ToolCall> = assistant.tool_calls().cloned().collect();
             strip_unicode_escape_evidence(&mut assistant);
@@ -1502,8 +1826,17 @@ pub async fn agent_loop(prompts: Vec<Message>, history: Vec<Message>, cfg: &Loop
                 e.error_message = Some(format!(
                     "Stopping after {consecutive_malformed} consecutive turns of malformed tool calls; the model did not produce a usable tool call or answer."
                 ));
-                run.commit(Message::Assistant(e));
+                run.commit(Message::Assistant(e)).await;
                 return run.finish(EndReason::Completed);
+            }
+            // Step boundary: the loop is about to call the model again for this turn,
+            // so asynchronous results queued meanwhile ride along now instead of
+            // forcing an extra iteration after the final answer (`#209818d948`).
+            if has_more_tool_calls {
+                let boundary = run.take_step_boundary_messages();
+                if !boundary.is_empty() {
+                    pending = boundary;
+                }
             }
         }
 

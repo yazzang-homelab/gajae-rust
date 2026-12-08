@@ -207,6 +207,12 @@ async fn refresh_server_tools(index: usize, name: String, cancel: Cancel, shared
 
 /// 한 서버의 연결을 열고 도구 목록을 받는다(시작·재연결 공통 본체).
 async fn connect_one(index: usize, name: String, config: ServerConfig, cwd: PathBuf, exact: bool, cancel: Cancel, shared: Arc<Shared>) -> Result<Ready, McpError> {
+    // Refuse cleartext non-loopback OAuth token endpoints on dispatch (#32419b70a9).
+    if let Some(token_url) = config.oauth_token_url.as_deref()
+        && config::resolve_mcp_oauth_token_endpoint(token_url).is_none()
+    {
+        return Err(McpError::failed());
+    }
     // 서버가 보내는 `notifications/tools/list_changed`는 그 서버의 도구를 새로 받는다(원본 `#handleServerNotification`).
     let on_notification: NotificationHandler = {
         let (handle, shared, name, cancel) = (Handle::current(), shared.clone(), name.clone(), cancel.clone());
@@ -750,7 +756,7 @@ mod tests {
     use super::*;
 
     fn config(timeout: Option<f64>) -> ServerConfig {
-        ServerConfig { name: "a".into(), level: Level::User, autoload: None, enabled: None, timeout, protocol: None, transport: Transport::Http { url: "http://x".into(), headers: vec![] } }
+        ServerConfig { name: "a".into(), level: Level::User, autoload: None, enabled: None, timeout, protocol: None, oauth_token_url: None, transport: Transport::Http { url: "http://x".into(), headers: vec![] } }
     }
 
     #[test]
