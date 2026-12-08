@@ -1859,6 +1859,7 @@ pub fn apply_entry_updates(&mut self, updates: &[SessionEntry]) -> Result<usize>
         }
 
         let (compaction, entries) = context_entries(&path, compaction_idx);
+        let kept_len = compaction.map_or(0, |(_, k)| k);
         let mut skip = 0usize;
         if let Some((comp, kept)) = compaction {
             let summary = comp.field("summary").and_then(Value::as_str).unwrap_or("");
@@ -1878,9 +1879,14 @@ pub fn apply_entry_updates(&mut self, updates: &[SessionEntry]) -> Result<usize>
                 skip = kept;
             }
         }
-        for e in entries.iter().skip(skip).copied() {
-            match entry_to_message(e) {
-                Converted::Message(m) => ctx.messages.push(m),
+        for (idx, e) in entries.iter().enumerate().skip(skip) {
+            match entry_to_message(*e) {
+                Converted::Message(mut m) => {
+                    if idx < kept_len {
+                        crate::compaction::mark_kept_turn_thinking(&mut m);
+                    }
+                    ctx.messages.push(m);
+                }
                 Converted::Skip => {}
                 Converted::Dropped => ctx.dropped_messages += 1,
             }

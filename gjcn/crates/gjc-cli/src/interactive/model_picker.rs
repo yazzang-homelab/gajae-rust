@@ -452,12 +452,19 @@ fn switch_runtime(app: &App, rt: &mut Runtime, registry: &ModelRegistry, selecti
         return Err(format!("No API key for {}/{}", model.provider, model.id));
     }
     let model_ref = format!("{}/{}", model.provider, model.id);
-    // 기본 모델 체인 항목: 명시한 수준이 있으면 `선택자:수준`(원본 `#canonicalSelector`).
-    let chain_entry = match selection.thinking_level.as_deref() {
-        Some(l) if l != "inherit" => format!("{}:{l}", selection.selector),
-        _ => selection.selector.clone(),
-    };
-    let level = selection.thinking_level.as_deref().filter(|l| *l != "inherit").unwrap_or(&app.thinking_level).to_string();
+    // 기본 모델 체인 항목: 명시한 수준이 있으면 `선택자:수준` (`f721ce735e`: `inherit` 수용).
+    let chain_entry = gjc_session::default_models::format_default_selector(
+        &model.provider,
+        &model.id,
+        Some(&selection.selector),
+        selection.thinking_level.as_deref(),
+    );
+    let level = gjc_session::default_models::resolve_default_thinking_level(
+        selection.thinking_level.as_deref(),
+        None,
+        &app.thinking_level,
+    )
+    .to_string();
     let mut resolved = if levels.contains(&level) { Some(level.clone()) } else { crate::host::meta::resolve_thinking(Some(&model), &level) };
     if !model_supports_thinking_off(&model.id) && resolved.as_deref().is_none_or(|l| l == "off") {
         resolved = model

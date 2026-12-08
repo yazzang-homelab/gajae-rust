@@ -434,14 +434,9 @@ async fn login(app: &mut App, provider: &str, manual_code: bool, remove_after_lo
     }
     URLS.with(|u| u.borrow_mut().truncate(leases_before));
     MANUAL.with(|m| *m.borrow_mut() = None);
-    match result.and_then(|(creds, storage)| crate::oauth_login::save_oauth(&app.paths, storage, creds)) {
+    let remove_targets: Vec<(i64, i64)> = remove_after_login.into_iter().collect();
+    match result.and_then(|(creds, storage)| crate::oauth_login::save_oauth_removing_disabled(&app.paths, storage, creds, &remove_targets)) {
         Ok(()) => {
-            if let Some(target) = remove_after_login {
-                let removed = db(app).and_then(|d| d.remove_hard(storage_provider(provider), &[target]));
-                if removed.is_err() {
-                    warn(app, "Failed to remove old disabled credential after login. You may see duplicate accounts.");
-                }
-            }
             let t = theme();
             chat_text(app, true, t.fg(ThemeColor::Success, &format!("{} Successfully logged in to {provider}", t.symbol("status.success"))));
             chat_text(app, false, t.fg(ThemeColor::Dim, &format!("Credentials saved to {}", app.paths.agent_db().display())));

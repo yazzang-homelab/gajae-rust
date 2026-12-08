@@ -2451,10 +2451,32 @@ pub async fn run_host_mode(mut args: Args, paths: Paths, cwd: PathBuf) -> Result
     if lifecycle.as_ref().is_some_and(host_lifecycle::Lifecycle::deferred) {
         return Err(fail_start(&mut args, "Existing-thread preparation requires a configured Slack notification target for this session to prove the existing-thread binding.".into()));
     }
-    let selection = match Selection::resolve(&args, &paths, &cwd) {
+    gjc_session::ownership::set_session_owner_surface(gjc_session::ownership::SessionOwnerBaseSurface::SdkHost);
+    gjc_session::ownership::set_session_owner_gjc_version(crate::VERSION);
+    let mut selection = match Selection::resolve(&args, &paths, &cwd) {
         Ok(selection) => selection,
         Err(message) => return Err(fail_start(&mut args, message)),
     };
+    if let Some(session) = selection.session.as_mut()
+        && !session.is_memory()
+    {
+        let ownership = gjc_session::claim_set::resolve_session_ownership(
+            gjc_session::claim_set::SessionOwnershipDecision::Claim {
+                surface: gjc_session::ownership::SessionOwnerBaseSurface::SdkHost.into(),
+                mode: None,
+            },
+        );
+        session.set_ownership(ownership);
+        let sid = session.session_id().to_string();
+        session.claim_set().bind(&sid);
+        if let Err(refusal) = session.claim_set().claim(&sid).await {
+            let msg = match refusal {
+                gjc_session::claim_set::ClaimRefusalError::Held(err) => err.operator_message,
+                gjc_session::claim_set::ClaimRefusalError::Ownership(err) => err.operator_message,
+            };
+            return Err(fail_start(&mut args, msg));
+        }
+    }
     let registry = gjc_session::ModelRegistry::load(&paths)?;
     // 암묵 로컬 provider(ollama·llama.cpp·lm-studio·omlx)를 기다리지 않고 찾는다(원본 `refreshInBackground("online-if-uncached")`,
     // `main.ts:748`·`sdk/session.ts:767`). 브로커가 띄운 호스트는 시작 중에 찾지 않는다(원본 `startOptionalModelRefresh`의 `deferred`).
@@ -2563,6 +2585,10 @@ pub async fn run_host_mode(mut args: Args, paths: Paths, cwd: PathBuf) -> Result
     }
     rt.shutdown_extensions().await;
     core.close(&mut rt).await;
+    if let Some(s) = rt.session.as_mut() {
+        s.claim_set().release_all();
+    }
+    gjc_session::ownership::persist_session_ownership_counters(true, crate::VERSION);
     if let Some(lifecycle) = &lifecycle {
         lifecycle.retract_ready();
     }

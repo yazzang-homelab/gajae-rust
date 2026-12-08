@@ -758,7 +758,7 @@ mod tests {
         };
         assert_eq!(reply(json!({"id": 3, "method": "initialize"}))["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(reply(json!({"id": 3, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}))["result"]["protocolVersion"], "2025-03-26");
-        assert_eq!(reply(json!({"id": 3, "method": "initialize", "params": {"protocolVersion": "1999"}}))["result"]["serverInfo"], json!({"name": "gjc-sdk-mcp", "version": "0.20.0"}));
+        assert_eq!(reply(json!({"id": 3, "method": "initialize", "params": {"protocolVersion": "1999"}}))["result"]["serverInfo"], json!({"name": "gjc-sdk-mcp", "version": "0.22.5"}));
         assert_eq!(reply(json!({"id": 4}))["error"], json!({"code": -32601, "message": "unknown_method:undefined"}));
         assert_eq!(reply(json!({"id": 4, "method": 5}))["error"]["message"], "unknown_method:5");
         assert_eq!(reply(json!({"id": 4, "method": "ping"}))["error"]["message"], "unknown_method:ping");

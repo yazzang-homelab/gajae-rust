@@ -489,6 +489,43 @@ fn bash_tool(settings: &Settings) -> gjc_tools::BashTool {
     gjc_tools::BashTool::new(settings.get_bool("async.enabled").unwrap_or(false)).with_output_budget(tail, head)
 }
 
+/// `#8037`: `WithMetaNotice` 스필 설정 (`tools.bashOutput*Bytes` / `tools.artifact*Bytes`).
+fn spill_config(settings: &Settings) -> gjc_tools::meta::SpillConfig {
+    let mut cfg = gjc_tools::meta::SpillConfig::default();
+    let kib = |key: &str| -> Option<usize> {
+        settings
+            .get(key)
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 1024.0).round() as usize)
+    };
+    if let Some(v) = kib("tools.artifactSpillThreshold") {
+        cfg.threshold = v;
+    }
+    if let Some(v) = kib("tools.readArtifactSpillThreshold") {
+        cfg.read_threshold = v;
+    }
+    if let Some(v) = kib("tools.artifactTailBytes") {
+        cfg.tail_bytes = v;
+    }
+    if let Some(v) = kib("tools.artifactHeadBytes") {
+        cfg.head_bytes = v;
+    }
+    if let Some(v) = settings.get("tools.artifactTailLines").and_then(serde_json::Value::as_u64) {
+        cfg.tail_lines = v as usize;
+    }
+    if let Some(v) = kib("tools.bashOutputTailBytes") {
+        cfg.bash_tail_bytes = v;
+    }
+    if let Some(v) = kib("tools.bashOutputHeadBytes") {
+        cfg.bash_head_bytes = v;
+    }
+    if let Some(v) = kib("tools.maxInlineResultBytes") {
+        cfg.max_inline_bytes = v;
+    }
+    cfg
+}
+
 /// edit 도구가 만들어질 때 원본이 던지는 오류(무효 `GJC_EDIT_VARIANT`·`edit.modelVariants`·`PI_EDIT_FUZZY*`)를 시작 전에 낸다.
 fn validate_edit_mode(args: &Args, settings: &Settings, model: &Model) -> Result<(), String> {
     let edit_active = !args.no_tools && args.tools.as_ref().is_none_or(|names| names.iter().any(|n| n.trim().eq_ignore_ascii_case("edit")));
@@ -1253,6 +1290,8 @@ impl Runtime {
         let asks = Arc::new(crate::ask::PendingAsks::new(&session_id));
         let pty = Arc::new(gjc_tools::pty::BashPtyBridge::new());
         scope.set_extension(gjc_tools::pty::EXTENSION_KEY, pty.clone());
+        let user_message_signal = Arc::new(gjc_tools::job::UserMessageSignal::new());
+        scope.set_extension(gjc_tools::job::USER_MESSAGE_SIGNAL_KEY, user_message_signal.clone());
         // 원본 시스템 프롬프트 준비(`system-prompt.ts` 706~727): 훑기가 5초 안에 끝나지 않으면 빈 트리로 가고 한 줄 경고를 낸다.
         let tree = gjc_session::workspace_tree::build_with_deadline(&cwd, gjc_session::workspace_tree::SCAN_TIMEOUT).unwrap_or_else(|| {
             if child.is_none() {
@@ -1334,7 +1373,9 @@ impl Runtime {
             customization: gjc_session::prompt::load_system_prompt_customization(paths),
             append_prompt: match &args.append_system_prompt {
                 Some(a) => gjc_session::prompt::resolve_prompt_input(a),
-                None => gjc_session::prompt::load_user_append_system_prompt(paths),
+                None => crate::host::host_lifecycle::discover_append_system_prompt_file(paths.agent_dir())
+                    .and_then(|p| crate::host::host_lifecycle::read_append_system_prompt_file(&p, None))
+                    .or_else(|| gjc_session::prompt::load_user_append_system_prompt(paths)),
             },
             discovery_active: mode != DiscoveryMode::Off,
             subagent_block: child.as_ref().map(|c| c.prompt_block.clone()),
@@ -1345,6 +1386,10 @@ impl Runtime {
         let skill_queue = SkillPromptQueue::new();
         skill_queue.set_session_id(Some(session_id.clone()));
         let workflow = crate::workflow_state::Store::new(&cwd, &session_id);
+        let extension_tools: Vec<Arc<dyn AgentTool>> = extension_tools
+            .into_iter()
+            .map(|t| crate::ask::guard_tool_for_ultragoal_ask(t, workflow.clone(), Some(paths.agent_dir().to_path_buf())))
+            .collect();
         let session_file = session.as_ref().filter(|s| !s.is_memory()).map(|s| s.file().to_path_buf());
         let sidecar = crate::sidecar::BackgroundSidecar::new(crate::sidecar::Sidecar::new(&cwd, &session_id, session_file.as_deref(), paths.config_root()));
         let workflow_hooks = crate::workflow_state::Hooks::new(workflow.clone(), toolset.clone());
@@ -1360,10 +1405,13 @@ impl Runtime {
         let subagents: Option<Arc<subagent::Hub>> = child.is_none().then(subagent::Hub::new);
         let irc_inbox = child.as_ref().map(|c| c.inbox.clone()).or_else(|| subagents.as_ref().map(|h| h.main_inbox()));
         let steering: QueueFn = {
-            let (host, queue, reminder_scope, goal_steer, ext) = (host_steering.clone(), skill_queue.clone(), scope.clone(), goal_steer.clone(), extensions.clone());
+            let (host, queue, reminder_scope, goal_steer, ext, user_sig) = (host_steering.clone(), skill_queue.clone(), scope.clone(), goal_steer.clone(), extensions.clone(), user_message_signal.clone());
             Arc::new(move || {
                 let host = host.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 let mut taken = host.map(|f| f()).unwrap_or_default();
+                if !taken.is_empty() {
+                    user_sig.notify_steering();
+                }
                 // 확장 `sendMessage({deliverAs: "steer"})`(원본 `agent.steer`).
                 taken.append(&mut ext.take_steers());
                 taken.append(&mut goal_steer.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
@@ -1379,10 +1427,11 @@ impl Runtime {
         };
         // 원본 `resolveEditMode`의 입력: 설정(`edit.*`·`readHashLines`·`readLineNumbers`)과 현재 모델(`공급자/id`).
         let edit_mode = gjc_tools::EditModeContext::new(edit_settings(&settings), Some(format!("{}/{}", model.provider, model.id)));
+        let spill = spill_config(&settings);
         let (todo, todo_tool) = gjc_tools::shared_todo_write(session_file.is_some());
         let tools: Vec<Arc<dyn AgentTool>> = if let Some(spec) = &child {
             // 하위 에이전트: 같은 도구 조립에서 숨은 도구·`move_session`·`ask`가 빠지고 `irc`·`yield`·`report_metric`이 붙는다.
-            let mut all = gjc_tools::builtin_tools_with(edit_mode.clone(), bash_tool(&settings)).unwrap_or_else(|e| {
+            let mut all = gjc_tools::builtin_tools_with_config(edit_mode.clone(), bash_tool(&settings), spill.clone()).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1)
             });
@@ -1410,7 +1459,7 @@ impl Runtime {
             toolset.install(Vec::new(), Vec::new(), &[]);
             Vec::new()
         } else {
-            let mut all = gjc_tools::builtin_tools_with(edit_mode.clone(), bash_tool(&settings)).unwrap_or_else(|e| {
+            let mut all = gjc_tools::builtin_tools_with_config(edit_mode.clone(), bash_tool(&settings), spill.clone()).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1)
             });
@@ -1545,7 +1594,7 @@ impl Runtime {
                 let placed: Vec<(Arc<dyn AgentTool>, &str, bool)> = vec![
                     (wrap(Arc::new(gjc_tools::DebugTool::new(debug_on))), "job", false),
                     (wrap(Arc::new(gjc_tools::BisectTool)), "job", false),
-                    (wrap(Arc::new(gjc_tools::EvalTool::new(tool_lookup.clone(), eval_js.clone(), eval_py.clone(), eval_backends, session_file.clone()))), "job", false),
+                    (wrap(Arc::new(gjc_tools::EvalTool::new(tool_lookup.clone(), eval_js.clone(), eval_py.clone(), eval_backends, session_file.clone()).with_scoped_lookup(ttsr.scoped_tool_lookup(toolset.clone())))), "job", false),
                     (wrap(Arc::new(gjc_tools::PythonTool::new(eval_py.clone(), tool_lookup.clone(), session_file.clone()))), "job", false),
                     (wrap(gjc_tools::SshTool::shared(paths.config_root().to_path_buf(), paths.agent_dir().to_path_buf(), paths.home().to_path_buf())), "job", false),
                     // 원본 `lsp.enabled`(기본 켜짐)가 꺼지면 도구가 레지스트리에 없다.
@@ -2433,8 +2482,10 @@ impl Runtime {
         let model_ref = format!("{}/{}", self.cfg.model.provider, self.cfg.model.id);
         let thinking = self.cfg.options.reasoning.map(|e| e.as_str().to_string());
         let tier = self.cfg.options.service_tier.clone();
+        let mut cleared_session_id: Option<String> = None;
         if let Some(s) = self.session.as_mut() {
             let id = s.session_id().to_string();
+            cleared_session_id = Some(id.clone());
             let written = s
                 .flush()
                 .and_then(|()| {
@@ -2447,6 +2498,9 @@ impl Runtime {
             if let Err(e) = written {
                 eprintln!("Warning: failed to persist session entry: {e}");
             }
+        }
+        if let Some(id) = cleared_session_id {
+            self.extensions.emit_session_context_clear(&id);
         }
         self.history.clear();
         // 프롬프트 접두사 지문도 처음부터 다시 낸다(실측: 지운 뒤 첫 응답의 `promptPrefix.change`는 `initial`).
@@ -2713,6 +2767,16 @@ impl Runtime {
 
     /// 프롬프트 하나를 넣고 실행이 끝날 때까지 돌린다. 프롬프트를 넣기 전에 취소되면 `None`이다.
     pub async fn prompt(&mut self, prompt: Message, cancel: &Cancel, port: &mut dyn Port) -> Option<Done> {
+        self.ttsr.on_prompt_start();
+        if let Some(sig) = self
+            .cfg
+            .scope
+            .as_ref()
+            .and_then(|s| s.extension(gjc_tools::job::USER_MESSAGE_SIGNAL_KEY))
+            .and_then(|e| e.downcast::<gjc_tools::job::UserMessageSignal>().ok())
+        {
+            sig.notify_follow_up();
+        }
         self.run_prompt(prompt, cancel, port, RunKind::Prompt).await
     }
 
@@ -3467,7 +3531,7 @@ impl Runtime {
                 }
                 let opts = gjc_tools::file_mention::MentionOptions {
                     auto_resize_images: settings.get_bool("images.autoResize").unwrap_or(true),
-                    use_hash_lines: self.edit_mode.display(gjc_tools::edit_mode::DisplayOptions::default()).hash_lines,
+                    use_hash_lines: false,
                     max_inline_bytes: settings.get("tools.fileMentionInlineBytes").and_then(serde_json::Value::as_f64).map(|kib| (kib * 1024.0) as usize),
                     recently_shown,
                 };

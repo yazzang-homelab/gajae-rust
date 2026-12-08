@@ -76,8 +76,8 @@ use output::Out;
 use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 
 pub const APP_NAME: &str = "gjcn";
-/// 원본 패키지 버전(`gajae-code` 0.20.0). `--help`·`--version`은 원본과 같은 문자열을 낸다.
-pub const VERSION: &str = "0.20.0";
+/// 원본 패키지 버전(`gajae-code` 0.22.5). `--help`·`--version`은 원본과 같은 문자열을 낸다.
+pub const VERSION: &str = "0.22.5";
 
 /// 원본 `BARE_RESUME_*_ERROR`(`main.ts`).
 const BARE_RESUME_CONFLICT_ERROR: &str = "--resume without a session cannot be combined with --continue, --fork, or --no-session.";
@@ -544,6 +544,13 @@ fn run(args: Args, out: &mut Out) -> Result<u8, String> {
     if args.mode.as_deref() == Some("acp") {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| format!("cannot start runtime: {e}"))?;
         return runtime.block_on(async { let code = acp::run_acp_mode(args, paths, cwd).await; gjc_tools::lsp::client::shutdown_all().await; gjc_mcp::shutdown_all().await; code });
+    }
+
+    // `#8140`/`#8141`/`#8187`: non-ACP `--mcp-config <symlink>` stderr warning (upstream `main.ts:1812-1815`).
+    if let Some(mcp_config) = args.mcp_config.as_deref()
+        && let Some(symlink) = gjc_mcp::find_exact_mcp_config_path_symlink(std::path::Path::new(mcp_config))
+    {
+        eprintln!("{}", yellow(&format!("Warning: {}", gjc_mcp::format_exact_mcp_config_symlink_warning(&symlink))));
     }
 
     // 호스트 모드는 stdin을 읽지 않고, 프롬프트는 SDK 연결로만 받는다.

@@ -123,11 +123,16 @@ pub fn builtin_tools() -> Vec<Arc<dyn AgentTool>> {
 /// 무효 환경 변수(`GJC_EDIT_VARIANT`·`PI_EDIT_FUZZY*`)는 원본 `EditTool` 생성자처럼 여기서 오류가 된다.
 /// `bash`는 설정(`async.enabled`)을 반영해 만든 것을 받는다.
 pub fn builtin_tools_with(ctx: Arc<EditModeContext>, bash: BashTool) -> Result<Vec<Arc<dyn AgentTool>>, String> {
+    builtin_tools_with_config(ctx, bash, meta::SpillConfig::default())
+}
+
+/// [`builtin_tools_with`] with explicit [`meta::SpillConfig`] (`#8037`: `tools.bashOutput*Bytes` / `tools.artifact*Bytes`).
+pub fn builtin_tools_with_config(ctx: Arc<EditModeContext>, bash: BashTool, spill: meta::SpillConfig) -> Result<Vec<Arc<dyn AgentTool>>, String> {
     let read = ReadTool { ctx: Some(ctx.clone()), ..ReadTool::default() };
     let search = SearchTool { ctx: Some(ctx.clone()) };
     let tools: [Arc<dyn AgentTool>; 6] =
         [Arc::new(read), Arc::new(bash), Arc::new(EditTool::with_context(ctx)?), Arc::new(WriteTool), Arc::new(search), Arc::new(FindTool)];
-    Ok(tools.into_iter().map(meta::WithMetaNotice::wrap).collect())
+    Ok(tools.into_iter().map(|t| meta::WithMetaNotice::wrap_with_config(t, spill.clone())).collect())
 }
 
 /// 이름으로 새 도구 인스턴스를 만든다(대소문자 구분 없음, 앞뒤 공백 무시). 모르는 이름은 `None`.

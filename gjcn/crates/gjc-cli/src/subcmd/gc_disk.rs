@@ -29,7 +29,7 @@ const MARK_REMARK_ROUNDS: usize = 2;
 const MARK_QUIESCENCE_MS: u64 = 50;
 const MAX_WALK_ENTRIES: usize = 200_000;
 const MAX_RENDERED: usize = 20;
-const RUNNING_VERSION: &str = "0.20.0";
+const RUNNING_VERSION: &str = "0.22.5";
 const SURFACES: [&str; 5] = ["sessions", "blobs", "artifacts", "natives", "backups"];
 
 struct Policy {

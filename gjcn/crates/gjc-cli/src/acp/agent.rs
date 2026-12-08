@@ -187,7 +187,7 @@ pub struct Agent {
 }
 
 /// 이식 대상 원본(gajae-code TS)의 버전. 호스트 모드와 같은 값을 알린다.
-const ORIGINAL_VERSION: &str = "0.20.0";
+const ORIGINAL_VERSION: &str = "0.22.5";
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(60);
 /// `admitted` 상태 또는 ack 지연 시 `turn.result`를 다시 조회하는 기본 간격(#7867).
