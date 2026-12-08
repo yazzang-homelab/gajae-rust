@@ -98,7 +98,7 @@ impl Editor {
             || data == "\x1b[13;2~"
             || m("tui.input.newLine")
             || (utf16_len(data) > 1 && data.contains('\x1b') && data.contains('\r'))
-            || data == "\n"
+            || is_bare_line_feed(data)
         {
             if self.should_submit_on_backslash_enter(data) {
                 self.handle_backspace();
@@ -106,7 +106,7 @@ impl Editor {
                 return;
             }
             self.add_new_line();
-        } else if m("tui.input.submit") || data == "\n" {
+        } else if m("tui.input.submit") {
             if self.disable_submit {
                 return;
             }
@@ -205,7 +205,7 @@ impl Editor {
         }
         let nav = m("tui.select.up") || m("tui.select.down") || m("tui.select.pageUp") || m("tui.select.pageDown");
         let tab = m("tui.input.tab");
-        let submit = m("tui.input.submit") || data == "\n";
+        let submit = m("tui.input.submit") && !is_bare_line_feed(data);
         if !(nav || submit || tab) {
             return false;
         }

@@ -180,7 +180,8 @@ impl Editor {
         self.history_index = -1;
         self.reset_kill_sequence();
         self.record_undo_state();
-        let normalized = nfc(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        let unified = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = if unified.is_ascii() { unified } else { nfc(&unified) };
         let lines: Vec<&str> = normalized.split('\n').collect();
         if lines.len() == 1 {
             let (line, col) = insert_text_nfc_at(self.cur_line(), self.state.cursor_col, &normalized);
@@ -192,17 +193,29 @@ impl Editor {
             let before_cursor = &current_line[..self.state.cursor_col];
             let after_cursor = &current_line[self.state.cursor_col..];
             let mut new_lines: Vec<String> = self.state.lines[..self.state.cursor_line].to_vec();
-            new_lines.push(nfc(&format!("{before_cursor}{}", lines[0])));
+            let first = if before_cursor.is_ascii() && lines[0].is_ascii() {
+                format!("{before_cursor}{}", lines[0])
+            } else {
+                nfc(&format!("{before_cursor}{}", lines[0]))
+            };
+            new_lines.push(first);
             for l in &lines[1..lines.len() - 1] {
                 new_lines.push((*l).to_string());
             }
-            let final_line_before_after = nfc(lines[lines.len() - 1]);
-            new_lines.push(nfc(&format!("{final_line_before_after}{after_cursor}")));
+            let last_src = lines[lines.len() - 1];
+            let final_line_before_after = if last_src.is_ascii() { last_src.to_string() } else { nfc(last_src) };
+            let last = if final_line_before_after.is_ascii() && after_cursor.is_ascii() {
+                format!("{final_line_before_after}{after_cursor}")
+            } else {
+                nfc(&format!("{final_line_before_after}{after_cursor}"))
+            };
+            new_lines.push(last);
             new_lines.extend(self.state.lines[self.state.cursor_line + 1..].iter().cloned());
             self.state.lines = new_lines;
             self.state.cursor_line += lines.len() - 1;
             self.set_cursor_col(final_line_before_after.len());
         }
+        self.bump_document_version();
         self.emit_change();
     }
 
@@ -301,6 +314,14 @@ impl Editor {
         self.state.lines.insert(li + 1, after);
         self.state.cursor_line += 1;
         self.set_cursor_col(0);
+
+        // The completion token ended with the old line; a list left open would
+        // swallow the next Enter (`3e6ccef95e`).
+        if self.autocomplete_state.is_some() {
+            self.cancel_autocomplete(false);
+            self.events.push(EditorEvent::AutocompleteUpdate);
+        }
+
         self.emit_change();
     }
 

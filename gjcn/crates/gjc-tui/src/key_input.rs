@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::keys::{self, KeyEventType, ParsedKittyResult};
 
+pub use crate::keys::is_bare_line_feed;
+
 const KITTY_MOD_SHIFT: u32 = 1;
 const KITTY_MOD_ALT: u32 = 2;
 const KITTY_MOD_CTRL: u32 = 4;
@@ -92,6 +94,14 @@ pub struct ParsedKeyId {
 }
 
 fn has_control_chars(data: &str) -> bool {
+    let bytes = data.as_bytes();
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        return b < 32 || b == 0x7f;
+    }
+    if data.is_ascii() {
+        return bytes.iter().any(|&b| b < 32 || b == 0x7f);
+    }
     data.chars().any(|c| {
         let code = c as u32;
         code < 32 || code == 0x7f || (0x80..=0x9f).contains(&code)
@@ -180,30 +190,315 @@ const KOREAN_DUBEOLSIK: &[(char, &str)] = &[
     ('ㅠ', "b"), ('ㅡ', "m"), ('ㅣ', "l"),
 ];
 
-/// kitty 모드에서 한글 두벌식 자모 입력을 영문 단축키 자리로 매칭한다.
-fn matches_korean_dubeolsik_kitty(data: &str, key_id: &str) -> bool {
-    let Some(event) = keys::parse_kitty_sequence(data) else { return false };
+const SINGLE_BYTE_ASCII_PRINTABLE: [&str; 94] = [
+    "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/", "0", "1", "2", "3",
+    "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?", "@", "A", "B", "C", "D", "E", "F",
+    "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y",
+    "Z", "[", "\\", "]", "^", "_", "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l",
+    "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~",
+];
+
+const CTRL_LETTERS: [&str; 26] = [
+    "ctrl+a", "ctrl+b", "ctrl+c", "ctrl+d", "ctrl+e", "ctrl+f", "ctrl+g", "ctrl+h", "ctrl+i",
+    "ctrl+j", "ctrl+k", "ctrl+l", "ctrl+m", "ctrl+n", "ctrl+o", "ctrl+p", "ctrl+q", "ctrl+r",
+    "ctrl+s", "ctrl+t", "ctrl+u", "ctrl+v", "ctrl+w", "ctrl+x", "ctrl+y", "ctrl+z",
+];
+
+pub(crate) const SHIFTED_ASCII_LETTERS: [&str; 26] = [
+    "shift+a", "shift+b", "shift+c", "shift+d", "shift+e", "shift+f", "shift+g", "shift+h",
+    "shift+i", "shift+j", "shift+k", "shift+l", "shift+m", "shift+n", "shift+o", "shift+p",
+    "shift+q", "shift+r", "shift+s", "shift+t", "shift+u", "shift+v", "shift+w", "shift+x",
+    "shift+y", "shift+z",
+];
+
+#[inline]
+fn single_byte_parse_key(code: u8) -> Option<&'static str> {
+    match code {
+        0x1b => Some("escape"),
+        0x09 => Some("tab"),
+        0x0d | 0x0a => Some("enter"),
+        0x00 => Some("ctrl+space"),
+        0x20 => Some("space"),
+        0x7f | 0x08 => Some("backspace"),
+        28 => Some("ctrl+\\"),
+        29 => Some("ctrl+]"),
+        30 => Some("ctrl+^"),
+        31 => Some("ctrl+_"),
+        1..=26 => Some(CTRL_LETTERS[(code - 1) as usize]),
+        33..=126 => Some(SINGLE_BYTE_ASCII_PRINTABLE[(code - 33) as usize]),
+        _ => None,
+    }
+}
+
+#[inline]
+fn single_byte_canonical_match_key(code: u8) -> Option<&'static str> {
+    if code.is_ascii_uppercase() {
+        return Some(SHIFTED_ASCII_LETTERS[(code - b'A') as usize]);
+    }
+    single_byte_parse_key(code)
+}
+
+fn format_with_modifiers(modifier: u32, key_name: &str) -> String {
+    if modifier == 0 {
+        return key_name.to_string();
+    }
+    let has_alt = (modifier & KITTY_MOD_ALT) != 0;
+    let has_shift = (modifier & KITTY_MOD_SHIFT) != 0;
+    let mut result = String::with_capacity(key_name.len() + 16);
+    if has_alt && has_shift {
+        result.push_str("alt+shift+");
+    } else if has_shift {
+        result.push_str("shift+");
+    }
+    if (modifier & KITTY_MOD_CTRL) != 0 {
+        result.push_str("ctrl+");
+    }
+    if has_alt && !has_shift {
+        result.push_str("alt+");
+    }
+    if (modifier & KITTY_MOD_SUPER) != 0 {
+        result.push_str("super+");
+    }
+    result.push_str(key_name);
+    result
+}
+
+fn normalize_canonical_base_key(raw_key: &str) -> Option<&'static str> {
+    let bytes = raw_key.as_bytes();
+    if bytes.len() == 1 {
+        let code = bytes[0];
+        if !(0x21..=0x7e).contains(&code) {
+            return None;
+        }
+        let lower = code.to_ascii_lowercase();
+        return Some(SINGLE_BYTE_ASCII_PRINTABLE[(lower - 33) as usize]);
+    }
+    if !raw_key.is_ascii() {
+        return None;
+    }
+    if raw_key.eq_ignore_ascii_case("plus") {
+        return Some("+");
+    }
+    if raw_key.eq_ignore_ascii_case("esc") || raw_key.eq_ignore_ascii_case("escape") {
+        return Some("escape");
+    }
+    if raw_key.eq_ignore_ascii_case("return") || raw_key.eq_ignore_ascii_case("enter") {
+        return Some("enter");
+    }
+    if raw_key.eq_ignore_ascii_case("pageup") {
+        return Some("pageUp");
+    }
+    if raw_key.eq_ignore_ascii_case("pagedown") {
+        return Some("pageDown");
+    }
+    const NAMED: &[&str] = &[
+        "space", "tab", "backspace", "insert", "delete", "clear", "home", "end",
+        "up", "down", "left", "right", "f1", "f2", "f3", "f4", "f5", "f6",
+        "f7", "f8", "f9", "f10", "f11", "f12",
+    ];
+    NAMED.iter().copied().find(|&name| raw_key.eq_ignore_ascii_case(name))
+}
+
+/// Normalize a key identifier into the canonical `parse_key()` output format.
+/// Returns `None` for invalid key IDs.
+pub fn canonicalize_key_id(key_id: &str) -> Option<String> {
+    let s = key_id.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (prefix, forced_key_plus): (&str, bool) = if s == "+" {
+        ("", true)
+    } else if let Some(stripped) = s.strip_suffix("++") {
+        if stripped.is_empty() || stripped.ends_with('+') {
+            return None;
+        }
+        (stripped, true)
+    } else {
+        (s, false)
+    };
+
+    let mut modifier: u32 = 0;
+    let mut key: Option<&str> = if forced_key_plus { Some("+") } else { None };
+    let part_count = prefix.split('+').count();
+
+    for (i, raw_part) in prefix.split('+').enumerate() {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            if forced_key_plus && i + 1 == part_count {
+                continue;
+            }
+            return None;
+        }
+        if part.eq_ignore_ascii_case("ctrl") {
+            if (!forced_key_plus && key.is_some()) || (modifier & KITTY_MOD_CTRL) != 0 {
+                return None;
+            }
+            modifier |= KITTY_MOD_CTRL;
+        } else if part.eq_ignore_ascii_case("shift") {
+            if (!forced_key_plus && key.is_some()) || (modifier & KITTY_MOD_SHIFT) != 0 {
+                return None;
+            }
+            modifier |= KITTY_MOD_SHIFT;
+        } else if part.eq_ignore_ascii_case("alt")
+            || part.eq_ignore_ascii_case("option")
+            || part.eq_ignore_ascii_case("meta")
+        {
+            if (!forced_key_plus && key.is_some()) || (modifier & KITTY_MOD_ALT) != 0 {
+                return None;
+            }
+            modifier |= KITTY_MOD_ALT;
+        } else if part.eq_ignore_ascii_case("command")
+            || part.eq_ignore_ascii_case("cmd")
+            || part.eq_ignore_ascii_case("super")
+        {
+            if (!forced_key_plus && key.is_some()) || (modifier & KITTY_MOD_SUPER) != 0 {
+                return None;
+            }
+            modifier |= KITTY_MOD_SUPER;
+        } else {
+            if key.is_some() {
+                return None;
+            }
+            key = Some(part);
+        }
+    }
+
+    let canonical_base = normalize_canonical_base_key(key?)?;
+    Some(format_with_modifiers(modifier, canonical_base))
+}
+
+#[inline]
+fn is_escape_edge_case_requiring_native_match(data: &str) -> bool {
+    let b = data.as_bytes();
+    if b.len() < 2 {
+        return false;
+    }
+    // Unwrapped double-ESC (e.g. "\x1b\x1b" or "\x1b\x1ba") differs between parse_key and matches_key.
+    if b[1] == 0x1b && (b.len() < 3 || (b[2] != b'[' && b[2] != b'O')) {
+        return true;
+    }
+    // Kitty CSI-u with an explicit ;text third field or :shifted/:base_layout key subfields
+    // can differ between parse_key (single canonical result) and matches_key (multi-candidate match).
+    if b.len() >= 5 && b[1] == b'[' && b[b.len() - 1] == b'u' {
+        let key_end = match b[2..].iter().position(|&c| c == b';') {
+            Some(first_semi) => {
+                if b[2 + first_semi + 1..].contains(&b';') {
+                    return true;
+                }
+                2 + first_semi
+            }
+            None => b.len() - 1,
+        };
+        if b[2..key_end].contains(&b':') {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn korean_dubeolsik_base_key(codepoint: u32) -> Option<&'static str> {
+    if !(0x3131..=0x3163).contains(&codepoint) {
+        return None;
+    }
+    let ch = char::from_u32(codepoint)?;
+    KOREAN_DUBEOLSIK.iter().find(|&&(c, _)| c == ch).map(|&(_, base)| base)
+}
+
+/// Leading CSI-u codepoint prefix check (fast reject for non-Hangul inputs) + Korean Dubeolsik resolution.
+fn resolve_korean_dubeolsik_kitty_key(data: &str) -> Option<String> {
+    let b = data.as_bytes();
+    if b.len() < 4 || b[0] != 0x1b || b[1] != b'[' || b[b.len() - 1] != b'u' {
+        return None;
+    }
+    // Fast leading `^\x1b\[(\d+)[:;u]` scan.
+    let mut i = 2usize;
+    let mut cp: u32 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        cp = cp.checked_mul(10)?.checked_add(u32::from(b[i] - b'0'))?;
+        i += 1;
+    }
+    if i == 2 || i >= b.len() || !matches!(b[i], b':' | b';' | b'u') {
+        return None;
+    }
+    let base_key = korean_dubeolsik_base_key(cp)?;
+
+    let event = keys::parse_kitty_sequence(data)?;
     if event.event_type == Some(KeyEventType::Release) || event.base_layout_key.is_some() {
-        return false;
+        return None;
     }
-    let Some(ch) = u32::try_from(event.codepoint).ok().and_then(char::from_u32) else { return false };
-    let Some(&(_, base)) = KOREAN_DUBEOLSIK.iter().find(|(c, _)| *c == ch) else { return false };
-    let Some(expected) = parse_key_id(key_id) else { return false };
-    if !expected.modifiers.iter().any(|m| matches!(m, KeyModifier::Alt | KeyModifier::Ctrl | KeyModifier::Super))
-        || expected.base_key != base
-    {
-        return false;
+    let effective_mod = event.modifier & !KITTY_LOCK_MASK;
+    if (effective_mod & (KITTY_MOD_ALT | KITTY_MOD_CTRL | KITTY_MOD_SUPER)) == 0 {
+        return None;
     }
-    let mut mask = 0;
-    for m in &expected.modifiers {
-        mask |= match m {
-            KeyModifier::Shift => KITTY_MOD_SHIFT,
-            KeyModifier::Alt => KITTY_MOD_ALT,
-            KeyModifier::Ctrl => KITTY_MOD_CTRL,
-            KeyModifier::Super => KITTY_MOD_SUPER,
+    if (effective_mod & !(KITTY_MOD_SHIFT | KITTY_MOD_ALT | KITTY_MOD_CTRL | KITTY_MOD_SUPER)) != 0 {
+        return None;
+    }
+    Some(format_with_modifiers(effective_mod, base_key))
+}
+
+/// Resolved canonical key match candidates for fast keybinding dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyMatchCandidates {
+    pub primary: Option<String>,
+    pub secondary: Option<String>,
+    pub use_fallback: bool,
+}
+
+/// Resolve input data to primary/secondary canonical key names using global kitty/WT state.
+pub fn resolve_key_match_candidates(data: &str) -> KeyMatchCandidates {
+    resolve_key_match_candidates_with(data, is_kitty_protocol_active(), is_windows_terminal_session())
+}
+
+/// Resolve input data to primary/secondary canonical key names with explicit state.
+pub fn resolve_key_match_candidates_with(data: &str, kitty: bool, windows_terminal: bool) -> KeyMatchCandidates {
+    let b = data.as_bytes();
+    if b.len() == 1 {
+        let code = b[0];
+        if code > 0x7f {
+            return KeyMatchCandidates { primary: None, secondary: None, use_fallback: false };
+        }
+        if code == 0x08 {
+            return KeyMatchCandidates {
+                primary: Some(if windows_terminal { "ctrl+backspace" } else { "backspace" }.to_string()),
+                secondary: None,
+                use_fallback: false,
+            };
+        }
+        return KeyMatchCandidates {
+            primary: single_byte_canonical_match_key(code).map(str::to_string),
+            secondary: match code {
+                0x00 => Some("ctrl+@".to_string()),
+                0x1f => Some("ctrl+-".to_string()),
+                _ => None,
+            },
+            use_fallback: false,
         };
     }
-    (event.modifier & !KITTY_LOCK_MASK) == mask
+    if b.is_empty() || b[0] != 0x1b {
+        return KeyMatchCandidates { primary: None, secondary: None, use_fallback: false };
+    }
+    if is_escape_edge_case_requiring_native_match(data) {
+        return KeyMatchCandidates { primary: None, secondary: None, use_fallback: true };
+    }
+    if let Some(parsed) = keys::parse_key(data, kitty) {
+        return KeyMatchCandidates {
+            primary: Some(parsed),
+            secondary: (!kitty && data == "\x1b\x1f").then(|| "ctrl+alt+-".to_string()),
+            use_fallback: false,
+        };
+    }
+    KeyMatchCandidates {
+        primary: resolve_korean_dubeolsik_kitty_key(data),
+        secondary: None,
+        use_fallback: false,
+    }
+}
+
+/// 한글 두벌식 자모 CSI-u 입력을 영문 단축키 자리로 매칭한다(kitty 비활성 때도 허용: iTerm2 CSI-u 등).
+fn matches_korean_dubeolsik_kitty(data: &str, key_id: &str) -> bool {
+    let Some(resolved) = resolve_korean_dubeolsik_kitty_key(data) else { return false };
+    canonicalize_key_id(key_id).as_deref() == Some(resolved.as_str())
 }
 
 /// 전역 kitty 상태를 쓰는 `matchesKey`.
@@ -220,12 +515,57 @@ pub fn matches_key_with(data: &str, key_id: &str, kitty: bool, windows_terminal:
         if key_id == "backspace" {
             return matches_raw_backspace_with(data, 0, windows_terminal) == Some(true);
         }
+        return canonicalize_key_id(key_id).as_deref() == Some("backspace");
     }
-    keys::matches_key(data, key_id, kitty) || (kitty && matches_korean_dubeolsik_kitty(data, key_id))
+    let b = data.as_bytes();
+    if b.len() == 1 {
+        let code = b[0];
+        if code > 0x7f {
+            return false;
+        }
+        let Some(canonical) = canonicalize_key_id(key_id) else { return false };
+        if single_byte_canonical_match_key(code) == Some(canonical.as_str()) {
+            return true;
+        }
+        if code == 0x00 {
+            return canonical == "ctrl+@";
+        }
+        if code == 0x1f {
+            return canonical == "ctrl+-";
+        }
+        return false;
+    }
+    if b.is_empty() || b[0] != 0x1b {
+        return false;
+    }
+    if !is_escape_edge_case_requiring_native_match(data) {
+        let Some(canonical) = canonicalize_key_id(key_id) else { return false };
+        if let Some(parsed) = keys::parse_key(data, kitty) {
+            if canonical == parsed {
+                return true;
+            }
+            if !kitty && data == "\x1b\x1f" && canonical == "ctrl+alt+-" {
+                return true;
+            }
+            return false;
+        }
+        return resolve_korean_dubeolsik_kitty_key(data).as_deref() == Some(canonical.as_str());
+    }
+    // Not gated on kitty: terminals can send CSI-u without the Kitty protocol
+    // (iTerm2's "Report modifiers using CSI u"), the native matcher already accepts
+    // Latin CSI-u in that mode, and a Hangul jamo codepoint is unambiguous.
+    keys::matches_key(data, key_id, kitty) || matches_korean_dubeolsik_kitty(data, key_id)
 }
 
 /// 전역 kitty 상태를 쓰는 `parseKey`.
 pub fn parse_key(data: &str) -> Option<String> {
+    let b = data.as_bytes();
+    if b.len() == 1 {
+        return single_byte_parse_key(b[0]).map(str::to_string);
+    }
+    if b.is_empty() || b[0] != 0x1b {
+        return None;
+    }
     keys::parse_key(data, is_kitty_protocol_active())
 }
 
@@ -254,7 +594,14 @@ pub fn is_key_release(data: &str) -> bool {
 }
 
 pub fn is_key_release_with(data: &str, kitty: bool) -> bool {
-    kitty && !data.contains("\x1b[200~") && is_kitty_event(data, b'3')
+    let b = data.as_bytes();
+    kitty
+        && b.len() >= 6
+        && b[0] == 0x1b
+        && b[1] == b'['
+        && b[b.len() - 3] == b':'
+        && b[b.len() - 2] == b'3'
+        && is_kitty_event(data, b'3')
 }
 
 pub fn is_key_repeat(data: &str) -> bool {
@@ -262,7 +609,14 @@ pub fn is_key_repeat(data: &str) -> bool {
 }
 
 pub fn is_key_repeat_with(data: &str, kitty: bool) -> bool {
-    kitty && !data.contains("\x1b[200~") && is_kitty_event(data, b'2')
+    let b = data.as_bytes();
+    kitty
+        && b.len() >= 6
+        && b[0] == 0x1b
+        && b[1] == b'['
+        && b[b.len() - 3] == b':'
+        && b[b.len() - 2] == b'2'
+        && is_kitty_event(data, b'2')
 }
 
 fn is_valid_protocol_number(v: u64) -> bool {
@@ -384,6 +738,10 @@ fn char_from(v: u64) -> Option<char> {
 }
 
 fn decode_kitty_printable(data: &str) -> Option<String> {
+    let b = data.as_bytes();
+    if b.len() < 4 || b[0] != 0x1b || b[1] != b'[' || b[b.len() - 1] != b'u' {
+        return None;
+    }
     let m = match_csi_u(data)?;
     let codepoint = parse_num(m.codepoint);
     if !is_valid_protocol_number(codepoint) {
@@ -455,7 +813,11 @@ fn decode_kitty_printable(data: &str) -> Option<String> {
 
 /// xterm `modifyOtherKeys` 꼴 `CSI 27 ; 수식어 ; 키코드 ~`를 해석한다.
 fn parse_modify_other_keys(data: &str) -> Option<(u32, u64)> {
-    let rest = data.strip_prefix("\x1b[27;")?.strip_suffix('~')?;
+    let b = data.as_bytes();
+    if b.len() < 9 || b[0] != 0x1b || b[1] != b'[' || b[2] != b'2' || b[3] != b'7' || b[4] != b';' || b[b.len() - 1] != b'~' {
+        return None;
+    }
+    let rest = &data[5..data.len() - 1];
     let (a, b) = rest.split_once(';')?;
     if a.is_empty() || b.is_empty() || !a.bytes().all(|c| c.is_ascii_digit()) || !b.bytes().all(|c| c.is_ascii_digit()) {
         return None;
@@ -481,17 +843,33 @@ fn decode_modify_other_keys_printable(data: &str) -> Option<String> {
 
 /// 터미널 입력이 나타내는 출력 가능 글자(kitty CSI-u 우선, 다음 modifyOtherKeys).
 pub fn decode_printable_key(data: &str) -> Option<String> {
+    let b = data.as_bytes();
+    if b.len() < 4 || b[0] != 0x1b {
+        return None;
+    }
     decode_kitty_printable(data).or_else(|| decode_modify_other_keys_printable(data))
 }
 
 /// 원시 입력에서 출력 가능 글자를 뽑는다(텍스트 입력 컴포넌트용).
 pub fn extract_printable_text(data: &str) -> Option<String> {
-    if let Some(p) = decode_printable_key(data)
+    let b = data.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    if b.len() == 1 {
+        let code = b[0];
+        if (0x20..=0x7e).contains(&code) {
+            return Some(data.to_string());
+        }
+        return None;
+    }
+    if b[0] == 0x1b
+        && let Some(p) = decode_printable_key(data)
         && !has_control_chars(&p)
     {
         return Some(p);
     }
-    if data.is_empty() || has_control_chars(data) {
+    if has_control_chars(data) {
         return None;
     }
     Some(data.to_string())

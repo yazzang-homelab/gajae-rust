@@ -195,6 +195,7 @@ fn 세션_선택기가_일치한다() {
                         json!({"kind": "selected", "path": path, "action": if action == ResumeAction::ContinueTail { "continue-tail" } else { "open-idle" }})
                     }
                     SessionSelection::Cancelled => json!({"kind": "cancelled"}),
+                    SessionSelection::ForkHeld { path, .. } => json!({"kind": "fork", "path": path}),
                 };
                 e_selection.borrow_mut().push(json!(["selection", v]));
             }));

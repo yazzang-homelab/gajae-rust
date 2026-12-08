@@ -29,6 +29,7 @@ pub mod queue_pane;
 pub mod provider_onboarding_selector;
 pub mod read_tool_group;
 pub mod queued_message_selector;
+pub mod session_held_warning;
 pub mod session_selector;
 pub mod settings_selector;
 pub mod smart_routing_panel;

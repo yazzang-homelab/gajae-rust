@@ -17,5 +17,10 @@ pub mod settings_defs;
 pub mod ui_language;
 pub mod status_line;
 pub mod components;
+pub use components::session_held_warning::{
+    CANCEL_OPTION, CONTINUE_OPTION, FORK_OPTION, HeldSessionChoice, HeldSessionWarning,
+    HeldSessionWarningDialog, HeldSessionWarningOptions, SESSION_HOST_WAITING_MESSAGE,
+    create_held_session_warning, held_session_choice, held_session_warning_dialog,
+};
 pub mod deep_interview;
 pub mod tool_render;

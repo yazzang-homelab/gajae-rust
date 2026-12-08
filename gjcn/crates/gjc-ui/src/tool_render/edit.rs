@@ -27,8 +27,6 @@ const EDIT_STREAMING_PREVIEW_LINES: usize = 12;
 const CALL_TEXT_PREVIEW_LINES: usize = 6;
 const CALL_TEXT_PREVIEW_WIDTH: usize = 80;
 const END_PATCH_MARKER: &str = "*** End Patch";
-const ABORT_MARKER: &str = "*** Abort";
-const HL_FILE_PREFIX: char = '§';
 
 // ── 대상 목록(streaming.ts) ──
 
@@ -67,35 +65,6 @@ fn extract_trailing_partial_json_path(partial: Option<&str>) -> Option<String> {
     re.captures_iter(partial?).last().map(|c| decode_partial_json_string_fragment(&c[1]))
 }
 
-fn normalize_hashline_target_path(raw: &str) -> String {
-    let t = js_trim(raw);
-    let cs: Vec<char> = t.chars().collect();
-    if t.encode_utf16().count() < 2 {
-        return t.to_string();
-    }
-    let (first, last) = (cs[0], cs[cs.len() - 1]);
-    if (first == '"' || first == '\'') && first == last { cs[1..cs.len() - 1].iter().collect() } else { t.to_string() }
-}
-
-fn hashline_target_paths(input: &str) -> Vec<String> {
-    let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let mut paths = Vec::new();
-    for raw in stripped.split('\n') {
-        let line = js_trim_end(raw.strip_suffix('\r').unwrap_or(raw));
-        if line == END_PATCH_MARKER || line == ABORT_MARKER {
-            break;
-        }
-        if line.starts_with(HL_FILE_PREFIX) {
-            let path = js_trim(line.trim_start_matches(HL_FILE_PREFIX));
-            let p = normalize_hashline_target_path(path);
-            if !p.is_empty() {
-                paths.push(p);
-            }
-        }
-    }
-    paths
-}
-
 fn op_name(op: Operation) -> &'static str {
     match op {
         Operation::Create => "create",
@@ -125,13 +94,6 @@ pub(crate) fn get_edit_request_target_inventory(args: Option<&Value>, edit_mode:
     let values = args.filter(|a| a.is_object()).unwrap_or(&empty);
     let partial_json = str_field(values, "__partialJson");
     let top_level = str_field(values, "file_path").or_else(|| str_field(values, "path"));
-    if edit_mode == Some("hashline") {
-        let header_paths = hashline_target_paths(str_field(values, "input").unwrap_or(""));
-        if !header_paths.is_empty() {
-            return Inventory { paths: ordered_distinct_paths(header_paths.iter().map(|p| Some(p.as_str()))), ..Default::default() };
-        }
-        return Inventory { paths: ordered_distinct_paths([top_level]), ..Default::default() };
-    }
     if edit_mode == Some("apply_patch") || (edit_mode.is_none() && values.get("input").is_some_and(Value::is_string)) {
         let input = str_field(values, "input").unwrap_or("");
         match parse_apply_patch(input) {
@@ -392,7 +354,7 @@ fn render_single_file_result(result: ToolResultView, o: RenderOptions, theme: Rc
     let d = details.as_ref();
     let is_error = result.is_error || d.is_some_and(|d| truthy(d.get("isError")));
     let error_text = if is_error {
-        nonempty(d.and_then(|d| d.get("displayErrorText"))).or_else(|| nonempty(d.and_then(|d| d.get("errorText")))).unwrap_or_else(|| result.first_text().unwrap_or("").to_string())
+        nonempty(d.and_then(|d| d.get("errorText"))).unwrap_or_else(|| result.first_text().unwrap_or("").to_string())
     } else {
         String::new()
     };

@@ -45,7 +45,11 @@ pub enum SelectionMode {
 
 /// 원본 `parseSgrMouseEvent`: xterm SGR 보고(`ESC [ < b ; x ; y M|m`)에서 휠·왼쪽 누름·끌기·놓기만 받는다.
 pub fn parse_sgr_mouse_event(data: &str) -> Option<MouseEvent> {
-    let body = data.strip_prefix("\x1b[<")?;
+    let bytes = data.as_bytes();
+    if bytes.len() < 9 || bytes[0] != 0x1b || bytes[1] != b'[' || bytes[2] != b'<' {
+        return None;
+    }
+    let body = &data[3..];
     let terminator = body.chars().last()?;
     if terminator != 'M' && terminator != 'm' {
         return None;
