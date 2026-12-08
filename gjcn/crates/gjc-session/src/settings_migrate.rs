@@ -120,39 +120,46 @@ fn migrate_v0_to_v1(raw: &mut Value, agent_dir: &Path) {
         }
         _ => {}
     }
-    if let Some(isolation) = map.get_mut("task").and_then(Value::as_object_mut).and_then(|t| t.get_mut("isolation")).and_then(Value::as_object_mut) {
-        if isolation.contains_key("enabled") {
-            if let Some(enabled) = isolation.get("enabled").and_then(Value::as_bool) {
-                isolation.insert("mode".into(), Value::String(if enabled { "auto" } else { "none" }.into()));
+    if let Some(task) = map.get_mut("task").and_then(Value::as_object_mut) {
+        if let Some(isolation) = task.get_mut("isolation").and_then(Value::as_object_mut) {
+            if isolation.contains_key("enabled") {
+                if let Some(enabled) = isolation.get("enabled").and_then(Value::as_bool) {
+                    isolation.insert("mode".into(), Value::String(if enabled { "auto" } else { "none" }.into()));
+                }
+                isolation.shift_remove("enabled");
             }
-            isolation.shift_remove("enabled");
+            if let Some(mode) = isolation.get("mode").and_then(Value::as_str) {
+                let mapped = match mode {
+                    "worktree" => Some("rcopy"),
+                    "fuse-overlay" => Some("overlayfs"),
+                    "fuse-projfs" => Some("projfs"),
+                    _ => None,
+                };
+                if let Some(m) = mapped {
+                    isolation.insert("mode".into(), Value::String(m.into()));
+                }
+            }
         }
-        if let Some(mode) = isolation.get("mode").and_then(Value::as_str) {
-            let mapped = match mode {
-                "worktree" => Some("rcopy"),
-                "fuse-overlay" => Some("overlayfs"),
-                "fuse-projfs" => Some("projfs"),
-                _ => None,
-            };
-            if let Some(m) = mapped {
-                isolation.insert("mode".into(), Value::String(m.into()));
-            }
+        // Drop malformed (non-object) task.isolation before merging so it doesn't mask the global value (#8034).
+        if task.contains_key("isolation") && !task.get("isolation").is_some_and(is_plain_object) {
+            task.shift_remove("isolation");
         }
     }
+    // edit.mode: removed "atom" variant is now "replace" (#8103).
     if let Some(edit) = map.get_mut("edit").and_then(Value::as_object_mut) {
         if edit.get("mode").and_then(Value::as_str) == Some("atom") {
-            edit.insert("mode".into(), Value::String("hashline".into()));
+            edit.insert("mode".into(), Value::String("replace".into()));
         }
         if let Some(variants) = edit.get_mut("modelVariants").and_then(Value::as_object_mut) {
             for v in variants.values_mut() {
                 if v.as_str() == Some("atom") {
-                    *v = Value::String("hashline".into());
+                    *v = Value::String("replace".into());
                 }
             }
         }
     }
     if map.get("edit.mode").and_then(Value::as_str) == Some("atom") {
-        map.insert("edit.mode".into(), Value::String("hashline".into()));
+        map.insert("edit.mode".into(), Value::String("replace".into()));
     }
     if let Some(status) = map.get_mut("statusLine").and_then(Value::as_object_mut) {
         for key in ["leftSegments", "rightSegments"] {
@@ -260,6 +267,104 @@ pub fn migrate_raw(raw: &mut Value, agent_dir: &Path) {
     }
     if let Some(map) = raw.as_object_mut() {
         map.insert("configSchemaVersion".into(), Value::from(CONFIG_SCHEMA_VERSION));
+    }
+}
+
+/// Coercion diagnostic produced when reconciling retired settings on load (#8103).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsCoercion {
+    pub path: String,
+    pub detail: String,
+}
+
+/// Always-on reconciliation pass run on every load (including `configSchemaVersion >= 2`):
+/// - `edit.mode: "hashline"` -> `"auto"`
+/// - `edit.modelVariants.<key>: "hashline"` -> `"replace"`
+/// - drops retired `readHashLines` and `edit.hashlineAutoDropPureInsertDuplicates`
+pub fn reconcile_removed_settings(raw: &mut Value) -> Vec<SettingsCoercion> {
+    let mut issues = Vec::new();
+    let Some(map) = raw.as_object_mut() else {
+        return issues;
+    };
+    if map.shift_remove("readHashLines").is_some() {
+        issues.push(SettingsCoercion {
+            path: "readHashLines".into(),
+            detail: "Retired setting 'readHashLines' removed.".into(),
+        });
+    }
+    if map.get("edit.mode").and_then(Value::as_str) == Some("hashline") {
+        map.insert("edit.mode".into(), Value::String("auto".into()));
+        issues.push(SettingsCoercion {
+            path: "edit.mode".into(),
+            detail: "Retired edit mode 'hashline' mapped to 'auto' (routed by model family).".into(),
+        });
+    }
+    if let Some(edit) = map.get_mut("edit").and_then(Value::as_object_mut) {
+        if edit.get("mode").and_then(Value::as_str) == Some("hashline") {
+            edit.insert("mode".into(), Value::String("auto".into()));
+            issues.push(SettingsCoercion {
+                path: "edit.mode".into(),
+                detail: "Retired edit mode 'hashline' mapped to 'auto' (routed by model family).".into(),
+            });
+        }
+        if edit.shift_remove("hashlineAutoDropPureInsertDuplicates").is_some() {
+            issues.push(SettingsCoercion {
+                path: "edit.hashlineAutoDropPureInsertDuplicates".into(),
+                detail: "Retired setting 'edit.hashlineAutoDropPureInsertDuplicates' removed.".into(),
+            });
+        }
+        if let Some(variants) = edit.get_mut("modelVariants").and_then(Value::as_object_mut) {
+            for (key, val) in variants.iter_mut() {
+                if val.as_str() == Some("hashline") {
+                    *val = Value::String("replace".into());
+                    issues.push(SettingsCoercion {
+                        path: format!("edit.modelVariants.{key}"),
+                        detail: "Retired edit mode 'hashline' mapped to 'replace'.".into(),
+                    });
+                }
+            }
+        }
+    }
+    issues
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_v0_maps_atom_to_replace_and_drops_malformed_task_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = json!({
+            "edit": { "mode": "atom", "modelVariants": { "claude*": "atom" } },
+            "task": { "isolation": "bad-string" }
+        });
+        migrate_raw(&mut raw, dir.path());
+        assert_eq!(raw["configSchemaVersion"], CONFIG_SCHEMA_VERSION);
+        assert_eq!(raw["edit"]["mode"], "replace");
+        assert_eq!(raw["edit"]["modelVariants"]["claude*"], "replace");
+        assert!(raw["task"].get("isolation").is_none());
+    }
+
+    #[test]
+    fn reconcile_removed_settings_maps_hashline_even_at_schema_v2() {
+        let mut raw = json!({
+            "configSchemaVersion": 2,
+            "readHashLines": true,
+            "edit": {
+                "mode": "hashline",
+                "hashlineAutoDropPureInsertDuplicates": true,
+                "modelVariants": { "glm*": "hashline", "gpt*": "apply_patch" }
+            }
+        });
+        let issues = reconcile_removed_settings(&mut raw);
+        assert_eq!(raw["edit"]["mode"], "auto");
+        assert_eq!(raw["edit"]["modelVariants"]["glm*"], "replace");
+        assert_eq!(raw["edit"]["modelVariants"]["gpt*"], "apply_patch");
+        assert!(raw.get("readHashLines").is_none());
+        assert!(raw["edit"].get("hashlineAutoDropPureInsertDuplicates").is_none());
+        assert!(issues.iter().any(|i| i.path == "edit.mode" && i.detail.contains("mapped to 'auto'")));
+        assert!(issues.iter().any(|i| i.path == "edit.modelVariants.glm*" && i.detail.contains("mapped to 'replace'")));
     }
 }
 
