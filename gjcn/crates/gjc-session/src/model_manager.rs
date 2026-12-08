@@ -36,7 +36,8 @@ const MODELS_DEV_PAYLOAD_TTL: Duration = Duration::from_secs(60);
 /// 원본 `MODELS_LIST_REQUEST_TIMEOUT_MS`.
 pub(crate) const MODELS_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_MODELS_RESPONSE_BYTES: usize = 1_000_000;
-const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
+/// Anthropic transport origin; the Messages client appends `/v1/messages` itself.
+const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const ANTHROPIC_OAUTH_BETA: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05";
 /// 원본 `UNK_CONTEXT_WINDOW`·`UNK_MAX_TOKENS`.
@@ -72,6 +73,10 @@ impl HttpResponse {
 pub trait Http: Send + Sync {
     /// 응답 본문이 `max_body`를 넘으면 오류. `timeout`은 본문 읽기까지 포함한 전체 기한(원본 `AbortSignal.timeout`).
     fn get(&self, url: &str, headers: &[(String, String)], timeout: Duration, max_body: Option<usize>) -> Result<HttpResponse, String>;
+    /// 리다이렉트를 따라가지 않는 GET(원본 `redirect: "error"` — 로컬 rapid-mlx/vllm/sglang 발견이 bearer 키를 호스트 밖으로 보내지 않게 막는다).
+    fn get_no_redirect(&self, url: &str, headers: &[(String, String)], timeout: Duration, max_body: Option<usize>) -> Result<HttpResponse, String> {
+        self.get(url, headers, timeout, max_body)
+    }
     /// 본문을 실은 POST. POST를 흉내 내지 않는 시험 모의는 기본값(전송 실패)을 쓴다.
     fn post(&self, url: &str, headers: &[(String, String)], body: &[u8], timeout: Duration, max_body: Option<usize>) -> Result<HttpResponse, String> {
         let _ = (url, headers, body, timeout, max_body);
@@ -82,7 +87,7 @@ pub trait Http: Send + Sync {
 pub struct ReqwestHttp;
 
 impl ReqwestHttp {
-    fn send(method: reqwest::Method, url: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout: Duration, max_body: Option<usize>) -> Result<HttpResponse, String> {
+    fn send(method: reqwest::Method, url: &str, headers: &[(String, String)], body: Option<&[u8]>, timeout: Duration, max_body: Option<usize>, follow_redirects: bool) -> Result<HttpResponse, String> {
         // 호출자가 이미 tokio 런타임 안일 수 있어 요청마다 새 스레드에서 자기 런타임을 만든다.
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -95,11 +100,18 @@ impl ReqwestHttp {
                             let value = reqwest::header::HeaderValue::from_str(v).map_err(|e| e.to_string())?;
                             map.append(name, value);
                         }
-                        // 원본(Bun fetch)처럼 `NODE_TLS_REJECT_UNAUTHORIZED=0`이면 인증서를 검증하지 않는다(사설 프록시·모의 서버).
-                        let client = reqwest::Client::builder()
-                            .danger_accept_invalid_certs(std::env::var("NODE_TLS_REJECT_UNAUTHORIZED").is_ok_and(|v| v == "0"))
-                            .build()
-                            .map_err(|e| e.to_string())?;
+                        // #8208: 루프백 모델 발견은 모든 공급자에서 프록시를 우회해 직접 연결하고 리다이렉트를 따라가지 않는다.
+                        let client = if gjc_ai::loopback_transport::is_direct_loopback_endpoint_url(url) {
+                            gjc_ai::loopback_transport::discovery_client_for_url(url)
+                        } else if !follow_redirects {
+                            reqwest::Client::builder()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .danger_accept_invalid_certs(std::env::var("NODE_TLS_REJECT_UNAUTHORIZED").is_ok_and(|v| v == "0"))
+                                .build()
+                                .map_err(|e| e.to_string())?
+                        } else {
+                            gjc_ai::loopback_transport::discovery_client_for_url(url)
+                        };
                         let mut rb = client.request(method, url).headers(map);
                         if let Some(body) = body {
                             rb = rb.body(body.to_vec());
@@ -135,11 +147,15 @@ impl ReqwestHttp {
 
 impl Http for ReqwestHttp {
     fn get(&self, url: &str, headers: &[(String, String)], timeout: Duration, max_body: Option<usize>) -> Result<HttpResponse, String> {
-        Self::send(reqwest::Method::GET, url, headers, None, timeout, max_body)
+        Self::send(reqwest::Method::GET, url, headers, None, timeout, max_body, true)
+    }
+
+    fn get_no_redirect(&self, url: &str, headers: &[(String, String)], timeout: Duration, max_body: Option<usize>) -> Result<HttpResponse, String> {
+        Self::send(reqwest::Method::GET, url, headers, None, timeout, max_body, false)
     }
 
     fn post(&self, url: &str, headers: &[(String, String)], body: &[u8], timeout: Duration, max_body: Option<usize>) -> Result<HttpResponse, String> {
-        Self::send(reqwest::Method::POST, url, headers, Some(body), timeout, max_body)
+        Self::send(reqwest::Method::POST, url, headers, Some(body), timeout, max_body, true)
     }
 }
 
@@ -448,6 +464,15 @@ pub struct FetchOpts<'a> {
 
 /// 원본 `fetchOpenAICompatibleModels`: 전송·프로토콜 실패는 `None`, 성공했지만 쓸 모델이 없으면 `Some(빈 목록)`.
 pub fn fetch_openai_compatible_models(http: &dyn Http, o: &FetchOpts<'_>) -> Option<Vec<ModelObj>> {
+    fetch_openai_compatible_models_inner(http, o, false)
+}
+
+/// 리다이렉트를 따라가지 않는 [`fetch_openai_compatible_models`](로컬 rapid-mlx·vllm·sglang용).
+pub fn fetch_openai_compatible_models_no_redirect(http: &dyn Http, o: &FetchOpts<'_>) -> Option<Vec<ModelObj>> {
+    fetch_openai_compatible_models_inner(http, o, true)
+}
+
+fn fetch_openai_compatible_models_inner(http: &dyn Http, o: &FetchOpts<'_>, no_redirect: bool) -> Option<Vec<ModelObj>> {
     let base_url = normalize_base_url(o.base_url);
     if base_url.is_empty() {
         return None;
@@ -462,7 +487,12 @@ pub fn fetch_openai_compatible_models(http: &dyn Http, o: &FetchOpts<'_>) -> Opt
         headers.retain(|(hk, _)| !hk.eq_ignore_ascii_case("authorization"));
         headers.push(("Authorization".into(), format!("Bearer {key}")));
     }
-    let resp = http.get(&build_models_url(&base_url), &headers, o.timeout, Some(MAX_MODELS_RESPONSE_BYTES)).ok()?;
+    let url = build_models_url(&base_url);
+    let resp = if no_redirect {
+        http.get_no_redirect(&url, &headers, o.timeout, Some(MAX_MODELS_RESPONSE_BYTES)).ok()?
+    } else {
+        http.get(&url, &headers, o.timeout, Some(MAX_MODELS_RESPONSE_BYTES)).ok()?
+    };
     if !(200..300).contains(&resp.status) {
         return None;
     }
@@ -582,13 +612,95 @@ fn anthropic_reference_map(models_dev: &[ModelObj]) -> HashMap<String, ModelObj>
     merged
 }
 
+/// 일반 Claude 출시 id(제품 변형 접미 없음, 선택적 YYYYMMDD 날짜만 허용).
+fn is_plain_claude_model_id(id: &str) -> bool {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^claude-(?:opus|sonnet|fable|haiku)-\d{1,2}(?:[.-]\d{1,2}){0,2}(?:-\d{8})?$").expect("정규식"))
+        .is_match(id)
+}
+
+/// 원본 `findAnthropicFamilyReference`(`6c860c7331`): 번들·models.dev에 아직 없는 Claude 모델에 같은 계열의
+/// 발견 버전 이하 최신 형제 모델 메타데이터를 빌려 준다(`thinking`·`longContextPricing` 제거, `toolChoiceSupport`는 발견 id로 재계산).
+pub fn find_anthropic_family_reference(model_id: &str, references: &HashMap<String, ModelObj>) -> Option<ModelObj> {
+    if !is_plain_claude_model_id(model_id) {
+        return None;
+    }
+    let (kind, version) = gjc_ai::model_family::get_anthropic_model_family(model_id)?;
+    let mut best: Option<(&ModelObj, [u32; 3], &str)> = None;
+    for candidate in references.values() {
+        let cand_id = st(candidate, "id");
+        if !is_plain_claude_model_id(cand_id) {
+            continue;
+        }
+        if candidate.get("reasoning") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Some((cand_kind, cand_ver)) = gjc_ai::model_family::get_anthropic_model_family(cand_id) else {
+            continue;
+        };
+        if cand_kind != kind || cand_ver > version {
+            continue;
+        }
+        let take = match best {
+            None => true,
+            Some((_, best_ver, best_id)) => {
+                cand_ver > best_ver
+                    || (cand_ver == best_ver && (cand_id.len() < best_id.len() || (cand_id.len() == best_id.len() && cand_id < best_id)))
+            }
+        };
+        if take {
+            best = Some((candidate, cand_ver, cand_id));
+        }
+    }
+    let (chosen, _, _) = best?;
+    let mut capabilities = chosen.clone();
+    capabilities.shift_remove("thinking");
+    capabilities.shift_remove("longContextPricing");
+    let mut own_compat = capabilities.get("compat").and_then(Value::as_object).cloned().unwrap_or_default();
+    own_compat.shift_remove("toolChoiceSupport");
+    if forced_tool_choice_incapable(model_id) {
+        own_compat.insert("toolChoiceSupport".into(), Value::from("auto"));
+    }
+    if own_compat.is_empty() {
+        capabilities.shift_remove("compat");
+    } else {
+        capabilities.insert("compat".into(), Value::Object(own_compat));
+    }
+    Some(capabilities)
+}
+
+/// 경로 끝 `/`만 떼고 서명 쿼리(`?`/`#`)는 유지한다(원본 `normalizeAnthropicBaseUrl`).
+fn normalize_anthropic_base_url(base_url: Option<&str>, fallback: &str) -> String {
+    let Some(value) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_string();
+    };
+    let split = value.find(['?', '#']).unwrap_or(value.len());
+    let (path, suffix) = value.split_at(split);
+    format!("{}{suffix}", path.trim_end_matches('/'))
+}
+
+/// Anthropic 전송 origin에 `/v1`을 붙여 `/v1/models` 발견 주소를 만든다(원본 `toAnthropicDiscoveryBaseUrl`).
+fn to_anthropic_discovery_base_url(base_url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(base_url) {
+        let pathname = parsed.path().trim_end_matches('/').to_string();
+        if !pathname.ends_with("/v1") {
+            parsed.set_path(&format!("{pathname}/v1"));
+        } else {
+            parsed.set_path(&pathname);
+        }
+        return parsed.to_string();
+    }
+    if base_url.ends_with("/v1") { base_url.to_string() } else { format!("{base_url}/v1") }
+}
+
 // ---------------------------------------------------------------------------
 // 공급자 옵션
 // ---------------------------------------------------------------------------
 
 /// 이 구현이 모델 관리자를 거쳐 새로 고치는 공급자인가.
 pub fn is_refresh_provider(provider: &str) -> bool {
-    simple_default_base(provider).is_some() || matches!(provider, "anthropic" | "openai" | "glm-zcode" | "openai-codex" | "vllm" | "sglang" | "opencodex" | "firepass" | "zai" | "jetbrains-junie" | "devin" | "google-antigravity" | "google-gemini-cli")
+    simple_default_base(provider).is_some()
+        || matches!(provider, "anthropic" | "openai" | "glm-zcode" | "openai-codex" | "vllm" | "sglang" | "rapid-mlx" | "opencodex" | "firepass" | "zai" | "jetbrains-junie" | "devin" | "agy")
         || crate::descriptor_routers::PROVIDERS.contains(&provider)
         || crate::descriptor_vendors::PROVIDERS.contains(&provider)
         || crate::descriptor_special::PROVIDERS.contains(&provider)
@@ -644,7 +756,8 @@ pub type ModelFetcher<'a> = Box<dyn Fn() -> Option<Vec<ModelObj>> + Send + Sync 
 
 /// 원본 `anthropicModelManagerOptions`.
 pub fn anthropic_options<'a>(http: Arc<dyn Http>, models_dev: &'a ModelsDev, api_key: Option<String>, base_url: Option<String>) -> (Option<ModelFetcher<'a>>, Option<ModelFetcher<'a>>) {
-    let base = base_url.unwrap_or_else(|| ANTHROPIC_BASE_URL.to_string());
+    let base = normalize_anthropic_base_url(base_url.as_deref(), ANTHROPIC_BASE_URL);
+    let discovery_base = to_anthropic_discovery_base_url(&base);
     let base_a = base.clone();
     let dev: Box<dyn Fn() -> Option<Vec<ModelObj>> + Send + Sync + 'a> = Box::new(move || models_dev.fetch().ok().map(|p| map_anthropic_models_dev(&p, &base_a)));
     let dynamic: Option<Box<dyn Fn() -> Option<Vec<ModelObj>> + Send + Sync + 'a>> = api_key.filter(|k| !k.is_empty()).map(|key| {
@@ -654,12 +767,14 @@ pub fn anthropic_options<'a>(http: Arc<dyn Http>, models_dev: &'a ModelsDev, api
             let base_c = base.clone();
             let map = move |entry: &Entry, defaults: ModelObj| -> Option<ModelObj> {
                 let discovered = entry.get("display_name").and_then(Value::as_str).map_or_else(|| st(&defaults, "name").to_string(), str::to_string);
-                let Some(reference) = references.get(st(&defaults, "id")) else {
+                let id = st(&defaults, "id").to_string();
+                let reference = references.get(&id).cloned().or_else(|| find_anthropic_family_reference(&id, &references));
+                let Some(mut m) = reference else {
                     let mut d = defaults;
                     d.insert("name".into(), Value::from(discovered));
+                    d.insert("baseUrl".into(), Value::from(base_c.as_str()));
                     return Some(d);
                 };
-                let mut m = reference.clone();
                 m.insert("id".into(), defaults.get("id").cloned().unwrap_or(Value::Null));
                 m.insert("name".into(), Value::from(discovered));
                 m.insert("api".into(), Value::from("anthropic-messages"));
@@ -669,7 +784,7 @@ pub fn anthropic_options<'a>(http: Arc<dyn Http>, models_dev: &'a ModelsDev, api
             };
             fetch_openai_compatible_models(
                 http.as_ref(),
-                &FetchOpts { api: "anthropic-messages", provider: "anthropic", base_url: &base, api_key: None, headers: anthropic_discovery_headers(&key), map_model: Some(&map), filter_model: None, timeout: MODELS_LIST_TIMEOUT },
+                &FetchOpts { api: "anthropic-messages", provider: "anthropic", base_url: &discovery_base, api_key: None, headers: anthropic_discovery_headers(&key), map_model: Some(&map), filter_model: None, timeout: MODELS_LIST_TIMEOUT },
             )
         });
         f
@@ -765,12 +880,11 @@ fn codex_client_version(value: Option<&Value>) -> Option<String> {
 /// 원본 `fetchCodexModels`(`utils/discovery/codex.ts`): npm에서 최신 `@openai/codex` 판을 얻어 `client_version`으로 붙이고
 /// `/codex/models` → `/models` 순서로 조회한다. 어느 경로도 읽지 못하면 `None`이다.
 /// 원본 `vllmModelManagerOptions`·`sglangModelManagerOptions`(`openai-compat.ts:1922`·`1966`): 두 공급자 모두 자격 없이도 찾는다.
-/// 루프백 주소면 0.5초 안에 끝낸다. 번들 참조 모델이 있으면 그 메타데이터를 쓰고, 컨텍스트는 `max_model_len`이 양의 정수일 때 그 값이다.
-/// 미구현: `redirect: "error"`(reqwest는 리다이렉트를 따른다).
+/// 루프백 주소면 0.5초 안에 끝내고 리다이렉트를 따라가지 않으며, Rapid-MLX 고유 필드를 가진 응답은 거른다(#7882).
 pub fn local_openai_fetcher<'a>(http: Arc<dyn Http>, provider: &'static str, api_key: Option<String>, base_url: String) -> ModelFetcher<'a> {
     Box::new(move || {
         let references = reference_map(provider);
-        let loopback = crate::discovery::loopback_base_url(Some(base_url.clone()), "") == base_url;
+        let loopback = gjc_ai::loopback_transport::is_direct_loopback_endpoint_url(&base_url);
         let map = |entry: &Entry, defaults: ModelObj| -> Option<ModelObj> {
             let reference = references.get(st(&defaults, "id"));
             let mut model = map_with_bundled_reference(entry, defaults, reference);
@@ -779,7 +893,8 @@ pub fn local_openai_fetcher<'a>(http: Arc<dyn Http>, provider: &'static str, api
             }
             Some(model)
         };
-        fetch_openai_compatible_models(
+        let filter = |entry: &Entry, _model: &ModelObj| !(loopback && gjc_ai::model_family::is_rapid_mlx_catalog_record(entry));
+        fetch_openai_compatible_models_no_redirect(
             http.as_ref(),
             &FetchOpts {
                 api: "openai-completions",
@@ -788,11 +903,82 @@ pub fn local_openai_fetcher<'a>(http: Arc<dyn Http>, provider: &'static str, api
                 api_key: api_key.as_deref(),
                 headers: Vec::new(),
                 map_model: Some(&map),
-                filter_model: None,
+                filter_model: Some(&filter),
                 timeout: if loopback { Duration::from_millis(500) } else { MODELS_LIST_TIMEOUT },
             },
         )
     })
+}
+
+/// 원본 `rapidMlxModelManagerOptions`(#7882): 루프백 전용 500ms 기한 + 리다이렉트 금지 + 프록시 우회 직접 소켓.
+pub fn rapid_mlx_fetcher<'a>(http: Arc<dyn Http>, api_key: Option<String>, base_url: Option<String>) -> ModelFetcher<'a> {
+    let base = crate::discovery::loopback_base_url(
+        base_url.or_else(|| gjc_core::startup_env::credential_var("RAPID_MLX_BASE_URL")),
+        "http://localhost:8000/v1",
+    );
+    Box::new(move || {
+        fetch_openai_compatible_models_no_redirect(
+            http.as_ref(),
+            &FetchOpts {
+                api: "openai-completions",
+                provider: "rapid-mlx",
+                base_url: &base,
+                api_key: api_key.as_deref(),
+                headers: Vec::new(),
+                map_model: None,
+                filter_model: None,
+                timeout: Duration::from_millis(500),
+            },
+        )
+    })
+}
+
+/// 원본 `agyModelManagerOptions`(#8171): `gjc_ai::antigravity_acp::fetch_antigravity_acp_models`로 모델을 발견한다.
+fn fetch_agy_acp_models() -> Option<Vec<ModelObj>> {
+    let models = std::thread::scope(|s| {
+        s.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+            rt.block_on(gjc_ai::antigravity_acp::fetch_antigravity_acp_models(None, &[], None))
+        })
+        .join()
+        .ok()
+        .flatten()
+    })?;
+    Some(
+        models
+            .into_iter()
+            .map(|m| {
+                let mut pairs = vec![
+                    ("id", Value::from(m.id)),
+                    ("name", Value::from(m.name)),
+                    ("api", Value::from(m.api.as_str())),
+                    ("provider", Value::from(m.provider)),
+                    ("baseUrl", Value::from(m.base_url)),
+                    ("reasoning", Value::Bool(m.reasoning)),
+                    ("input", Value::Array(m.input.into_iter().map(Value::from).collect())),
+                    ("cost", cost_obj(m.cost.input, m.cost.output, m.cost.cache_read, m.cost.cache_write)),
+                    ("contextWindow", num(m.context_window as f64)),
+                    ("maxTokens", num(m.max_tokens as f64)),
+                ];
+                if let Some(t) = m.thinking {
+                    let mut tobj = Map::new();
+                    if let Some(mode) = t.mode {
+                        tobj.insert("mode".into(), Value::from(mode));
+                    }
+                    if let (Some(first), Some(last)) = (t.levels.first(), t.levels.last()) {
+                        tobj.insert("minLevel".into(), Value::from(first.as_str()));
+                        tobj.insert("maxLevel".into(), Value::from(last.as_str()));
+                        tobj.insert("levels".into(), Value::Array(t.levels.into_iter().map(Value::from).collect()));
+                    }
+                    if let Some(d) = t.default_level {
+                        tobj.insert("defaultLevel".into(), Value::from(d));
+                    }
+                    pairs.push(("thinking", Value::Object(tobj)));
+                }
+                obj(pairs)
+            })
+            .collect(),
+    )
 }
 
 /// 원본 `OPENCODEX_DEFAULT_PORT`·`OPENCODEX_PROBE_TIMEOUT_MS`·`OPENCODEX_MODEL_CACHE_TTL_MS`.
@@ -1286,6 +1472,7 @@ pub fn resolve_provider_models(o: &ManagerOptions<'_>, strategy: Strategy) -> Re
     } else {
         (None, None)
     };
+    let fetched_models_dev_ok = fetched_dev.is_some();
     let models_dev_models = fetched_dev.unwrap_or_default();
     let cache_fresh = cache.as_ref().is_some_and(|c| c.fresh);
     let use_fresh_cache_authoritative = strategy == Strategy::OnlineIfUncached && cache_fresh && has_authoritative_cache;
@@ -1315,11 +1502,13 @@ pub fn resolve_provider_models(o: &ManagerOptions<'_>, strategy: Strategy) -> Re
                 },
             );
         } else {
-            // 동적 조회 실패: 비권위 스냅샷으로 캐시를 갱신해 재시도 대기(5분)를 건다. 지금 행을 다시 읽어 그 행만 믿는다.
+            // 동적 조회 실패 또는 미시도: 비권위 스냅샷으로 캐시를 갱신해 재시도 대기(5분)를 건다. 지금 행을 다시 읽어 그 행만 믿는다.
             let latest = model_cache::read_model_cache(&o.provider_id, ttl, now(), db, o.discovery_user_agent.as_deref());
             let latest_matches = if prov.is_none() { latest.as_ref().is_some_and(|l| l.dynamic_model_ids.is_none()) } else { cache_row_matches_bound(latest.as_ref(), prov) };
             let latest_is_legacy = !ids_defined && latest.as_ref().is_some_and(|l| l.dynamic_model_ids.is_none());
             let serves_legacy = latest_is_legacy && prov.is_none();
+            // #7754(a8f06ec8d9): 동시 작성자가 행을 바꿨다면 models.dev 성공 후에도 덮어쓰지 않는다.
+            let modified_by_concurrent_writer = model_cache::modified_by_concurrent_writer(cache.as_ref(), latest.as_ref());
             let fallback: Vec<ModelObj> = match latest.as_ref() {
                 Some(l) if latest_matches || serves_legacy => normalize_model_list(&l.models),
                 _ => Vec::new(),
@@ -1339,14 +1528,20 @@ pub fn resolve_provider_models(o: &ManagerOptions<'_>, strategy: Strategy) -> Re
                 discovery_user_agent: o.discovery_user_agent.as_deref(),
             };
             match latest.as_ref() {
-                Some(l) if (latest_matches || latest_is_legacy)
-                    && !model_cache::update_model_cache_if_unchanged(db, l, &w) => {
+                Some(l) if (latest_matches || latest_is_legacy) && !modified_by_concurrent_writer => {
+                    if !model_cache::update_model_cache_if_unchanged(db, l, &w) {
                         cache_models = Vec::new();
                     }
-                None
-                    if !model_cache::insert_model_cache_if_absent(db, &w) => {
+                }
+                None => {
+                    if !model_cache::insert_model_cache_if_absent(db, &w) {
                         cache_models = Vec::new();
                     }
+                }
+                // #7754: 출처 불일치 행이라도 models.dev 조회가 성공했고 동시 변경이 없으면 CAS로 다시 쓴다.
+                Some(l) if fetched_models_dev_ok && !modified_by_concurrent_writer && !model_cache::update_model_cache_if_unchanged(db, l, &w) => {
+                    cache_models = Vec::new();
+                }
                 _ => {}
             }
         }
@@ -1392,8 +1587,18 @@ pub fn descriptor_provenance(auth_evidence: &str, endpoint: &str) -> Option<Stri
     descriptor_provenance_for("", auth_evidence, endpoint, None)
 }
 
-/// 원본 `fingerprintDescriptorDiscoveryProvenance`의 전체 형태: 구글 프로젝트 범위 공급자(google-antigravity·google-gemini-cli)는
-/// 프로젝트 id와 발견 신원(`getAntigravityDiscoveryUserAgent`)도 지문에 넣는다.
+/// 원본 `RAPID_MLX_IDENTITY_GUARD_VERSION`(#7882): 루프백 vllm·sglang 캐시를 Rapid-MLX 상호 신원 가드 버전에 묶는다.
+const RAPID_MLX_IDENTITY_GUARD_VERSION: &str = "rapid-mlx-identity-v1";
+
+/// 원본 `localIdentityGuardVersion`: 루프백 vllm·sglang만 신원 가드 버전을 반환한다.
+pub fn local_identity_guard_version(provider: &str, endpoint: &str) -> Option<&'static str> {
+    if provider != "vllm" && provider != "sglang" {
+        return None;
+    }
+    gjc_ai::loopback_transport::is_direct_loopback_endpoint_url(endpoint).then_some(RAPID_MLX_IDENTITY_GUARD_VERSION)
+}
+
+/// 원본 `fingerprintDescriptorDiscoveryProvenance`의 전체 형태.
 pub fn descriptor_provenance_for(provider: &str, auth_evidence: &str, endpoint: &str, project_id: Option<&str>) -> Option<String> {
     let u = reqwest::Url::parse(endpoint).ok()?;
     if !u.username().is_empty() || u.password().is_some() || u.query().is_some() {
@@ -1403,8 +1608,8 @@ pub fn descriptor_provenance_for(provider: &str, auth_evidence: &str, endpoint: 
     if let Some(p) = project_id {
         fields.push(("projectId", Value::from(p)));
     }
-    if crate::descriptor_google::PROVIDERS.contains(&provider) {
-        fields.push(("discoveryIdentity", Value::from(crate::descriptor_google::discovery_identity())));
+    if let Some(guard) = local_identity_guard_version(provider, endpoint) {
+        fields.push(("localIdentityGuard", Value::from(guard)));
     }
     let ctx = js_stringify(&Value::Object(obj(fields)));
     let mut h = Sha256::new();
@@ -1569,15 +1774,6 @@ pub fn discover_provider(http: Arc<dyn Http>, models_dev: &ModelsDev, db_path: &
             });
             (None, fetcher)
         }
-        "google-antigravity" | "google-gemini-cli" => {
-            let fetcher: Option<ModelFetcher<'_>> = (!d.api_key.is_empty()).then(|| {
-                let (http, provider, key, endpoint, project) = (http.clone(), d.provider.clone(), d.api_key.clone(), d.fetch_endpoint.clone(), d.project_id.clone());
-                let f: ModelFetcher<'_> =
-                    Box::new(move || crate::descriptor_google::fetch_models(http.as_ref(), &provider, &key, endpoint.as_deref(), project.as_deref()));
-                f
-            });
-            (None, fetcher)
-        }
         "vllm" | "sglang" => {
             let (provider, default): (&'static str, &str) = if d.provider == "vllm" { ("vllm", "http://127.0.0.1:8000/v1") } else { ("sglang", "http://127.0.0.1:30000/v1") };
             let base = d.base_url.clone().unwrap_or_else(|| default.to_string());
@@ -1585,10 +1781,18 @@ pub fn discover_provider(http: Arc<dyn Http>, models_dev: &ModelsDev, db_path: &
             let key = Some(d.api_key.clone()).filter(|k| !k.is_empty() && !(provider == "vllm" && k == "vllm-local"));
             (None, Some(local_openai_fetcher(http.clone(), provider, key, base)))
         }
+        "rapid-mlx" => {
+            let key = Some(d.api_key.clone()).filter(|k| !k.is_empty());
+            (None, Some(rapid_mlx_fetcher(http.clone(), key, d.base_url.clone())))
+        }
         // 원본 `firepass`·`zai`·`jetbrains-junie` 옵션은 공급자 id뿐이다(동적 조회 없음): 번들 모델로 행만 남는다.
         "firepass" | "zai" | "jetbrains-junie" => (None, None),
         "devin" => {
             let f: ModelFetcher<'_> = Box::new(fetch_devin_acp_models);
+            (None, Some(f))
+        }
+        "agy" => {
+            let f: ModelFetcher<'_> = Box::new(fetch_agy_acp_models);
             (None, Some(f))
         }
         "opencodex" => {
@@ -1620,7 +1824,7 @@ pub fn discover_provider(http: Arc<dyn Http>, models_dev: &ModelsDev, db_path: &
         fetch_dynamic,
         cache_db_path: db_path.to_path_buf(),
         cache_dynamic_model_provenance: Some(provenance),
-        discovery_user_agent: crate::descriptor_google::PROVIDERS.contains(&d.provider.as_str()).then(crate::descriptor_google::antigravity_user_agent),
+        discovery_user_agent: None,
         now: Box::new(now_ms),
         cache_ttl_ms: if d.provider == "opencodex" { OPENCODEX_MODEL_CACHE_TTL_MS } else { DEFAULT_CACHE_TTL_MS },
     };
@@ -1916,7 +2120,7 @@ mod tests {
         let d = dynamic_ok.clone();
         let srv = mock(move |p| match p {
             "/api.json" => (200, FIXTURE.to_string()),
-            "/models" if d.load(AtOrd::SeqCst) == 1 => (200, r#"{"data":[{"id":"claude-sonnet-4-5","display_name":"Sonnet 4.5 Live"},{"id":"claude-new-9","display_name":"New Nine"}]}"#.into()),
+            "/v1/models" if d.load(AtOrd::SeqCst) == 1 => (200, r#"{"data":[{"id":"claude-sonnet-4-5","display_name":"Sonnet 4.5 Live"},{"id":"claude-new-9","display_name":"New Nine"}]}"#.into()),
             _ => (401, "{}".into()),
         });
         let dir = tempfile::tempdir().unwrap();
@@ -1972,5 +2176,77 @@ mod tests {
         assert_eq!(nf(&got[0], "contextWindow"), 123_456.0);
         assert_eq!(st(&got[0], "api"), "openai-responses");
         assert_eq!(nf(&got[1], "contextWindow"), UNK_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn anthropic_형제_계열_참조와_주소_정규화가_원본과_같다() {
+        let mut refs = HashMap::new();
+        let sonnet_55 = obj(vec![
+            ("id", Value::from("claude-sonnet-5-5")),
+            ("name", Value::from("Claude Sonnet 5.5")),
+            ("api", Value::from("anthropic-messages")),
+            ("provider", Value::from("anthropic")),
+            ("baseUrl", Value::from("https://api.anthropic.com")),
+            ("reasoning", Value::Bool(true)),
+            ("thinking", serde_json::json!({"mode": "anthropic-adaptive", "minLevel": "minimal", "maxLevel": "max"})),
+            ("longContextPricing", serde_json::json!({"threshold": 200000, "cost": {"input": 6, "output": 22.5, "cacheRead": 0.6, "cacheWrite": 7.5}})),
+            ("compat", serde_json::json!({"toolChoiceSupport": "auto", "supportsStore": false})),
+            ("input", serde_json::json!(["text", "image"])),
+            ("cost", cost_obj(3.0, 15.0, 0.3, 3.75)),
+            ("contextWindow", num(1_000_000.0)),
+            ("maxTokens", num(128_000.0)),
+        ]);
+        let sonnet_55_dated = obj(vec![
+            ("id", Value::from("claude-sonnet-5-5-20260901")),
+            ("reasoning", Value::Bool(true)),
+            ("contextWindow", num(500_000.0)),
+        ]);
+        refs.insert("claude-sonnet-5-5".into(), sonnet_55);
+        refs.insert("claude-sonnet-5-5-20260901".into(), sonnet_55_dated);
+        // 같은 계열의 상위 버전은 날짜 없는 최신 형제(5.5)의 능력을 상속하고 thinking/longContextPricing/toolChoiceSupport는 버린다.
+        let sib = find_anthropic_family_reference("claude-sonnet-5-6", &refs).unwrap();
+        assert_eq!(nf(&sib, "contextWindow"), 1_000_000.0);
+        assert!(sib.get("thinking").is_none());
+        assert!(sib.get("longContextPricing").is_none());
+        assert_eq!(sib.get("compat"), Some(&serde_json::json!({"supportsStore": false})));
+        // 제품 변형 접미나 하위 버전은 상속하지 않는다.
+        assert!(find_anthropic_family_reference("claude-sonnet-5-6-fast", &refs).is_none());
+        assert!(find_anthropic_family_reference("claude-sonnet-4-5", &refs).is_none());
+        assert!(find_anthropic_family_reference("claude-opus-5-6", &refs).is_none());
+        // 주소 정규화: 경로 끝 슬래시만 제거, 쿼리 보존, /v1 부여.
+        assert_eq!(normalize_anthropic_base_url(Some("https://proxy.example/a/?sig=1/"), ANTHROPIC_BASE_URL), "https://proxy.example/a?sig=1/");
+        assert_eq!(to_anthropic_discovery_base_url("https://api.anthropic.com"), "https://api.anthropic.com/v1");
+        assert_eq!(to_anthropic_discovery_base_url("https://proxy.example/custom?k=1"), "https://proxy.example/custom/v1?k=1");
+        assert_eq!(to_anthropic_discovery_base_url("https://proxy.example/v1?k=1"), "https://proxy.example/v1?k=1");
+    }
+
+    #[test]
+    fn vllm과_sglang은_루프백에서_rapid_mlx_카탈로그를_거절하고_가드_지문을_붙인다() {
+        let fake = Arc::new(FakeHttp {
+            seen: Mutex::new(Vec::new()),
+            reply: Box::new(|_| {
+                (
+                    200,
+                    r#"{"data":[{"id":"mlx-model","reasoning_parser":null},{"id":"vllm-model","max_model_len":32768}]}"#.into(),
+                )
+            }),
+        });
+        let got = local_openai_fetcher(fake.clone(), "vllm", None, "http://127.0.0.1:8000/v1".into())().unwrap();
+        let ids: Vec<&str> = got.iter().map(|m| st(m, "id")).collect();
+        assert_eq!(ids, vec!["vllm-model"]);
+        // 원격 vllm은 Rapid-MLX 가드가 적용되지 않는다.
+        let remote = local_openai_fetcher(fake, "vllm", None, "https://vllm.example.com/v1".into())().unwrap();
+        assert_eq!(remote.len(), 2);
+        // 루프백 vllm/sglang만 localIdentityGuard 지문이 달라진다.
+        let loop_prov = descriptor_provenance_for("vllm", "ev", "http://127.0.0.1:8000/v1", None).unwrap();
+        let plain_prov = descriptor_provenance("ev", "http://127.0.0.1:8000/v1").unwrap();
+        assert_ne!(loop_prov, plain_prov);
+        assert_eq!(local_identity_guard_version("vllm", "http://127.0.0.1:8000/v1"), Some("rapid-mlx-identity-v1"));
+        assert_eq!(local_identity_guard_version("sglang", "http://mlx.localhost:30000/v1"), Some("rapid-mlx-identity-v1"));
+        assert_eq!(local_identity_guard_version("vllm", "https://remote.example/v1"), None);
+        assert!(is_refresh_provider("agy"));
+        assert!(is_refresh_provider("rapid-mlx"));
+        assert!(!is_refresh_provider("google-antigravity"));
+        assert!(!is_refresh_provider("google-gemini-cli"));
     }
 }

@@ -97,7 +97,7 @@ const OPENAI_PROXY_STRIP_HEADERS: [&str; 13] = [
 ];
 
 /// 원본 `Gajae-Code/${packageJson.version}`(`profile: openai-proxy`의 User-Agent).
-const PROFILE_USER_AGENT: &str = "Gajae-Code/0.20.0";
+const PROFILE_USER_AGENT: &str = "Gajae-Code/0.22.5";
 
 /// 원본 `resolveRequestTransform`: `openai-proxy` 프로필의 기본 빼기·User-Agent를 깔고 사용자 값이 이긴다.
 /// 빼기 목록은 통째로 바뀌고(`??`), 넣기는 키별로 합친다.
@@ -681,7 +681,7 @@ mod request_transform_tests {
         m.request_transform = rt(json!({"profile": "openai-proxy", "setHeaders": {"x-extra": "e", "x-keep": null}}));
         let opts = StreamOptions { api_key: Some("k".into()), ..Default::default() };
         let r = crate::openai_completions::build_request(&m, &ctx(), &opts);
-        assert_eq!(r.header("user-agent"), Some("Gajae-Code/0.20.0"));
+        assert_eq!(r.header("user-agent"), Some("Gajae-Code/0.22.5"));
         assert_eq!(r.header("x-extra"), Some("e"));
         assert!(r.header("x-stainless-os").is_none() && r.header("openai-beta").is_none());
         assert!(r.header("x-keep").is_none(), "null은 그 헤더를 지운다");

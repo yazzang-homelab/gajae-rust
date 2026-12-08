@@ -609,6 +609,102 @@ pub fn is_concurrency_limited_message(msg: &AssistantMessage) -> bool {
     class == TriggerClass::RateLimit && codes.iter().any(|c| is_concurrency_limit_code(c))
 }
 
+/// 원본 `CONCURRENCY_WAIT_MAX_POLL_MS`: 병렬 요청 슬롯 대기 중 한 번의 최대 정지 시간(15초).
+pub const CONCURRENCY_WAIT_MAX_POLL_MS: u64 = 15_000;
+/// 원본 `CONCURRENCY_POLL_MIN_INTERVAL_MS`: `Retry-After: 0`일 때도 1초 미만 폭주를 막는 최소 간격.
+pub const CONCURRENCY_POLL_MIN_INTERVAL_MS: u64 = 1_000;
+
+/// 동시성 포화 429 대기 판정(원본 `#nextConcurrencyWaitMs`, `f6fc03be91`..`9839141c3a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcurrencyWaitDecision {
+    /// 같은 항목에서 `ms`만큼 기다린 뒤 다시 보낸다.
+    Wait(u64),
+    /// `Retry-After`가 남은 대기 예산을 넘어섰다: 같은 항목 재시도·자격 회전 대신 다음 후보로 넘긴다.
+    ForceAdvance,
+    /// `fallback.concurrencyWaitMs` 예산이 0이거나 모두 소진됐다: 일반 속도 제한 경로로 간다.
+    Exhausted,
+}
+
+/// 요청 단위 동시성 포화 429 대기 추적기(`fallback.concurrencyWaitMs`, 항목별 `Retry-After` 마감).
+#[derive(Debug, Clone, Default)]
+pub struct ConcurrencyWaitTracker {
+    started_at_ms: Option<u64>,
+    retry_after_deadlines: std::collections::HashMap<String, u64>,
+}
+
+impl ConcurrencyWaitTracker {
+    pub fn reset(&mut self) {
+        self.started_at_ms = None;
+        self.retry_after_deadlines.clear();
+    }
+
+    /// `9839141c3a`: 이 선택자에 아직 지나지 않은 `Retry-After` 마감이 있으면 같은 선택자의 자격 회전도 막는다.
+    pub fn is_before_retry_after_deadline(&self, selector: &str, now_ms: u64) -> bool {
+        self.retry_after_deadlines.get(selector).is_some_and(|&deadline| now_ms < deadline)
+    }
+
+    /// 원본 `#nextConcurrencyWaitMs`: `rand`는 `[0.0, 1.0)` 지터 난수.
+    pub fn next_wait_with_rand(
+        &mut self,
+        selector: &str,
+        budget_ms: u64,
+        retry_after_ms: Option<u64>,
+        rand: f64,
+        now_ms: u64,
+    ) -> ConcurrencyWaitDecision {
+        if budget_ms == 0 {
+            return ConcurrencyWaitDecision::Exhausted;
+        }
+        let started = *self.started_at_ms.get_or_insert(now_ms);
+        let deadline = started.saturating_add(budget_ms);
+        let remaining_ms = deadline.saturating_sub(now_ms);
+        if remaining_ms == 0 {
+            return ConcurrencyWaitDecision::Exhausted;
+        }
+        if let Some(ra) = retry_after_ms
+            && ra > remaining_ms
+        {
+            self.retry_after_deadlines.insert(selector.to_string(), now_ms.saturating_add(ra));
+            return ConcurrencyWaitDecision::ForceAdvance;
+        }
+        let r = rand.clamp(0.0, 1.0);
+        let delay_ms = match retry_after_ms {
+            Some(ra) => {
+                let jitter_ms = if ra > 0 { (r * 1000.0).round() as u64 } else { 0 };
+                CONCURRENCY_POLL_MIN_INTERVAL_MS.max(ra.saturating_add(jitter_ms))
+            }
+            None => {
+                let span = CONCURRENCY_WAIT_MAX_POLL_MS.saturating_sub(CONCURRENCY_POLL_MIN_INTERVAL_MS);
+                CONCURRENCY_POLL_MIN_INTERVAL_MS.saturating_add((span as f64 * r).round() as u64)
+            }
+        };
+        let capped = remaining_ms.min(delay_ms);
+        if capped < CONCURRENCY_POLL_MIN_INTERVAL_MS {
+            if let Some(ra) = retry_after_ms
+                && ra > 0
+            {
+                self.retry_after_deadlines.insert(selector.to_string(), now_ms.saturating_add(ra));
+            }
+            return ConcurrencyWaitDecision::Exhausted;
+        }
+        ConcurrencyWaitDecision::Wait(capped)
+    }
+
+    pub fn next_wait(
+        &mut self,
+        selector: &str,
+        budget_ms: u64,
+        retry_after_ms: Option<u64>,
+        now_ms: u64,
+    ) -> ConcurrencyWaitDecision {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let rand = (nanos % 1_000_000) as f64 / 1_000_000.0;
+        self.next_wait_with_rand(selector, budget_ms, retry_after_ms, rand, now_ms)
+    }
+}
+
 /// 원본 `classifyFallbackTrigger`: 구조화된 코드 → 상태 순으로 트리거를 분류한다.
 fn classify_fallback_trigger(status: Option<u64>, codes: &[String], credential_model_unavailable: bool, retry_after_ms: Option<u64>) -> (TriggerClass, Option<u64>) {
     let code = codes.first().map(|c| c.to_lowercase());
@@ -1943,36 +2039,310 @@ pub fn clean_reason(reason: &str) -> Option<String> {
     (!reason.is_empty()).then_some(reason)
 }
 
-/// 원본 `sanitizeCompactionCandidateFailureMessage`: `cleanReason` + URL 전체 가리기.
-pub fn sanitize_compaction_candidate_failure_message(message: &str) -> String {
-    static URL: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>'"]+"#).ok());
-    let cleaned = clean_reason(message).unwrap_or_else(|| "Compaction candidate failed.".into());
-    match URL.as_ref() {
-        Some(re) => re.replace_all(&cleaned, "[redacted URL]").into_owned(),
-        None => cleaned,
+const COMPACTION_FAILURE_REASON_MAX_LENGTH: usize = 512;
+const COMPACTION_FAILURE_SCAN_MAX_LENGTH: usize = 8_192;
+const UNLABELLED_CREDENTIAL_MIN_LENGTH: usize = 16;
+const CREDENTIAL_WITHHELD: &str = "[credential details withheld]";
+
+const CREDENTIAL_PROSE_WORDS: [&str; 24] = [
+    "a", "an", "and", "are", "at", "by", "for", "from", "has", "have", "in", "into", "is",
+    "missing", "not", "of", "on", "or", "the", "to", "via", "was", "were", "with",
+];
+
+fn is_unicode_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+fn sanitize_display_line(text: &str) -> String {
+    static ANSI_OSC: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new("\x1b\\][^\x07]*(?:\x07|\x1b\\\\)").ok());
+    static ANSI_CSI: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new("\x1b\\[[0-?]*[ -/]*[@-~]").ok());
+    let mut s = text.to_string();
+    if let Some(re) = ANSI_OSC.as_ref() {
+        s = re.replace_all(&s, " ").into_owned();
+    }
+    if let Some(re) = ANSI_CSI.as_ref() {
+        s = re.replace_all(&s, " ").into_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let code = c as u32;
+        if is_unicode_format_char(c) {
+            continue;
+        }
+        if code <= 0x1F || (0x7F..=0x9F).contains(&code) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn decode_json_escapes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'n' | b'r' | b't' => {
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                    continue;
+                }
+                b'u' if i + 6 <= bytes.len() => {
+                    if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                        && let Ok(code) = u32::from_str_radix(hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn redact_structured_secrets(text: &str) -> String {
+    static VENDOR_TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r"\b(?:sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})").ok()
+    });
+    static QUOTED_ASSIGN: LazyLock<Option<fancy_regex::Regex>> = LazyLock::new(|| {
+        fancy_regex::Regex::new(
+            r#"(?i)((?:\\?["'`]?(?:api[._ -]?key|apikey|access[._ -]?token|refresh[._ -]?token|id[._ -]?token|session[._ -]?token|client[._ -]?secret|secret[._ -]?key|private[._ -]?key|authorization|password|passwd|pwd|passphrase|token|secret|credential|cookie)s?\\?["'`]?\s*[:=]\s*))(\\*["'`])(?:\\.|(?!\2)[^\\\r\n])*\2?"#,
+        )
+        .ok()
+    });
+    static UNQUOTED_ASSIGN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r#"(?i)((?:api[._ -]?key|apikey|access[._ -]?token|refresh[._ -]?token|id[._ -]?token|session[._ -]?token|client[._ -]?secret|secret[._ -]?key|private[._ -]?key|authorization|password|passwd|pwd|passphrase|secret|credential|cookie)s?\s*[:=]\s*)([^\s"'`,;}\]]+)"#).ok()
+    });
+    let mut s = text.to_string();
+    if let Some(re) = VENDOR_TOKEN.as_ref() {
+        s = re.replace_all(&s, "«redacted»").into_owned();
+    }
+    if let Some(re) = QUOTED_ASSIGN.as_ref() {
+        s = re.replace_all(&s, "$1«redacted»").into_owned();
+    }
+    if let Some(re) = UNQUOTED_ASSIGN.as_ref() {
+        s = re.replace_all(&s, "$1«redacted»").into_owned();
+    }
+    s
+}
+
+fn scrub_urls_and_paths(text: &str) -> String {
+    static URL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>'"\\]+"#).ok());
+    static WIN_PATH: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"(?:\b[A-Za-z]:|\\\\[^\\\s"'`]+)\\[^"'`\r\n<>|]*"#).ok());
+    static POSIX_PATH: LazyLock<Option<fancy_regex::Regex>> = LazyLock::new(|| {
+        fancy_regex::Regex::new(r#"(?<![\w.~/-])~?/(?=[^\s/"'`])[^"'`\r\n<>|]*"#).ok()
+    });
+    static AUTH_SCHEME: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(basic|bearer)\s+(?:"[^"\r\n]*"?|'[^'\r\n]*'?|`[^`\r\n]*`?|[^\s"'`,;]+)"#).ok()
+    });
+    let mut s = text.replace("\\/", "/");
+    if let Some(re) = URL_RE.as_ref() {
+        s = re.replace_all(&s, "[redacted URL]").into_owned();
+    }
+    if let Some(re) = WIN_PATH.as_ref() {
+        s = re.replace_all(&s, "<path>").into_owned();
+    }
+    if let Some(re) = POSIX_PATH.as_ref() {
+        s = re.replace_all(&s, "<path>").into_owned();
+    }
+    if let Some(re) = AUTH_SCHEME.as_ref() {
+        s = re.replace_all(&s, "$1 [redacted]").into_owned();
+    }
+    s
+}
+
+fn withhold_known_credentials(text: &str, credentials: &[&str]) -> String {
+    let mut out = text.to_string();
+    for cred in credentials {
+        if !cred.is_empty() {
+            out = out.replace(cred, "[redacted]");
+        }
+    }
+    out
+}
+
+fn utf16_take(s: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let w = ch.len_utf16();
+        if units + w > max_units {
+            return &s[..idx];
+        }
+        units += w;
+    }
+    s
+}
+
+/// 원본 `compactionFailureClassificationText`(#8222): 오버플로 분류는 표시가 유지하는 앞 512자만 본다.
+pub fn compaction_failure_classification_text(message: &str) -> &str {
+    utf16_take(message, COMPACTION_FAILURE_REASON_MAX_LENGTH)
+}
+
+/// 원본 `sanitizeCompactionCandidateFailureMessage`(#8222):
+/// 다중 줄/이스케이프 JSON 공급자 오류 사유를 유지하되, 자격/URL/로컬 경로를 가리고
+/// 첫 자격 마커 이후는 모두 `[credential details withheld]`로 차단(fail-closed)한다.
+pub fn sanitize_compaction_candidate_failure_message_with_credentials(message: &str, credentials: &[&str]) -> String {
+    static ECHOED_CREDENTIAL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b((?:api[\s_-]?key|access[\s_-]?token|refresh[\s_-]?token|token|secret|password|credential|key)s?(?:\s+(?:provided|is|was))?)(["'`]?\s*[:=]?\s*["'`]?)([^\s"'`,;]+)"#).ok()
+    });
+    static TOKEN_RUN: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_+/=-]+").ok());
+    static CREDENTIAL_MARKER: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"«redacted[^»]*»|\[redacted\]").ok());
+    static WS_FOLD: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[\x00-\x1f\x7f-\x9f\s]+").ok());
+
+    let bounded = utf16_take(message, COMPACTION_FAILURE_SCAN_MAX_LENGTH);
+    let scanned = withhold_known_credentials(bounded, credentials);
+    let decoded = sanitize_display_line(&decode_json_escapes(&scrub_urls_and_paths(&redact_structured_secrets(&scanned))));
+    let mut reason = redact_structured_secrets(&scrub_urls_and_paths(&withhold_known_credentials(&decoded, credentials)));
+    if let Some(re) = ECHOED_CREDENTIAL.as_ref() {
+        reason = re
+            .replace_all(&reason, |caps: &regex::Captures| {
+                let full = caps.get(0).map_or("", |m| m.as_str());
+                let label = caps.get(1).map_or("", |m| m.as_str());
+                let sep = caps.get(2).map_or("", |m| m.as_str());
+                let value = caps.get(3).map_or("", |m| m.as_str());
+                let has_alnum = value.bytes().any(|b| b.is_ascii_alphanumeric());
+                if !has_alnum {
+                    return full.to_string();
+                }
+                let has_delim = sep.contains(':') || sep.contains('=');
+                let has_digit = value.bytes().any(|b| b.is_ascii_digit());
+                let lower_label = label.to_ascii_lowercase();
+                let is_bare_token = lower_label == "token" || lower_label == "tokens";
+                let lower_val = value.to_ascii_lowercase();
+                let is_prose = CREDENTIAL_PROSE_WORDS.contains(&lower_val.as_str());
+                if has_delim || has_digit || value.len() >= 12 || (!is_bare_token && !is_prose) {
+                    format!("{label}{sep}[redacted]")
+                } else {
+                    full.to_string()
+                }
+            })
+            .into_owned();
+    }
+    if let Some(re) = TOKEN_RUN.as_ref() {
+        reason = re
+            .replace_all(&reason, |caps: &regex::Captures| {
+                let tok = caps.get(0).map_or("", |m| m.as_str());
+                let is_unlabelled_secret = tok.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
+                    seg.len() >= UNLABELLED_CREDENTIAL_MIN_LENGTH
+                        && seg.bytes().any(|b| b.is_ascii_alphabetic())
+                        && seg.bytes().any(|b| b.is_ascii_digit())
+                });
+                if is_unlabelled_secret { "[redacted]".to_string() } else { tok.to_string() }
+            })
+            .into_owned();
+    }
+    let display = match WS_FOLD.as_ref() {
+        Some(re) => re.replace_all(&reason, " ").trim().to_string(),
+        None => reason.trim().to_string(),
+    };
+    if display.is_empty() {
+        return "Compaction candidate failed.".into();
+    }
+    let marker_at = CREDENTIAL_MARKER.as_ref().and_then(|re| re.find(&display)).map(|m| m.start());
+    let (kept, suffix) = match marker_at {
+        None => (display.as_str(), ""),
+        Some(at) => {
+            let prefix = display[..at].trim_end();
+            let sfx = if prefix.is_empty() { CREDENTIAL_WITHHELD } else { " [credential details withheld]" };
+            (prefix, sfx)
+        }
+    };
+    let budget = COMPACTION_FAILURE_REASON_MAX_LENGTH.saturating_sub(suffix.encode_utf16().count());
+    if kept.encode_utf16().count() > budget {
+        format!("{}...{suffix}", utf16_take(kept, budget.saturating_sub(3)))
+    } else {
+        format!("{kept}{suffix}")
     }
 }
 
-/// 원본 `#compactionFailureReason`: 모델 교체 notice에 싣는 마지막 실패 사유.
-pub fn compaction_failure_reason(error_message: &str) -> String {
-    let message = sanitize_compaction_candidate_failure_message(error_message);
+/// 원본 `sanitizeCompactionCandidateFailureMessage`(설정 키 목록 없이 호출할 때).
+pub fn sanitize_compaction_candidate_failure_message(message: &str) -> String {
+    sanitize_compaction_candidate_failure_message_with_credentials(message, &[])
+}
+
+/// 원본 `#compactionFailureReason`(#8222): 원문에서 분류를 먼저 하고, 그다음 키 값을 포함해 가린다.
+pub fn compaction_failure_reason_with_credentials(error_message: &str, credentials: &[&str]) -> String {
     static STALL: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)stream stalled while waiting for the next event").ok());
-    if is_match(&STALL, &message) {
+    if is_match(&STALL, error_message) {
         return "SSE stream stalled while waiting for the next event".into();
     }
     static FIRST: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)timed? out while waiting for the first event").ok());
-    if is_match(&FIRST, &message) {
+    if is_match(&FIRST, error_message) {
         return "SSE stream timed out while waiting for the first event".into();
     }
     static CRED: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"(?i)auth_unavailable|no auth available|credential").ok());
-    if is_match(&CRED, &message) {
+    if is_match(&CRED, error_message) {
         return "candidate credentials unavailable".into();
     }
-    if message.chars().count() > 160 {
-        let cut: String = message.chars().take(157).collect();
-        return format!("{cut}...");
+    let message = sanitize_compaction_candidate_failure_message_with_credentials(error_message, credentials);
+    if message.encode_utf16().count() > 160 {
+        return format!("{}...", utf16_take(&message, 157));
     }
     message
+}
+
+/// 원본 `#compactionFailureReason`(설정 키 목록 없이 호출할 때).
+pub fn compaction_failure_reason(error_message: &str) -> String {
+    compaction_failure_reason_with_credentials(error_message, &[])
+}
+
+/// 원본 `describeCompactionCandidateFailures`(#8222): 모든 후보의 시도 키를 모든 줄에서 함께 가린다.
+pub fn describe_compaction_candidate_failures_with_credentials(failures: &[(String, String, Vec<String>)]) -> String {
+    let Some(first) = failures.first() else {
+        return "Compaction failed: no candidate failure details available.".into();
+    };
+    let all_creds: Vec<&str> = failures.iter().flat_map(|(_, _, creds)| creds.iter().map(String::as_str)).collect();
+    let first_message = sanitize_compaction_candidate_failure_message_with_credentials(&first.1, &all_creds);
+    let lines: Vec<String> = failures
+        .iter()
+        .map(|(model, message, _)| format!("  {model}: {}", sanitize_compaction_candidate_failure_message_with_credentials(message, &all_creds)))
+        .collect();
+    format!("{first_message} ({}); {} compaction candidates failed:\n{}", first.0, failures.len(), lines.join("\n"))
 }
 
 /// 원본 `describeCompactionCandidateFailures`: 후보 사슬이 전부 실패했을 때의 오류 문구
@@ -2290,8 +2660,36 @@ mod tests {
         let long = "x".repeat(300);
         assert_eq!(clean_reason(&long).map(|s| s.len()), Some(256), "256자로 자른다");
         assert_eq!(clean_reason("   "), None);
-        assert_eq!(sanitize_compaction_candidate_failure_message("Bearer abc"), "Bearer [redacted]");
+        assert_eq!(sanitize_compaction_candidate_failure_message("Bearer abc"), "Bearer [credential details withheld]");
         assert_eq!(sanitize_compaction_candidate_failure_message("   "), "Compaction candidate failed.");
+        // #8222: multi-line JSON errors survive scrubbed instead of collapsing to "Credential diagnostic unavailable."
+        let multiline = "HTTP 503 ServiceUnavailableException\n{\"error\":\"overloaded\",\"detail\":\"523041 tokens > 500000\"}";
+        let scrubbed = sanitize_compaction_candidate_failure_message(multiline);
+        assert!(scrubbed.contains("ServiceUnavailableException"), "{scrubbed}");
+        assert!(scrubbed.contains("523041 tokens > 500000"), "{scrubbed}");
+        assert!(!scrubbed.contains("Credential diagnostic unavailable"), "{scrubbed}");
+        // Configured custom keys of any shape/length are withheld even when split by zero-width/bidi controls.
+        let bidi_echo = "Rejected custom value AB\u{200b}CD-EFGH";
+        assert_eq!(
+            sanitize_compaction_candidate_failure_message_with_credentials(bidi_echo, &["ABCD-EFGH"]),
+            "Rejected custom value [credential details withheld]"
+        );
+        // Paths (POSIX + Windows with spaces) and JSON-escaped URLs are scrubbed.
+        let with_paths = r#"Error at "C:\Users\Alice Smith\secret.txt" and "/opt/Private Workspace/notes.txt" via https:\/\/proxy.local\/v1"#;
+        let scrubbed_paths = sanitize_compaction_candidate_failure_message(with_paths);
+        assert!(!scrubbed_paths.contains("Alice Smith"), "{scrubbed_paths}");
+        assert!(!scrubbed_paths.contains("Private Workspace"), "{scrubbed_paths}");
+        assert!(!scrubbed_paths.contains("proxy.local"), "{scrubbed_paths}");
+        assert!(scrubbed_paths.contains("[redacted URL]"), "{scrubbed_paths}");
+        // Concurrency wait tracker: Retry-After exceeding budget records deadline and forces advance.
+        let mut tracker = ConcurrencyWaitTracker::default();
+        assert_eq!(tracker.next_wait_with_rand("p/m", 10_000, Some(2_000), 0.5, 1_000), ConcurrencyWaitDecision::Wait(2_500));
+        assert_eq!(tracker.next_wait_with_rand("p/m", 10_000, Some(0), 0.5, 1_500), ConcurrencyWaitDecision::Wait(1_000));
+        assert_eq!(tracker.next_wait_with_rand("p/m", 10_000, Some(20_000), 0.5, 2_000), ConcurrencyWaitDecision::ForceAdvance);
+        assert!(tracker.is_before_retry_after_deadline("p/m", 21_999));
+        assert!(!tracker.is_before_retry_after_deadline("p/m", 22_000));
+        // Sub-1s remaining budget exits instead of bursting.
+        assert_eq!(tracker.next_wait_with_rand("p/m", 10_000, None, 0.5, 10_500), ConcurrencyWaitDecision::Exhausted);
     }
 
     #[test]

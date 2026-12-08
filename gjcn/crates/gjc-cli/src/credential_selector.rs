@@ -129,6 +129,7 @@ pub fn apply_credential(registry: &ModelRegistry, selector: &CliSelector, raw: &
         return Err(format!("Credential selector {} cannot be used for {storage} while a config API key override is active", selector.selector.show()));
     }
     let selected = selected.ok_or_else(|| format!("No credential found for {storage} matching {}", selector.selector.show()))?;
+    gjc_session::auth_store::clear_unavailable_pin(storage);
     gjc_session::auth_store::pins().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(storage.to_string(), selected.id);
     Ok(())
 }
@@ -159,8 +160,10 @@ pub fn ensure_startup_auth(paths: &gjc_session::Paths) -> Result<gjc_session::st
     Ok(snapshot)
 }
 
-/// 전역 `auth.credentialPins`를 세션에 건다(원본 `sdk/session.ts` 2238): `--credential`이 이미 고정한 공급자는 건너뛰고,
-/// 숫자 행 고정은 고정 저장소 신원이 지금 저장소와 같을 때만 쓴다. 맞는 행이 없으면 원본처럼 시작을 멈춘다.
+/// 전역 `auth.credentialPins`를 세션에 건다(원본 `sdk/session.ts` 2238, #8012/#8013 `2cb9b47fcf`):
+/// `--credential`이 이미 고정한 공급자는 건너뛰고, 숫자 행 고정은 고정 저장소 신원이 지금 저장소와 같을 때만 쓴다.
+/// 지정 계정이 삭제·비활성되었거나 덮어쓰기와 충돌해도 세션 시작을 중단하지 않고, 그 공급자만 fail-closed
+/// (`auth_store::mark_pin_unavailable`)로 표시하여 다른 공급자를 쓰는 세션이 정상 시작하도록 한다.
 pub fn apply_configured_pins(registry: &ModelRegistry, startup: &gjc_session::startup_auth::StartupAuth) -> Result<(), String> {
     for (provider, raw) in &startup.pins {
         let storage = storage_provider(provider);
@@ -172,7 +175,9 @@ pub fn apply_configured_pins(registry: &ModelRegistry, startup: &gjc_session::st
             continue;
         }
         let selector = CliSelector { provider: Some(provider.clone()), selector: Selector { kind: parsed.kind, value: parsed.value } };
-        apply_credential(registry, &selector, raw, None).map_err(|e| uncaught(format!("Error: {e}")))?;
+        if apply_credential(registry, &selector, raw, None).is_err() {
+            gjc_session::auth_store::mark_pin_unavailable(storage, &selector.selector.show());
+        }
     }
     Ok(())
 }
@@ -393,6 +398,24 @@ mod tests {
         assert_eq!(designated(&[&a, &b], &sel("acme")).len(), 2);
         assert_eq!(designated(&[&a, &b, &c], &sel("acme")).iter().map(|r| r.id).collect::<Vec<_>>(), [3], "조직 id가 정확히 같은 행이 이긴다");
         assert_eq!(designated(&[&a, &b], &sel("O2")).iter().map(|r| r.id).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn 오래된_전역_핀은_시작을_중단하지_않고_해당_공급자만_사용불가_표시한다() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gjc_session::Paths::with_agent_dir(dir.path().join("agent"));
+        let env = gjc_session::CredentialEnv::from_map(std::collections::HashMap::new());
+        let registry = ModelRegistry::load_with_env(&paths, env).unwrap();
+        let mut startup = gjc_session::startup_auth::StartupAuth::default();
+        startup
+            .pins
+            .push(("stale-pin-provider".to_string(), "email:deleted@example.com".to_string()));
+        assert!(apply_configured_pins(&registry, &startup).is_ok());
+        assert_eq!(
+            gjc_session::auth_store::unavailable_pin("stale-pin-provider").as_deref(),
+            Some("email:deleted@example.com")
+        );
+        gjc_session::auth_store::clear_unavailable_pin("stale-pin-provider");
     }
 
     #[test]

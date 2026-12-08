@@ -459,10 +459,10 @@ const ENV_KEY_PROVIDERS: &[&str] = &[
     "openrouter", "kilo", "vercel-ai-gateway", "zai", "glm-zcode", "jetbrains-junie", "mistral", "minimax",
     "minimax-code", "commandcode-goat", "minimax-code-cn", "opencode-go", "opencode-zen", "cursor", "deepseek",
     "deepinfra", "openai-codex", "azure-openai", "azure-openai-responses", "exa", "jina", "brave", "perplexity",
-    "tavily", "parallel", "kagi", "kiro", "github-copilot", "anthropic", "gitlab-duo", "google-vertex",
+    "tavily", "parallel", "kagi", "keenable", "kiro", "github-copilot", "anthropic", "gitlab-duo", "google-vertex",
     "amazon-bedrock", "synthetic", "cloudflare-ai-gateway", "huggingface", "litellm", "moonshot", "nvidia",
-    "nanogpt", "lm-studio", "omlx", "ollama", "ollama-cloud", "llama.cpp", "qianfan", "qwen-portal", "together",
-    "zenmux", "opengateway", "bizrouter", "mara", "venice", "vllm", "sglang", "xiaomi",
+    "nanogpt", "lm-studio", "omlx", "rapid-mlx", "ollama", "ollama-cloud", "llama.cpp", "qianfan", "qwen-portal",
+    "together", "zenmux", "opengateway", "bizrouter", "mara", "venice", "vllm", "sglang", "xiaomi",
 ];
 
 /// 원본 `providerSet`: 인벤토리 공급자 + 가용 모델의 공급자 + env 키가 있는 알려진 공급자.
@@ -667,7 +667,15 @@ impl<'a> Ctx<'a> {
     /// 선택기 검증 실패(고정 행 없음)는 `undefined`로 접는다. `resolveFallback`(커스텀 폴백)은 env 키로 근사한다.
     fn effective_credential_type(&self, provider: &str) -> Option<&'static str> {
         let storage = storage_provider(provider);
-        if self.has_runtime_key(provider) || self.has_config_key(provider) {
+        // #8013 / e4fcb26802: 런타임 키나 리터럴 models.yml 키만 사용 불가 고정(pin)을 이긴다.
+        let literal_config = self.input.registry.config_key_override(provider) == Some(false);
+        if self.has_runtime_key(provider) || literal_config {
+            return Some("api_key");
+        }
+        if gjc_session::auth_store::unavailable_pin(storage).is_some() {
+            return None;
+        }
+        if self.has_config_key(provider) {
             return Some("api_key");
         }
         let pins = pins().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();

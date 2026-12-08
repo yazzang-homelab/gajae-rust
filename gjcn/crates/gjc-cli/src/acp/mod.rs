@@ -42,7 +42,7 @@ pub async fn run_acp_mode(args: Args, paths: Paths, _cwd: PathBuf) -> Result<u8,
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(message) = rpc::parse_json_line(&line) else { continue };
         let Some(method) = message.get("method").and_then(Value::as_str).map(str::to_string) else {
             out.accept_response(&message);
             continue;

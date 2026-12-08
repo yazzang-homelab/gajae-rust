@@ -19,7 +19,7 @@ use gjc_core::{Context, Model, StreamOptions};
 use serde_json::{Map, Value, json};
 
 pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
-const ORIGINAL_VERSION: &str = "0.20.0";
+const ORIGINAL_VERSION: &str = "0.22.5";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 /// RFC 4122 OID namespace (`6ba7b812-9dad-11d1-80b4-00c04fd430c8`).
 const UUID_NAMESPACE_OID: [u8; 16] = [

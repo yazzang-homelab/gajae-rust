@@ -26,13 +26,15 @@ const SOURCE_REPOSITORY: &str = "https://github.com/Yeachan-Heo/gajae-code";
 const RESERVED_IDENTITY_PREFIXES: [&str; 5] = ["gjc-", "gajae-", "system-", "internal-", "__"];
 const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const THINKING_LEVELS: [&str; 8] = ["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
-const APIS: [&str; 13] = [
+/// APIs this build can dispatch (#8279). Signed revisions validate `api` as a safe identifier
+/// rather than this closed enum, and rows outside this set are projected out only at runtime.
+const SUPPORTED_PRESET_APIS: [&str; 13] = [
     "anthropic-messages",
+    "antigravity-acp",
     "azure-openai-responses",
     "bedrock-converse-stream",
     "cursor-agent",
     "devin-acp",
-    "google-gemini-cli",
     "google-generative-ai",
     "google-vertex",
     "kiro-codewhisperer-stream",
@@ -55,8 +57,8 @@ pub struct TrustedKey {
 pub fn builtin_trusted_keys() -> Vec<TrustedKey> {
     let spki = base64_decode("MCowBQYDK2VwAyEAwDhA/c/hX++M+wcBddFEVSm5gB1tVSjKMZPtlMSlTSQ=").unwrap_or_default();
     let mut public_key = [0u8; 32];
-    if spki.len() == 44 {
-        public_key.copy_from_slice(&spki[12..]);
+    if let Some(tail) = spki.get(12..44) {
+        public_key.copy_from_slice(tail);
     }
     vec![TrustedKey { key_id: "registry-root-2026-01".into(), public_key, valid_from: "2026-01-01T00:00:00.000Z".into(), revoked_at: None }]
 }
@@ -143,57 +145,73 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 // ───────── 스키마(zod 정의를 손으로 옮김) ─────────
 
-fn re(pattern: &str) -> Regex {
-    Regex::new(pattern).expect("고정 정규식")
+fn compile_re(pattern: &str) -> Option<Regex> {
+    Regex::new(pattern).ok()
 }
 
 struct Patterns {
-    revision: Regex,
-    sha256: Regex,
-    semver: Regex,
-    profile_id: Regex,
-    selector: Regex,
-    safe_text: Regex,
-    promotion_target: Regex,
-    signature: Regex,
-    descriptor_path: Regex,
-    source_revision: Regex,
-    source_path: Regex,
-    generated_by: Regex,
-    key_id: Regex,
-    datetime: Regex,
-    unsafe_url: Regex,
-    secret: Regex,
-    unsafe_key: Regex,
-    marks: Regex,
+    revision: Option<Regex>,
+    sha256: Option<Regex>,
+    semver: Option<Regex>,
+    profile_id: Option<Regex>,
+    selector: Option<Regex>,
+    safe_text: Option<Regex>,
+    promotion_target: Option<Regex>,
+    signature: Option<Regex>,
+    descriptor_path: Option<Regex>,
+    source_revision: Option<Regex>,
+    source_path: Option<Regex>,
+    generated_by: Option<Regex>,
+    key_id: Option<Regex>,
+    datetime: Option<Regex>,
+    parse_time: Option<Regex>,
+    unsafe_url: Option<Regex>,
+    secret: Option<Regex>,
+    unsafe_key: Option<Regex>,
+    marks: Option<Regex>,
+    safe_error_prefix: Option<Regex>,
+    safe_error_url: Option<Regex>,
+    safe_error_secret: Option<Regex>,
+    safe_error_ctrl: Option<Regex>,
+    env_truthy: Option<Regex>,
 }
 
 fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| Patterns {
-        revision: re(r"^[0-9]{8}$"),
-        sha256: re(r"^[a-f0-9]{64}$"),
-        semver: re(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"),
-        profile_id: re(r"^[a-z0-9][a-z0-9._-]*$"),
-        selector: re(r"^[^\s\p{Cc}\p{Cf}]+$"),
-        safe_text: re(r"^[^\p{Cc}\p{Cf}]+$"),
-        promotion_target: re(r"^[a-z0-9][a-z0-9._-]*/[^\s\p{Cc}\p{Cf}]+$"),
-        signature: re(r"^[A-Za-z0-9+/]{86}==$"),
-        descriptor_path: re(r"^revisions/[0-9]{8}/[a-z]+\.json$"),
-        source_revision: re(r"^[a-f0-9]{40}$"),
-        source_path: re(r"^[A-Za-z0-9._/-]+$"),
-        generated_by: re(r"^[A-Za-z0-9._/@-]+$"),
-        key_id: re(r"^[a-z0-9][a-z0-9._-]+$"),
+        revision: compile_re(r"^[0-9]{8}$"),
+        sha256: compile_re(r"^[a-f0-9]{64}$"),
+        semver: compile_re(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"),
+        profile_id: compile_re(r"^[a-z0-9][a-z0-9._-]*$"),
+        selector: compile_re(r"^[^\s\p{Cc}\p{Cf}]+$"),
+        safe_text: compile_re(r"^[^\p{Cc}\p{Cf}]+$"),
+        promotion_target: compile_re(r"^[a-z0-9][a-z0-9._-]*/[^\s\p{Cc}\p{Cf}]+$"),
+        signature: compile_re(r"^[A-Za-z0-9+/]{86}==$"),
+        descriptor_path: compile_re(r"^revisions/[0-9]{8}/[a-z]+\.json$"),
+        source_revision: compile_re(r"^[a-f0-9]{40}$"),
+        source_path: compile_re(r"^[A-Za-z0-9._/-]+$"),
+        generated_by: compile_re(r"^[A-Za-z0-9._/@-]+$"),
+        key_id: compile_re(r"^[a-z0-9][a-z0-9._-]+$"),
         // zod v4 `datetime({ offset: false })`: 날짜 검증 + 초·소수 초는 선택, 끝은 `Z`.
-        datetime: re(concat!(
+        datetime: compile_re(concat!(
             r"^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))",
             r"T(?:(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z))$"
         )),
-        unsafe_url: re(r"(?i)https?://"),
-        secret: re(r"(?i)(?:^|[^a-z])(sk-[A-Za-z0-9_-]{12,}|gh[opusr]_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)"),
-        unsafe_key: re(r"(?i)^(?:headers?|api[_-]?key|base[_-]?url|secret|password|command|script|extraBody)$"),
-        marks: re(r"\p{M}"),
+        parse_time: compile_re(r"^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?)?$"),
+        unsafe_url: compile_re(r"(?i)https?://"),
+        secret: compile_re(r"(?i)(?:^|[^a-z])(sk-[A-Za-z0-9_-]{12,}|gh[opusr]_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)"),
+        unsafe_key: compile_re(r"(?i)^(?:headers?|api[_-]?key|base[_-]?url|secret|password|command|script|extraBody)$"),
+        marks: compile_re(r"\p{M}"),
+        safe_error_prefix: compile_re(r"^(?:Registry|Cached registry|Cannot pin|Cannot rollback|The preset registry)"),
+        safe_error_url: compile_re(r"(?i)https?://[^\s]+"),
+        safe_error_secret: compile_re(r"(?i)(api[_-]?key|token|secret|authorization|cookie)\s*[:=]\s*[^\s,;]+"),
+        safe_error_ctrl: compile_re(r"[\p{Cc}\p{Cf}]+"),
+        env_truthy: compile_re(r"(?i)^(?:1|true|yes|on)$"),
     })
+}
+
+fn re_matches(re: &Option<Regex>, s: &str) -> bool {
+    re.as_ref().is_some_and(|r| r.is_match(s))
 }
 
 /// JS 문자열 길이(UTF-16 단위).
@@ -201,11 +219,11 @@ fn js_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-fn string_in(v: &Value, min: usize, max: usize, pattern: Option<&Regex>) -> bool {
+fn string_in(v: &Value, min: usize, max: usize, pattern: Option<&Option<Regex>>) -> bool {
     v.as_str().is_some_and(|s| {
         // UTF-16 길이는 문자 수 이상·바이트 수 이하다. ASCII면 셋이 같아 세지 않는다.
         let n = if s.is_ascii() { s.len() } else { js_len(s) };
-        n >= min && n <= max && pattern.is_none_or(|p| p.is_match(s))
+        n >= min && n <= max && pattern.is_none_or(|p| re_matches(p, s))
     })
 }
 
@@ -242,7 +260,7 @@ fn string_array(v: &Value, min: usize, max: usize, item: impl Fn(&Value) -> bool
 }
 
 fn utc_timestamp(v: &Value) -> bool {
-    v.as_str().is_some_and(|s| patterns().datetime.is_match(s) && s.ends_with('Z'))
+    v.as_str().is_some_and(|s| re_matches(&patterns().datetime, s) && s.ends_with('Z'))
 }
 
 fn descriptor(v: &Value) -> bool {
@@ -285,7 +303,7 @@ fn registry_revision(v: &Value) -> bool {
 /// 원본 `isCanonicalEd25519SignatureBase64`.
 fn canonical_signature(value: &str) -> bool {
     use base64::Engine;
-    patterns().signature.is_match(value)
+    re_matches(&patterns().signature, value)
         && base64_decode(value).is_some_and(|d| d.len() == 64 && base64::engine::general_purpose::STANDARD.encode(&d) == value)
 }
 
@@ -430,7 +448,7 @@ fn preset_schema(v: &Value) -> bool {
             "id" => string_in(x, 1, 192, Some(&p.selector)),
             "provider" => string_in(x, 1, 192, Some(&p.profile_id)),
             "name" => string_in(x, 1, 256, Some(&p.safe_text)),
-            "api" => x.as_str().is_some_and(|a| APIS.contains(&a)),
+            "api" => string_in(x, 1, 128, Some(&p.profile_id)),
             "reasoning" | "preferWebsockets" => x.is_boolean(),
             "input" | "output" => modalities(x),
             "cost" => cost(x),
@@ -474,17 +492,17 @@ fn assert_safe_document(value: &Value, location: &str) -> Result<(), String> {
     let p = patterns();
     match value {
         Value::String(s) => {
-            if p.unsafe_url.is_match(s) && s != SOURCE_REPOSITORY {
+            if re_matches(&p.unsafe_url, s) && s != SOURCE_REPOSITORY {
                 return fail(format!("Registry document contains an unsafe URL at {location}."));
             }
-            if p.secret.is_match(s) {
+            if re_matches(&p.secret, s) {
                 return fail(format!("Registry document contains possible secret material at {location}."));
             }
             Ok(())
         }
         Value::Array(items) => items.iter().enumerate().try_for_each(|(i, x)| assert_safe_document(x, &format!("{location}[{i}]"))),
         Value::Object(map) => map.iter().try_for_each(|(k, x)| {
-            if p.unsafe_key.is_match(k) {
+            if re_matches(&p.unsafe_key, k) {
                 return fail(format!("Registry document contains unsafe field {location}.{k}."));
             }
             assert_safe_document(x, &format!("{location}.{k}"))
@@ -520,7 +538,10 @@ fn homoglyph(c: char) -> Option<char> {
 fn identity_skeleton(value: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let decomposed: String = value.nfkd().collect();
-    let stripped = patterns().marks.replace_all(&decomposed, "").to_lowercase();
+    let stripped = match &patterns().marks {
+        Some(re) => re.replace_all(&decomposed, "").to_lowercase(),
+        None => decomposed.to_lowercase(),
+    };
     stripped.chars().map(|c| homoglyph(c).unwrap_or(c)).collect()
 }
 
@@ -592,7 +613,7 @@ fn compare_semver(left: &str, right: &str) -> i64 {
 
 /// ISO 시각(`Date.parse`가 받는 `YYYY-MM-DDTHH:MM[:SS[.f]](Z|±HH:MM)` 꼴)을 밀리초로.
 fn parse_time_ms(text: &str) -> Option<i64> {
-    let caps = re(r"^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?)?$").captures(text)?;
+    let caps = patterns().parse_time.as_ref()?.captures(text)?;
     let n = |i: usize| caps.get(i).map_or(Some(0), |m| m.as_str().parse::<i64>().ok());
     let date = chrono::NaiveDate::from_ymd_opt(n(1)? as i32, n(2)? as u32, n(3)? as u32)?;
     let time = chrono::NaiveTime::from_hms_opt(n(4)? as u32, n(5)? as u32, n(6)? as u32)?;
@@ -603,7 +624,9 @@ fn parse_time_ms(text: &str) -> Option<i64> {
     let mut ms = date.and_time(time).and_utc().timestamp_millis() + fraction;
     if let Some(zone) = caps.get(8).map(|m| m.as_str()).filter(|z| *z != "Z") {
         let sign = if zone.starts_with('-') { -1 } else { 1 };
-        let minutes = zone[1..3].parse::<i64>().ok()? * 60 + zone[4..6].parse::<i64>().ok()?;
+        let hours = zone.get(1..3)?.parse::<i64>().ok()?;
+        let mins = zone.get(4..6)?.parse::<i64>().ok()?;
+        let minutes = hours * 60 + mins;
         ms -= sign * minutes * 60_000;
     }
     Some(ms)
@@ -694,26 +717,79 @@ fn binding_selectors(profile: &Value) -> Vec<String> {
     out
 }
 
+/// 원본 `presetReferenceIndex`·`selectorReferencesPreset`(#8279): 서명 검증과 런타임 투영이 같은 색인을 공유한다.
+struct PresetReferenceIndex<'a> {
+    exact: HashSet<String>,
+    bare: HashSet<&'a str>,
+    dynamic: HashSet<&'a str>,
+}
+
+impl<'a> PresetReferenceIndex<'a> {
+    fn build(presets: &'a [Value], dynamic_providers: impl IntoIterator<Item = &'a str>) -> Self {
+        let exact = presets
+            .iter()
+            .map(|p| format!("{}/{}", p["provider"].as_str().unwrap_or_default(), p["id"].as_str().unwrap_or_default()))
+            .collect();
+        let bare = presets.iter().filter_map(|p| p["id"].as_str()).collect();
+        let dynamic = dynamic_providers.into_iter().collect();
+        Self { exact, bare, dynamic }
+    }
+
+    fn matches(&self, selector: &str) -> bool {
+        selector_identities(selector).iter().any(|identity| {
+            if self.exact.contains(identity) || self.bare.contains(identity.as_str()) {
+                return true;
+            }
+            identity.find('/').is_some_and(|slash| self.dynamic.contains(&identity[..slash]))
+        })
+    }
+}
+
 /// 원본 `assertProfilePresetReferences`.
 fn assert_profile_preset_references(profiles: &[Value], dynamic: &[Value], presets: &[Value]) -> Result<(), String> {
-    let exact: HashSet<String> = presets.iter().map(|p| format!("{}/{}", p["provider"].as_str().unwrap_or_default(), p["id"].as_str().unwrap_or_default())).collect();
-    let bare: HashSet<&str> = presets.iter().filter_map(|p| p["id"].as_str()).collect();
-    let dynamic: HashSet<&str> = dynamic.iter().filter_map(Value::as_str).collect();
+    let index = PresetReferenceIndex::build(presets, dynamic.iter().filter_map(Value::as_str));
     for profile in profiles {
         for selector in binding_selectors(profile) {
-            let identities = selector_identities(&selector);
-            if identities.iter().any(|i| exact.contains(i)) {
-                continue;
-            }
-            if identities.iter().any(|i| i.find('/').is_some_and(|slash| dynamic.contains(&i[..slash]))) {
-                continue;
-            }
-            if !identities.iter().any(|i| bare.contains(i.as_str())) {
+            if !index.matches(&selector) {
                 return fail(format!("Registry profile {} references an unknown model alias.", profile["id"].as_str().unwrap_or_default()));
             }
         }
     }
     Ok(())
+}
+
+/// 원본 `generationPresets`(#8279): 이 빌드가 전송할 수 있는 API의 프리셋만 런타임에 투영한다.
+fn generation_presets(g: &Generation) -> Vec<Value> {
+    g.retained_presets
+        .iter()
+        .chain(arr(&g.presets["presets"]))
+        .filter(|preset| preset["api"].as_str().is_some_and(|api| SUPPORTED_PRESET_APIS.contains(&api)))
+        .cloned()
+        .collect()
+}
+
+/// 원본 `generationProfiles`(#8279): 투영된 프리셋·동적 공급자를 가리키는 역할 바인딩이 모든 역할에 있는 프로필만 남긴다.
+fn generation_profiles(g: &Generation, presets: &[Value]) -> Vec<Value> {
+    let dynamic = g
+        .retained_dynamic_providers
+        .iter()
+        .map(String::as_str)
+        .chain(arr(&g.profiles["dynamicProviders"]).iter().filter_map(Value::as_str));
+    let index = PresetReferenceIndex::build(presets, dynamic);
+    g.retained_profiles
+        .iter()
+        .chain(arr(&g.profiles["profiles"]))
+        .filter(|profile| {
+            profile["roleBindings"].as_object().is_some_and(|bindings| {
+                bindings.values().all(|binding| match binding {
+                    Value::String(s) => index.matches(s),
+                    Value::Array(items) => items.iter().filter_map(Value::as_str).any(|s| index.matches(s)),
+                    _ => false,
+                })
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 // ───────── 수락된 세대와 상태 ─────────
@@ -842,12 +918,22 @@ fn validate_generation_uncached(g: &Generation, keys: &[TrustedKey], allow_revok
 
 /// 원본 `safeError`.
 fn safe_error(raw: &str) -> String {
-    if !re(r"^(?:Registry|Cached registry|Cannot pin|Cannot rollback|The preset registry)").is_match(raw) {
+    let p = patterns();
+    if !re_matches(&p.safe_error_prefix, raw) {
         return "Registry refresh failed.".into();
     }
-    let redacted = re(r"(?i)https?://[^\s]+").replace_all(raw, "<registry-url>");
-    let redacted = re(r"(?i)(api[_-]?key|token|secret|authorization|cookie)\s*[:=]\s*[^\s,;]+").replace_all(&redacted, "$1=<redacted>");
-    let redacted = re(r"[\p{Cc}\p{Cf}]+").replace_all(&redacted, " ");
+    let redacted = match &p.safe_error_url {
+        Some(re) => re.replace_all(raw, "<registry-url>").into_owned(),
+        None => raw.to_string(),
+    };
+    let redacted = match &p.safe_error_secret {
+        Some(re) => re.replace_all(&redacted, "$1=<redacted>").into_owned(),
+        None => redacted,
+    };
+    let redacted = match &p.safe_error_ctrl {
+        Some(re) => re.replace_all(&redacted, " ").into_owned(),
+        None => redacted,
+    };
     let mut out = redacted.trim().to_string();
     while out.len() > MAX_ERROR_BYTES {
         out.pop();
@@ -873,7 +959,7 @@ fn parse_state(value: &Value) -> Result<State, String> {
     let highest_seen_revision = positive_safe(map.get("highestSeenRevision")).ok_or("Registry cache highestSeenRevision is invalid.")?;
     let highest_seen_manifest_sha256 = match map.get("highestSeenManifestSha256") {
         None => None,
-        Some(Value::String(s)) if patterns().sha256.is_match(s) => Some(s.clone()),
+        Some(Value::String(s)) if re_matches(&patterns().sha256, s) => Some(s.clone()),
         Some(_) => return fail("Registry cache highest manifest digest is invalid."),
     };
     if let Some(checked) = map.get("lastCheckedAt")
@@ -931,7 +1017,7 @@ fn parse_generation(entry: &Value) -> Option<Generation> {
         None => None,
         Some(v) => Some(safe_int(v).filter(|n| *n > 0)? as u64),
     };
-    let manifest_sha256 = get("manifestSha256").as_str().filter(|s| patterns().sha256.is_match(s))?.to_string();
+    let manifest_sha256 = get("manifestSha256").as_str().filter(|s| re_matches(&patterns().sha256, s))?.to_string();
     let accepted_at = get("acceptedAt").as_str().filter(|s| parse_time_ms(s).is_some())?.to_string();
     if g.get("etag").is_some_and(|e| !e.is_string()) || g.get("revoked").is_some_and(|r| !r.is_boolean()) {
         return None;
@@ -1003,7 +1089,11 @@ fn retain_removed(previous: &Generation, profiles: &Value, presets: &Value) -> R
     for profile in retained_profiles.iter().chain(changed) {
         for selector in binding_selectors(profile) {
             let identities = selector_identities(&selector);
-            let keep = if identities.len() == 2 && previous_selectors.contains(&identities[0]) { identities[0].clone() } else { identities[identities.len() - 1].clone() };
+            let keep = if identities.len() == 2 && identities.first().is_some_and(|first| previous_selectors.contains(first)) {
+                identities.first().cloned().unwrap_or_default()
+            } else {
+                identities.last().cloned().unwrap_or_default()
+            };
             if let Some(slash) = keep.find('/') {
                 selector_providers.insert(keep[..slash].to_string());
             }
@@ -1212,18 +1302,30 @@ fn inspect(parsed: &Parsed, v: &Verifier) -> Option<Evidence> {
     })
 }
 
-/// 원본 `recoverStateCopiesSync`(읽기 경로 기본값: 두 대체 허용 모두 끔).
-fn recover_state_copies(primary: &Parsed, backup: &Parsed, v: &Verifier) -> Result<State, String> {
+#[derive(Clone, Copy, Default)]
+struct RecoverOptions {
+    allow_invalid_primary_fallback: bool,
+    allow_unreadable_primary_fallback: bool,
+    /// 읽기 전용 경로는 주 사본이 깨져도 완전히 검증된 뒷사본(과 반롤백 하한)을 돌려줄 수 있다(#8278).
+    allow_verified_backup_for_unreadable_primary: bool,
+}
+
+/// 원본 `recoverStateCopiesSync`.
+fn recover_state_copies(primary: &Parsed, backup: &Parsed, v: &Verifier, opts: RecoverOptions) -> Result<State, String> {
     if !primary.present && !backup.present {
         // 원본 `{ version: 1, history: [] }`.
         return Ok(State { raw: vec![("version".into(), None), ("history".into(), None)], ..State::default() });
     }
     let primary_evidence = inspect(primary, v);
     let backup_evidence = inspect(backup, v);
-    if primary.error.is_some() {
+    if primary.error.is_some()
+        && !opts.allow_unreadable_primary_fallback
+        && !(opts.allow_verified_backup_for_unreadable_primary && backup_evidence.as_ref().is_some_and(|b| b.fully_verified))
+    {
         return fail("Registry primary cache state is unreadable.");
     }
     if let Some(e) = &primary_evidence
+        && !opts.allow_invalid_primary_fallback
         && !e.reset_shaped
         && (!e.all_verified || e.duplicate_revision)
     {
@@ -1412,7 +1514,91 @@ fn load_control(agent_dir: &Path) -> Result<(bool, Option<u64>), String> {
 
 /// 원본 `environmentDisabled`(`GJC_MODEL_PRESET_REGISTRY_DISABLED`).
 fn environment_disabled() -> bool {
-    std::env::var("GJC_MODEL_PRESET_REGISTRY_DISABLED").is_ok_and(|v| re(r"(?i)^(?:1|true|yes|on)$").is_match(&v))
+    std::env::var("GJC_MODEL_PRESET_REGISTRY_DISABLED").is_ok_and(|v| re_matches(&patterns().env_truthy, &v))
+}
+
+/// 원본 `quarantineUnreadableStateCopies`(#8278): 존재하는 사본이 모두 해석에 실패할 때만 이름에
+/// `.unreadable-<timestamp>`을 붙여 격리한다(하나라도 해석되면 반롤백 하한 보호를 위해 손대지 않고 `Ok(false)`).
+pub fn quarantine_unreadable_state_copies(agent_dir: &Path) -> Result<bool, String> {
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true).replace([':', '.'], "-");
+    quarantine_unreadable_state_copies_with_suffix(agent_dir, &format!(".unreadable-{ts}"))
+}
+
+fn quarantine_unreadable_state_copies_with_suffix(agent_dir: &Path, suffix: &str) -> Result<bool, String> {
+    let root = registry_root(agent_dir);
+    let paths = [root.join("state.json"), root.join("state.backup.json")];
+    let copies: Vec<(PathBuf, Parsed)> = paths
+        .into_iter()
+        .map(|file| {
+            let parsed = parse_copy(&read_registry_bytes(&file));
+            (file, parsed)
+        })
+        .collect();
+    let present: Vec<&PathBuf> = copies.iter().filter(|(_, p)| p.present).map(|(f, _)| f).collect();
+    if present.is_empty() || copies.iter().any(|(_, p)| p.present && p.error.is_none()) {
+        return Ok(false);
+    }
+    for file in present {
+        let mut target = file.as_os_str().to_os_string();
+        target.push(suffix);
+        std::fs::rename(file, PathBuf::from(target)).map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
+type ParsedStatePassCache = Option<Vec<(Vec<u8>, State)>>;
+
+// 한 동기 패스 안에서 바이트가 같은 상태 사본의 파싱 결과를 공유한다(`51bcb553ec`).
+std::thread_local! {
+    static PARSED_STATE_PASS: std::cell::RefCell<ParsedStatePassCache> = const { std::cell::RefCell::new(None) };
+}
+
+fn parse_copy_shared(bytes: &Result<Option<Vec<u8>>, String>) -> Parsed {
+    let Ok(Some(raw)) = bytes else {
+        return parse_copy(bytes);
+    };
+    let hit = PARSED_STATE_PASS.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|entries| entries.iter().find(|(b, _)| b == raw).map(|(_, s)| s.clone()))
+    });
+    if let Some(state) = hit {
+        return Parsed { present: true, state: Some(state), error: None };
+    }
+    let parsed = parse_copy(bytes);
+    if let Some(state) = &parsed.state {
+        PARSED_STATE_PASS.with(|cell| {
+            if let Some(entries) = cell.borrow_mut().as_mut() {
+                entries.push((raw.clone(), state.clone()));
+            }
+        });
+    }
+    parsed
+}
+
+/// 한 동기 패스 범위 동안 바이트 동일 `state.json`·`state.backup.json`의 파싱을 공유하고 패스 종료 시 메모를 비운다(`51bcb553ec`).
+pub fn with_parsed_state_pass<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            if self.0 {
+                PARSED_STATE_PASS.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+    }
+    let installed = PARSED_STATE_PASS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Vec::new());
+            true
+        } else {
+            false
+        }
+    });
+    let _guard = Reset(installed);
+    f()
 }
 
 fn failed(error: String, disabled: bool, pinned_revision: Option<u64>) -> Accepted {
@@ -1431,31 +1617,40 @@ pub fn load_with_keys(agent_dir: &Path, keys: &[TrustedKey]) -> Accepted {
     if disabled {
         return Accepted { disabled: true, pinned_revision: pinned, ..Accepted::default() };
     }
-    let v = Verifier { keys, memo: Mutex::new(HashMap::new()) };
-    let outcome = read_state(agent_dir, &v).and_then(|state| accepted_from_state(state, pinned, &v));
-    match outcome {
-        Ok(accepted) => accepted,
-        Err(e) => failed(e, false, pinned),
-    }
+    with_parsed_state_pass(|| {
+        let v = Verifier { keys, memo: Mutex::new(HashMap::new()) };
+        let opts = RecoverOptions { allow_verified_backup_for_unreadable_primary: true, ..RecoverOptions::default() };
+        let outcome = read_state_with_options(agent_dir, &v, opts).and_then(|(state, _)| accepted_from_state(state, pinned, &v));
+        match outcome {
+            Ok(accepted) => accepted,
+            Err(e) => failed(e, false, pinned),
+        }
+    })
 }
 
 /// 두 사본(`state.json`·`state.backup.json`)을 읽어 원본 `recoverStateCopiesSync`로 하나의 상태를 고른다.
-fn read_state(agent_dir: &Path, v: &Verifier) -> Result<State, String> {
+/// 반환값의 두 번째 불리언은 `state.json` 자체가 읽기·파싱에 실패했는지다(검증된 뒷사본 폴백 진단용).
+fn read_state_with_options(agent_dir: &Path, v: &Verifier, opts: RecoverOptions) -> Result<(State, bool), String> {
     let root = registry_root(agent_dir);
     let primary_bytes = read_registry_bytes(&root.join("state.json"));
     let backup_bytes = read_registry_bytes(&root.join("state.backup.json"));
-    let primary = parse_copy(&primary_bytes);
+    let primary = parse_copy_shared(&primary_bytes);
     // 바이트가 같은 사본은 같은 해석 결과를 공유한다(검증 메모가 그대로 맞는다).
     let backup = match (&primary_bytes, &backup_bytes) {
         (Ok(Some(a)), Ok(Some(b))) if a == b => Parsed { present: true, state: primary.state.clone(), error: primary.error.clone() },
-        _ => parse_copy(&backup_bytes),
+        _ => parse_copy_shared(&backup_bytes),
     };
     for copy in [&primary, &backup] {
         if let Some(state) = &copy.state {
             v.warm(&state.history);
         }
     }
-    recover_state_copies(&primary, &backup, v)
+    let state = recover_state_copies(&primary, &backup, v, opts)?;
+    Ok((state, primary.error.is_some()))
+}
+
+fn read_state(agent_dir: &Path, v: &Verifier) -> Result<State, String> {
+    read_state_with_options(agent_dir, v, RecoverOptions::default()).map(|(state, _)| state)
 }
 
 /// 원본 `readFailureDiagnostic`: `failure.json`의 `lastError`(판이 1이고 문자열일 때만, `safeError`로 다듬음).
@@ -1488,10 +1683,16 @@ pub fn status_with_keys(agent_dir: &Path, keys: &[TrustedKey]) -> Value {
     let mut state = State::default();
     let mut load_error: Option<String> = None;
     let mut failure_diagnostic = None;
-    let mut cache_health = match load_control(agent_dir).and_then(|c| read_state(agent_dir, &v).map(|s| (c, s))) {
-        Ok((c, s)) => {
+    let opts = RecoverOptions { allow_verified_backup_for_unreadable_primary: true, ..RecoverOptions::default() };
+    let mut cache_health = with_parsed_state_pass(|| match load_control(agent_dir).and_then(|c| read_state_with_options(agent_dir, &v, opts).map(|(s, primary_err)| (c, s, primary_err))) {
+        Ok((c, s, primary_err)) => {
             control = c;
-            let health = if s.history.is_empty() { "empty" } else { "valid" };
+            let mut health = if s.history.is_empty() { "empty" } else { "valid" };
+            if primary_err {
+                // 검증된 뒷사본으로 서비스 중이더라도 주 사본 손상 진단은 유지한다(#8278).
+                health = "corrupt";
+                load_error = Some("Registry primary cache state is unreadable.".to_string());
+            }
             if s.history.is_empty() && s.last_error.is_none() {
                 failure_diagnostic = read_failure_diagnostic(agent_dir);
             }
@@ -1502,7 +1703,7 @@ pub fn status_with_keys(agent_dir: &Path, keys: &[TrustedKey]) -> Value {
             load_error = Some(safe_error(&e));
             "corrupt"
         }
-    };
+    });
     let (control_disabled, pinned) = control;
     let disabled = control_disabled;
     let pinned_generation = pinned.and_then(|p| state.history.iter().find(|g| g.revision() == p));
@@ -1642,9 +1843,11 @@ fn accepted_from_state(state: State, pinned: Option<u64>, v: &Verifier) -> Resul
         }
     }
     let signed = &g.manifest["signed"];
+    let presets = generation_presets(g);
+    let profiles = generation_profiles(g, &presets);
     Ok(Accepted {
-        profiles: g.retained_profiles.iter().chain(arr(&g.profiles["profiles"])).cloned().collect(),
-        presets: g.retained_presets.iter().chain(arr(&g.presets["presets"])).cloned().collect(),
+        profiles,
+        presets,
         dynamic_providers: dynamic,
         revision: Some(g.revision()),
         revision_id: signed["revision"].as_str().map(str::to_string),
@@ -1973,6 +2176,219 @@ mod tests {
         let expected = "{\"zeta\":1,\"version\":1,\"history\":[],\"lastError\":\"Registry refresh failed.\",\"lastCheckedAt\":\"2026-01-01T00:00:00.000Z\"}\n";
         assert_eq!(read(&dir, "state.json"), expected);
         assert_eq!(read(&dir, "state.backup.json"), expected);
+    }
+
+    fn signed_state_fixture(presets_list: Vec<Value>, profiles_list: Vec<Value>) -> (String, TrustedKey) {
+        use base64::Engine;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let seed = [7u8; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let mut pub_bytes = [0u8; 32];
+        pub_bytes.copy_from_slice(kp.public_key().as_ref());
+        let key = TrustedKey {
+            key_id: "test-root-2026-01".into(),
+            public_key: pub_bytes,
+            valid_from: "2026-01-01T00:00:00.000Z".into(),
+            revoked_at: None,
+        };
+        let presets_doc = serde_json::json!({
+            "schemaVersion": "1.0.0",
+            "revision": "00000001",
+            "presets": presets_list,
+        });
+        let profiles_doc = serde_json::json!({
+            "schemaVersion": "1.0.0",
+            "revision": "00000001",
+            "dynamicProviders": [],
+            "profiles": profiles_list,
+        });
+        let presets_bytes = canonical_json(&presets_doc);
+        let profiles_bytes = canonical_json(&profiles_doc);
+        let contents = serde_json::json!({
+            "presets": {
+                "path": "revisions/00000001/presets.json",
+                "sha256": sha256_hex(presets_bytes.as_bytes()),
+                "bytes": presets_bytes.len(),
+                "count": presets_doc["presets"].as_array().unwrap().len(),
+            },
+            "profiles": {
+                "path": "revisions/00000001/profiles.json",
+                "sha256": sha256_hex(profiles_bytes.as_bytes()),
+                "bytes": profiles_bytes.len(),
+                "count": profiles_doc["profiles"].as_array().unwrap().len(),
+            },
+        });
+        let compatibility = serde_json::json!({
+            "consumerContract": { "minVersion": "1.0.0", "maxVersion": "1.0.0" }
+        });
+        let provenance = serde_json::json!({
+            "sourceRepository": SOURCE_REPOSITORY,
+            "sourceRevision": "0123456789abcdef0123456789abcdef01234567",
+            "sourcePaths": ["packages/ai/src/models.json"],
+            "generatedBy": "test-suite",
+            "generatedAt": "2026-06-01T00:00:00.000Z",
+        });
+        let snapshot_doc = serde_json::json!({
+            "schemaVersion": "1.0.0",
+            "registryRevision": 1,
+            "revision": "00000001",
+            "compatibility": compatibility,
+            "provenance": provenance,
+            "contents": contents,
+        });
+        let snapshot_bytes = canonical_json(&snapshot_doc);
+        let signed = serde_json::json!({
+            "registryRevision": 1,
+            "revision": "00000001",
+            "publishedAt": "2026-06-01T00:00:00.000Z",
+            "compatibility": compatibility,
+            "snapshot": {
+                "path": "revisions/00000001/snapshot.json",
+                "sha256": sha256_hex(snapshot_bytes.as_bytes()),
+                "bytes": snapshot_bytes.len(),
+                "count": 1,
+            },
+            "contents": contents,
+            "provenance": provenance,
+        });
+        let sig = kp.sign(canonical_json(&signed).as_bytes());
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+        let manifest = serde_json::json!({
+            "schemaVersion": "1.0.0",
+            "signed": signed,
+            "signature": {
+                "algorithm": "Ed25519",
+                "keyId": key.key_id,
+                "value": sig_b64,
+            }
+        });
+        let manifest_sha256 = sha256_hex(canonical_json(&manifest).as_bytes());
+        let state = serde_json::json!({
+            "version": 1,
+            "activeRevision": 1,
+            "highestSeenRevision": 1,
+            "highestSeenManifestSha256": manifest_sha256,
+            "history": [{
+                "manifest": manifest,
+                "snapshot": snapshot_doc,
+                "profiles": profiles_doc,
+                "presets": presets_doc,
+                "manifestSha256": manifest_sha256,
+                "acceptedAt": "2026-06-01T00:00:00.000Z",
+                "retainedProfiles": [],
+                "retainedPresets": [],
+                "retainedDynamicProviders": [],
+                "revoked": false,
+            }],
+        });
+        (serde_json::to_string(&state).unwrap(), key)
+    }
+
+    #[test]
+    fn unsupported_preset_api_verifies_and_projects_out_at_runtime() {
+        let presets = vec![
+            serde_json::json!({
+                "id": "good-model",
+                "provider": "openai",
+                "name": "Good Model",
+                "api": "openai-responses",
+                "reasoning": false,
+                "input": ["text"],
+                "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": 128000,
+                "maxTokens": 8192
+            }),
+            serde_json::json!({
+                "id": "legacy-cli-model",
+                "provider": "google-legacy",
+                "name": "Legacy CLI",
+                "api": "google-gemini-cli",
+                "reasoning": false,
+                "input": ["text"],
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": 128000,
+                "maxTokens": 8192
+            }),
+        ];
+        let profiles = vec![
+            serde_json::json!({
+                "id": "kept-profile",
+                "displayName": "Kept",
+                "providerGroup": "openai",
+                "requiredProviders": ["openai"],
+                "roleBindings": { "default": ["google-legacy/legacy-cli-model", "openai/good-model"] }
+            }),
+            serde_json::json!({
+                "id": "dropped-profile",
+                "displayName": "Dropped",
+                "providerGroup": "google-legacy",
+                "requiredProviders": ["google-legacy"],
+                "roleBindings": { "default": "google-legacy/legacy-cli-model" }
+            }),
+        ];
+        let (state_json, key) = signed_state_fixture(presets, profiles);
+        let dir = agent_dir("unsupported-api");
+        write(&dir, "state.json", &state_json);
+        write(&dir, "state.backup.json", &state_json);
+        let accepted = load_with_keys(&dir, std::slice::from_ref(&key));
+        assert_eq!(accepted.error, None);
+        assert_eq!(accepted.presets.len(), 1, "unsupported api row is filtered at projection");
+        assert_eq!(accepted.presets[0]["id"], "good-model");
+        assert_eq!(accepted.profiles.len(), 1, "profile referencing only dropped preset is omitted");
+        assert_eq!(accepted.profiles[0]["id"], "kept-profile");
+        // Status still reports full verified document counts.
+        let st = status_with_keys(&dir, std::slice::from_ref(&key));
+        assert_eq!(st["cacheHealth"], "valid");
+        assert_eq!(st["presetCount"], 2);
+        assert_eq!(st["profileCount"], 2);
+    }
+
+    #[test]
+    fn unreadable_primary_serves_verified_backup_and_quarantines_when_both_corrupt() {
+        let presets = vec![serde_json::json!({
+            "id": "good-model",
+            "provider": "openai",
+            "name": "Good Model",
+            "api": "openai-responses",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 128000,
+            "maxTokens": 8192
+        })];
+        let (state_json, key) = signed_state_fixture(presets, vec![]);
+        let dir = agent_dir("backup-fallback");
+        write(&dir, "state.json", "{not-json");
+        write(&dir, "state.backup.json", &state_json);
+
+        // Read-only load serves the verified backup.
+        let accepted = load_with_keys(&dir, std::slice::from_ref(&key));
+        assert_eq!(accepted.error, None);
+        assert_eq!(accepted.presets.len(), 1);
+
+        // Status serves backup data while surfacing corrupt primary diagnostic.
+        let st = status_with_keys(&dir, std::slice::from_ref(&key));
+        assert_eq!(st["source"], "registry");
+        assert_eq!(st["cacheHealth"], "corrupt");
+        assert_eq!(st["lastError"], "Registry primary cache state is unreadable.");
+
+        // Mutating commands remain fail-closed when primary is unreadable.
+        assert_eq!(
+            set_pin_with_keys(&dir, Some(1), std::slice::from_ref(&key)).unwrap_err(),
+            "Registry primary cache state is unreadable."
+        );
+
+        // Quarantine refuses while backup parses cleanly (protects anti-rollback floor).
+        assert!(!quarantine_unreadable_state_copies(&dir).unwrap());
+        assert!(dir.join("model-presets/state.json").exists());
+
+        // When BOTH copies fail to parse, quarantine renames both out of the way.
+        write(&dir, "state.backup.json", "{also-corrupt");
+        assert!(quarantine_unreadable_state_copies_with_suffix(&dir, ".unreadable-test").unwrap());
+        assert!(!dir.join("model-presets/state.json").exists());
+        assert!(!dir.join("model-presets/state.backup.json").exists());
+        assert!(dir.join("model-presets/state.json.unreadable-test").exists());
+        assert!(dir.join("model-presets/state.backup.json.unreadable-test").exists());
     }
 
     /// 운영 사본에서 실제 수락 상태를 검증한다: `GJC_PRESET_PROBE_DIR=<agentDir> cargo test … real_state -- --ignored --nocapture`.

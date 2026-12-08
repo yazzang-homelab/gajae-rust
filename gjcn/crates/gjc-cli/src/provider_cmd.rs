@@ -80,8 +80,8 @@ const FAMOUS_PROVIDER_ORDER: [&str; 25] = [
     "cursor",
 ];
 
-/// 원본 `serviceProviderMap`의 키 목록(`listProvidersWithEnvKey`, `ai/src/stream.ts` 130~228).
-const SERVICE_PROVIDER_IDS: [&str; 64] = [
+/// 원본 `serviceProviderMap`의 키 목록(`listProvidersWithEnvKey`, `ai/src/stream.ts` 130~230).
+const SERVICE_PROVIDER_IDS: [&str; 66] = [
     "alibaba-token-plan",
     "openai",
     "google",
@@ -117,6 +117,7 @@ const SERVICE_PROVIDER_IDS: [&str; 64] = [
     "tavily",
     "parallel",
     "kagi",
+    "keenable",
     "kiro",
     "github-copilot",
     "anthropic",
@@ -132,6 +133,7 @@ const SERVICE_PROVIDER_IDS: [&str; 64] = [
     "nanogpt",
     "lm-studio",
     "omlx",
+    "rapid-mlx",
     "ollama",
     "ollama-cloud",
     "llama.cpp",
@@ -291,7 +293,7 @@ pub fn provider_setup_usage() -> String {
     [
         "Provider onboarding".to_string(),
         "Presets: /provider add --preset <id> [--force]".to_string(),
-        "Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, and cheaper-inference.".to_string(),
+        "Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, and teamorouter.".to_string(),
         format!("API providers: {API_PROVIDER_COMMAND} [--force]"),
         format!("Available presets:\n{}", format_provider_preset_list()),
         "Credential status: /provider status".to_string(),
@@ -716,10 +718,11 @@ fn validate_setup_input(input: &AddInput) -> Result<Validated, String> {
 /// 최상위 허용 키(원본 `ModelsConfigSchema`).
 const TOP_KEYS: [&str; 4] = ["providers", "modelBindings", "equivalence", "profiles"];
 /// 공급자 허용 키(원본 `ProviderConfigSchema` 선언 순서 — zod는 이 순서로 다시 쓴다).
-const PROVIDER_KEY_ORDER: [&str; 18] = [
+const PROVIDER_KEY_ORDER: [&str; 19] = [
     "baseUrl",
     "apiKey",
     "apiKeyEnv",
+    "credential",
     "api",
     "headers",
     "compat",
@@ -834,7 +837,7 @@ const REQUEST_TRANSFORM_KEY_ORDER: [&str; 3] = ["profile", "stripHeaders", "setH
 const CACHE_RETENTION_VALUES: [&str; 3] = ["none", "short", "long"];
 /// 공급자 `auth` 값.
 const PROVIDER_AUTH_VALUES: [&str; 3] = ["apiKey", "none", "oauth"];
-/// 공급자·모델 `api` 값(`ProviderConfigSchema`/`ModelDefinitionSchema`의 enum).
+/// 공급자·모델 `api` 값(`ProviderConfigSchema`/`ModelDefinitionSchema`의 enum, #8171/#8197).
 const PROVIDER_API_VALUES: [&str; 13] = [
     "openai-completions",
     "openai-responses",
@@ -844,18 +847,19 @@ const PROVIDER_API_VALUES: [&str; 13] = [
     "bedrock-converse-stream",
     "google-generative-ai",
     "google-vertex",
-    "google-gemini-cli",
     "ollama-chat",
     "cursor-agent",
     "devin-acp",
+    "antigravity-acp",
     "kiro-codewhisperer-stream",
 ];
-/// `discovery.type` 값.
-const DISCOVERY_TYPE_VALUES: [&str; 8] = [
+/// `discovery.type` 값(#7882: `rapid-mlx` 포함).
+const DISCOVERY_TYPE_VALUES: [&str; 9] = [
     "ollama",
     "llama.cpp",
     "lm-studio",
     "omlx",
+    "rapid-mlx",
     "vllm",
     "sglang",
     "openai-models-list",
@@ -1143,6 +1147,7 @@ fn check_provider_config(name: &str, v: &Value) -> Result<(), String> {
     for key in ["baseUrl", "apiKey", "apiKeyEnv"] {
         check_nonempty_str(o.get(key), &format!("{path}/{key}"), false)?;
     }
+    check_enum_str(o.get("credential"), &format!("{path}/credential"), &["store"])?;
     check_enum_str(o.get("api"), &format!("{path}/api"), &PROVIDER_API_VALUES)?;
     check_string_map(o.get("headers"), &format!("{path}/headers"))?;
     if let Some(c) = o.get("compat") {
@@ -1583,9 +1588,46 @@ fn emit_array(out: &mut String, items: &[Value], indent: usize) {
     }
 }
 
+/// 원본 `MODELS_CONFIG_PATH_EXTENSIONS` + `assertModelsConfigPath` + `absoluteConfigPath`.
+const MODELS_CONFIG_PATH_EXTENSIONS: [&str; 2] = [".yml", ".yaml"];
+
+fn assert_models_config_path(models_path: &Path) -> Result<(), String> {
+    let text = models_path.to_string_lossy();
+    if MODELS_CONFIG_PATH_EXTENSIONS.iter().any(|ext| text.ends_with(ext)) {
+        return Ok(());
+    }
+    Err(format!(
+        "Models config path must end with {}: {}",
+        MODELS_CONFIG_PATH_EXTENSIONS.join(" or "),
+        text
+    ))
+}
+
+fn absolute_config_path(path: PathBuf) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// 원본 `writeModelsConfig`: 같은 폴더 임시 파일에 쓰고 rename으로 커밋한다.
 fn write_models_config(path: &Path, config: &Map<String, Value>) -> Result<(), String> {
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(directory)
         .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
     let name = path
@@ -1641,7 +1683,7 @@ fn normalize_probe_base_url(raw: &str) -> Result<url::Url, String> {
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
         return Err("Model discovery needs an http or https base URL.".to_string());
     }
-    if parsed.scheme() == "http" && !is_local_http_host(parsed.host_str().unwrap_or_default()) {
+    if parsed.scheme() == "http" && !gjc_ai::loopback_transport::is_direct_loopback_host(parsed.host_str().unwrap_or_default()) {
         return Err("Model discovery needs https unless the endpoint targets localhost or a loopback address.".to_string());
     }
     let trimmed = parsed.path().trim_end_matches('/').to_string();
@@ -1688,10 +1730,57 @@ fn probe_openai_models_list(
         });
     };
 
-    let http = ReqwestHttp;
-    let headers = vec![("Authorization".to_string(), format!("Bearer {api_key}"))];
-    let response = http
-        .get(
+    if !gjc_ai::provider_auth_catalog::is_header_compatible_api_key(&api_key) {
+        return Err(format!(
+            "Model discovery failed for {endpoint}: the API key contains invalid HTTP header characters."
+        ));
+    }
+
+    let response = if gjc_ai::loopback_transport::is_direct_loopback_endpoint_url(models_url.as_str()) {
+        // #8208: 루프백 모델 발견은 주변 프록시(HTTP(S)_PROXY)를 거치지 않고 직접 연결한다.
+        let url_str = models_url.as_str().to_string();
+        let bearer = format!("Bearer {api_key}");
+        let res: Result<(u16, Vec<u8>), String> = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            rt.block_on(async move {
+                let client = gjc_ai::loopback_transport::discovery_client_for_url(&url_str);
+                let mut resp = client
+                    .get(&url_str)
+                    .header("Authorization", bearer)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let status = resp.status().as_u16();
+                let mut body = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                    if body.len().saturating_add(chunk.len()) > 1_000_000 {
+                        return Err("response exceeds the size limit".to_string());
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok((status, body))
+            })
+        })
+        .join()
+        .map_err(|_| "discovery thread panicked".to_string())
+        .and_then(|r| r);
+        let (status, body) = res.map_err(|e| {
+            if e.contains("크기 한도") || e.contains("size limit") {
+                format!("Model discovery failed for {endpoint}: the response exceeds the size limit.")
+            } else {
+                let scrubbed = e.replace(&api_key, "[redacted]");
+                format!("Model discovery failed for {endpoint}: {scrubbed}")
+            }
+        })?;
+        gjc_session::model_manager::HttpResponse::new(status, body)
+    } else {
+        let http = ReqwestHttp;
+        let headers = vec![("Authorization".to_string(), format!("Bearer {api_key}"))];
+        http.get(
             models_url.as_str(),
             &headers,
             Duration::from_secs(10),
@@ -1706,7 +1795,8 @@ fn probe_openai_models_list(
                 let scrubbed = e.replace(&api_key, "[redacted]");
                 format!("Model discovery failed for {endpoint}: {scrubbed}")
             }
-        })?;
+        })?
+    };
     if !(200..300).contains(&response.status) {
         if response.status == 401 || response.status == 403 {
             return Err(format!(
@@ -1768,7 +1858,9 @@ pub fn add_api_compatible_provider(
     env: &CredentialEnv,
 ) -> Result<SetupResult, String> {
     let validated = validate_setup_input(input)?;
-    let models_path = input.models_path.clone().unwrap_or_else(|| paths.models_yml());
+    // 상대 `--models-path`를 한 번 절대 경로로 풀어 잠금·읽기·쓰기가 같은 파일을 가리키게 한다.
+    let models_path = absolute_config_path(input.models_path.clone().unwrap_or_else(|| paths.models_yml()));
+    assert_models_config_path(&models_path)?;
     let existing = read_models_config(&models_path)?;
     if provider_present(&existing, &validated.provider_id) && !input.force {
         return Err(format!(
@@ -2849,7 +2941,8 @@ pub fn build_status_text(
             runtime_override,
         );
 
-        let active: Option<CredentialSource> = if uses_bedrock {
+        let session_credential_unavailable = auth_store::unavailable_pin(storage_provider(provider)).is_some();
+        let mut active: Option<CredentialSource> = if uses_bedrock {
             Some(active_api_key_source(
                 provider,
                 &entries,
@@ -2876,6 +2969,22 @@ pub fn build_status_text(
                 label: environment_source_label(source),
             })
         };
+        // `e4fcb26802`(#8013): 오직 런타임 키나 `models.yml` 리터럴 키만 사용 불가 고정(pin)을 이긴다.
+        // `apiKeyEnv` 덮어쓰기는 getApiKey/peekApiKey에서 사용 불가 고정에 밀리므로 env 이름을 표시하지 않는다.
+        let has_literal_config = config_sources
+            .iter()
+            .any(|s| matches!(s, ConfigSource::ModelsYml { .. }));
+        let override_precedes_unavailable_pin = active
+            .as_ref()
+            .is_some_and(|a| a.layer == SourceLayer::RuntimeOverride)
+            || has_literal_config;
+        if !uses_bedrock && session_credential_unavailable && !override_precedes_unavailable_pin {
+            active = Some(CredentialSource {
+                kind: SourceKind::ApiKey,
+                layer: SourceLayer::Pending,
+                label: "selected credential unavailable".to_string(),
+            });
+        }
 
         for line in gjc_tui::utils::wrap_text_with_ansi(
             &format!(
@@ -3064,8 +3173,14 @@ cheaper-inference (aliases: cheaperinference): OpenAI-compatible Cheaper Inferen
 cloudgpu (aliases: cloudgpu-app): OpenAI-compatible CloudGPU model API gateway with live model discovery\n\
 ionet (aliases: io-net, io-intelligence): OpenAI-compatible IO Intelligence endpoint by io.net with live model discovery\n\
 litellm (aliases: litellm-proxy): OpenAI-compatible LiteLLM proxy endpoint (user-supplied base URL) with live model discovery\n\
+llmtr (aliases: llmtr-com): OpenAI-compatible LLMTR gateway with live model discovery\n\
 openai-compatible-proxy (aliases: openai-proxy, compatible-proxy, custom-proxy): Generic OpenAI-compatible gateway (OpenRouter, OpenCode Go, custom) with live model discovery\n\
-runcrate (aliases: runcrate-ai): OpenAI-compatible Runcrate inference endpoint with live model discovery";
+requesty (aliases: requesty-ai): OpenAI-compatible Requesty LLM gateway routing to first-party providers\n\
+runcrate (aliases: runcrate-ai): OpenAI-compatible Runcrate inference endpoint with live model discovery\n\
+standardcompute (aliases: standard-compute): OpenAI-compatible Standard Compute gateway that routes each request to the cheapest capable model, with live model discovery\n\
+teamorouter (aliases: teamo-router): OpenAI-compatible TeamoRouter gateway for GLM, Kimi, DeepSeek, Qwen, Claude, GPT and Gemini, with live model discovery\n\
+uberllm (aliases: uberllm-dev): OpenAI-compatible UberLLM gateway with live model discovery\n\
+worldrouter: OpenAI-compatible WorldRouter gateway with live model discovery";
         assert_eq!(format_provider_preset_list(), expected);
     }
 
@@ -3077,7 +3192,7 @@ runcrate (aliases: runcrate-ai): OpenAI-compatible Runcrate inference endpoint w
                 "Provider onboarding\nPresets: /provider add --preset <id> [--force]\n"
             )
         );
-        assert!(text.contains("Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, and cheaper-inference."));
+        assert!(text.contains("Aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, requesty, llmtr, worldrouter, and teamorouter."));
         assert!(text.contains("API providers: /provider add --compat <openai|anthropic> --provider <id> --base-url <url> --api-key-env <ENV> (--model <model> | --discover) [--force]"));
         assert!(text.contains("Credential status: /provider status"));
         assert!(text.contains(
@@ -3089,6 +3204,75 @@ runcrate (aliases: runcrate-ai): OpenAI-compatible Runcrate inference endpoint w
         assert_eq!(
             onboarding_guide(),
             "Provider preset setup:\n/provider add --preset <id>\nCustom API-compatible provider setup:\n/provider add --compat <openai|anthropic> --provider <id> --base-url <url> --api-key-env <ENV> (--model <model> | --discover)\ngjc setup provider"
+        );
+    }
+
+    #[test]
+    fn 상대_models_path와_비yaml_확장자_검증() {
+        let (_dir, paths) = tmp_paths();
+        let env = env_of(&[]);
+        // 비-.yml/.yaml 확장자는 쓰기 전에 거부된다.
+        let bad = add_api_compatible_provider(
+            &AddInput {
+                preset: Some("worldrouter".into()),
+                models_path: Some(paths.agent_dir().join("custom.json")),
+                ..Default::default()
+            },
+            &paths,
+            &env,
+        )
+        .unwrap_err();
+        assert!(
+            bad.starts_with("Models config path must end with .yml or .yaml:"),
+            "{bad}"
+        );
+
+        // 상위 디렉터리 없는 순수 파일명 경로도 create_dir_all("") ENOENT 없이 절대화되어 저장된다.
+        let rel_path = PathBuf::from(format!("custom-rel-{}.yml", std::process::id()));
+        let abs = absolute_config_path(rel_path.clone());
+        let _ = std::fs::remove_file(&abs);
+        let res = add_api_compatible_provider(
+            &AddInput {
+                compatibility: Some("openai".into()),
+                provider_id: Some("reltest".into()),
+                base_url: Some("https://example.invalid/v1".into()),
+                api_key_env: Some("RELTEST_KEY".into()),
+                models: vec!["m1".into()],
+                models_path: Some(rel_path),
+                ..Default::default()
+            },
+            &paths,
+            &env,
+        );
+        let _ = std::fs::remove_file(&abs);
+        let ok = res.unwrap();
+        assert_eq!(ok.models_path, abs);
+    }
+
+    #[test]
+    fn 사용불가_핀은_env키를_가리고_리터럴키에는_양보한다() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(
+            agent.join("models.yml"),
+            "providers:\n  pinenv:\n    baseUrl: https://x/v1\n    apiKeyEnv: PINENV_KEY\n    api: openai-responses\n    auth: apiKey\n    models:\n      - id: m1\n  pinlit:\n    baseUrl: https://y/v1\n    apiKey: literal-secret\n    api: openai-responses\n    auth: apiKey\n    models:\n      - id: m2\n",
+        )
+        .unwrap();
+        let paths = Paths::with_agent_dir(&agent);
+        let env = env_of(&[("PINENV_KEY", "from-env")]);
+        gjc_session::auth_store::mark_pin_unavailable("pinenv", "email:gone@x.io");
+        gjc_session::auth_store::mark_pin_unavailable("pinlit", "email:gone@x.io");
+        let text = build_status_text(&paths, &env, None);
+        gjc_session::auth_store::clear_unavailable_pin("pinenv");
+        gjc_session::auth_store::clear_unavailable_pin("pinlit");
+        assert!(
+            text.contains("\npinenv: selected credential unavailable"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\npinlit: API key (models.yml)"),
+            "{text}"
         );
     }
 

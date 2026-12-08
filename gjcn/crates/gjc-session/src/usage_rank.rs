@@ -83,9 +83,9 @@ pub fn usage_credential_identity(data: &Map<String, Value>, kind: &str) -> Strin
     parts.join("|")
 }
 
-/// 원본 `usageReportSchemaTag`(google-antigravity만 `|schema:2`).
+/// 원본 `usageReportSchemaTag`(#8007, #8197): `openai-codex`는 `orgId`(ChatGPT workspace id)가 담긴 `|schema:2` 보고서를 쓴다.
 pub fn usage_schema_tag(provider: &str) -> &'static str {
-    if provider == "google-antigravity" { "|schema:2" } else { "" }
+    if provider == "openai-codex" { "|schema:2" } else { "" }
 }
 
 /// 원본 `USAGE_CACHE_PREFIX` + `#buildUsageReportCacheKey`. `base_url`은 모델의 `baseUrl`(없으면 `default`).
@@ -176,36 +176,12 @@ fn is_model_scoped(limit: &Value) -> bool {
     scoped_model(limit).is_some() || family_tier(limit).is_some()
 }
 
-/// 원본 `resolveAntigravityQuotaPool`.
-pub(crate) fn antigravity_pool(model_id: &str) -> Option<&'static str> {
-    let id = model_id.trim().to_lowercase();
-    if id.is_empty() || id.starts_with("tab_") || id.starts_with("chat_") {
-        return None;
-    }
-    if id.starts_with("claude") || id.starts_with("gpt-oss") || id.starts_with("gpt-") {
-        return Some("claude-gpt");
-    }
-    if id.starts_with("gemini") && id.contains("argon") {
-        return Some("gemini-argon");
-    }
-    id.starts_with("gemini").then_some("gemini")
-}
-
 /// 원본 `#limitAppliesToModel`.
-fn applies_to_model(limit: &Value, model_id: Option<&str>, all: &[Value]) -> bool {
+fn applies_to_model(limit: &Value, model_id: Option<&str>) -> bool {
     let Some(wanted) = model_id.map(str::trim) else { return true };
     let wanted_lower = wanted.to_lowercase();
     if let Some(scoped) = scoped_model(limit) {
-        if wanted_lower == scoped.to_lowercase() {
-            return true;
-        }
-        if scope_str(limit, "provider") == Some("google-antigravity") {
-            let exact = all.iter().any(|e| scoped_model(e).is_some_and(|m| m.to_lowercase() == wanted_lower));
-            if !exact && let Some(pool) = antigravity_pool(wanted) && Some(pool) == antigravity_pool(scoped) {
-                return true;
-            }
-        }
-        return false;
+        return wanted_lower == scoped.to_lowercase();
     }
     match family_tier(limit) {
         Some(tier) => wanted_lower.contains(&tier),
@@ -224,14 +200,14 @@ pub fn is_usage_limit_reached(report: &Value, model_id: Option<&str>) -> bool {
             let scoped: Vec<&Value> = all.iter().filter(|l| is_model_scoped(l)).collect();
             !scoped.is_empty() && scoped.iter().all(|l| is_exhausted(l))
         }
-        Some(m) => all.iter().any(|l| applies_to_model(l, Some(m), all) && is_exhausted(l)),
+        Some(m) => all.iter().any(|l| applies_to_model(l, Some(m)) && is_exhausted(l)),
     }
 }
 
 /// 원본 `#getUsageResetAtMs`.
 fn usage_reset_at(report: &Value, now: f64, model_id: Option<&str>) -> Option<f64> {
     let all = limits(report);
-    all.iter().filter(|l| applies_to_model(l, model_id, all) && is_exhausted(l)).filter_map(window_reset).filter(|r| *r > now).reduce(f64::min)
+    all.iter().filter(|l| applies_to_model(l, model_id) && is_exhausted(l)).filter_map(window_reset).filter(|r| *r > now).reduce(f64::min)
 }
 
 /// 원본 `#markExhaustedUsageBlocks`(+ `#exhaustedLimitBlockTargets`).
@@ -269,13 +245,12 @@ pub struct Strategy {
     secondary_ms: f64,
 }
 
-/// 원본 `resolveDefaultRankingStrategy`(`DEFAULT_RANKING_STRATEGIES`).
+/// 원본 `resolveDefaultRankingStrategy`(`DEFAULT_RANKING_STRATEGIES`, #8197).
 pub fn strategy_for(provider: &str) -> Option<Strategy> {
     let (provider, primary_ms, secondary_ms) = match provider {
         "openai-codex" => ("openai-codex", HOUR_MS, 7.0 * 24.0 * HOUR_MS),
         "anthropic" => ("anthropic", 5.0 * HOUR_MS, 7.0 * 24.0 * HOUR_MS),
         "grok-build" => ("grok-build", 5.0 * HOUR_MS, 30.0 * 24.0 * HOUR_MS),
-        "google-antigravity" => ("google-antigravity", 5.0 * HOUR_MS, 7.0 * 24.0 * HOUR_MS),
         _ => return None,
     };
     Some(Strategy { provider, primary_ms, secondary_ms })
@@ -398,7 +373,7 @@ pub fn rank<T>(items: Vec<T>, id_of: impl Fn(&T) -> i64, report_of: impl Fn(&T) 
         }
         // 이 모델에 걸리는 창으로만 순위를 매긴다.
         let scoped: Vec<Value> = match (usage.as_ref(), model_id) {
-            (Some(u), Some(m)) => limits(u).iter().filter(|l| applies_to_model(l, Some(m), limits(u))).cloned().collect(),
+            (Some(u), Some(m)) => limits(u).iter().filter(|l| applies_to_model(l, Some(m))).cloned().collect(),
             (Some(u), None) => limits(u).to_vec(),
             (None, _) => Vec::new(),
         };
@@ -561,9 +536,18 @@ fn apply_configured_preferences<T>(
     data_of: &impl Fn(&T) -> Option<Map<String, Value>>,
     mut usage_of: impl FnMut(&T) -> Option<Value>,
 ) {
-    // `#findCredentialBySelector`: 저장 순서(id 순)에서 처음 맞는 행. 후보는 모두 OAuth 행이다.
+    // `#findPreferredCredential` / `#findCredentialBySelector`: `org:`은 정확히 한 행만 일치할 때 지정하고(모호하면 건너뜀),
+    // 나머지는 저장 순서(id 순)에서 처음 맞는 행. 후보는 모두 활성 OAuth 행이다(`f8db01fc6f`).
     let designated = |p: &crate::startup_auth::Preference| -> Option<i64> {
-        rows.iter().filter(|r| data_of(r).is_some_and(|d| p.selector.matches_data(id_of(r), true, &d))).map(id_of).min()
+        let mut matched = rows
+            .iter()
+            .filter(|r| data_of(r).is_some_and(|d| p.selector.matches_data(id_of(r), true, &d)))
+            .map(id_of);
+        if p.selector.kind == "org" {
+            let first = matched.next()?;
+            return matched.next().is_none().then_some(first);
+        }
+        matched.min()
     };
     let mut seen = std::collections::HashSet::new();
     let mut matched: Vec<(usize, Option<f64>)> = Vec::new();
@@ -606,7 +590,7 @@ fn apply_configured_preferences<T>(
 fn max_known_used_fraction(usage: Option<&Value>, model_id: Option<&str>, strategy: Option<Strategy>) -> Option<f64> {
     let usage = usage?;
     let all = limits(usage);
-    let scoped: Vec<Value> = all.iter().filter(|l| model_id.is_none() || applies_to_model(l, model_id, all)).cloned().collect();
+    let scoped: Vec<Value> = all.iter().filter(|l| model_id.is_none() || applies_to_model(l, model_id)).cloned().collect();
     let windows: Vec<Value> = match strategy {
         Some(s) => {
             let (primary, secondary) = s.find_windows(&scoped);

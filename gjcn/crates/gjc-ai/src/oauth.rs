@@ -407,7 +407,7 @@ pub fn xai_credentials(body: &str, refresh_fallback: &str, now: i64) -> Result<R
 pub const KIMI_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
 const KIMI_DEFAULT_HOST: &str = "https://auth.kimi.com";
 /// 원본 `packageJson.version`(`packages/ai/package.json`).
-const KIMI_VERSION: &str = "0.20.0";
+const KIMI_VERSION: &str = "0.22.5";
 
 /// 원본 `resolveOAuthHost`: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → 기본값.
 pub fn kimi_host() -> String {
@@ -728,7 +728,7 @@ pub(crate) mod tests {
         let req = seen.lock().unwrap()[0].clone();
         assert_eq!(req.line, "POST /api/oauth/token HTTP/1.1");
         assert_eq!(req.body, "grant_type=refresh_token&refresh_token=R1&client_id=17e5f671-d194-4dfb-9706-5516cb48c098");
-        assert_eq!(req.header("user-agent"), Some("KimiCLI/0.20.0"));
+        assert_eq!(req.header("user-agent"), Some("KimiCLI/0.22.5"));
         assert_eq!(req.header("x-msh-platform"), Some("kimi_cli"));
         let id = std::fs::read_to_string(dir.path().join("kimi-device-id")).unwrap();
         assert_eq!(req.header("x-msh-device-id"), Some(id.trim()));

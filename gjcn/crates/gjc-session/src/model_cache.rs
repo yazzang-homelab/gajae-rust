@@ -94,6 +94,50 @@ fn write_lock() -> &'static Mutex<()> {
     M.get_or_init(|| Mutex::new(()))
 }
 
+fn sqlite_python(db_path: &Path, json: bool, sql: &str) -> Result<String, String> {
+    const PY_SCRIPT: &str = r#"
+import json, sqlite3, sys
+db_path, want_json = sys.argv[1], sys.argv[2] == "1"
+sql = sys.stdin.read()
+conn = sqlite3.connect(db_path, timeout=3.0)
+try:
+    conn.execute("PRAGMA busy_timeout = 3000")
+    if want_json:
+        cur = conn.execute(sql)
+        cols = [d[0] for d in (cur.description or [])]
+        print(json.dumps([dict(zip(cols, row)) for row in cur.fetchall()]))
+    else:
+        marker = "\nSELECT changes();"
+        stripped = sql.rstrip()
+        if stripped.endswith(marker):
+            stmt = stripped[:-len(marker)]
+            conn.execute(stmt)
+            changes = conn.execute("SELECT changes()").fetchone()[0]
+            conn.commit()
+            print(changes)
+        else:
+            conn.executescript(sql)
+            conn.commit()
+finally:
+    conn.close()
+"#;
+    let mut cmd = Command::new("python3");
+    cmd.arg("-c")
+        .arg(PY_SCRIPT)
+        .arg(db_path)
+        .arg(if json { "1" } else { "0" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("models.db 쓰기에 sqlite3/python3 실행 파일이 필요하다: {e}"))?;
+    child.stdin.take().ok_or("python3 stdin")?.write_all(sql.as_bytes()).map_err(|e| format!("python3 입력: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("python3 실행: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("python3 sqlite3 실패: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 fn sqlite(db_path: &Path, json: bool, sql: &str) -> Result<String, String> {
     let _guard = write_lock().lock().map_err(|_| "models.db 잠금")?;
     let mut cmd = Command::new("sqlite3");
@@ -102,7 +146,11 @@ fn sqlite(db_path: &Path, json: bool, sql: &str) -> Result<String, String> {
         cmd.arg("-json");
     }
     cmd.arg(db_path).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("models.db 쓰기에 sqlite3 실행 파일이 필요하다: {e}"))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return sqlite_python(db_path, json, sql),
+        Err(e) => return Err(format!("models.db 쓰기에 sqlite3 실행 파일이 필요하다: {e}")),
+    };
     let script = format!(".timeout 3000\n{sql}\n");
     child.stdin.take().ok_or("sqlite3 stdin")?.write_all(script.as_bytes()).map_err(|e| format!("sqlite3 입력: {e}"))?;
     let out = child.wait_with_output().map_err(|e| format!("sqlite3 실행: {e}"))?;
@@ -248,6 +296,24 @@ pub fn update_model_cache_if_unchanged(db_path: &Path, expected: &CacheEntry, w:
     sqlite(db_path, false, &sql).is_ok_and(|o| changes(&o))
 }
 
+/// 원본 `#7748/#7754`: 초기 스냅샷(`initial`)과 재조회 행(`latest`)을 비교해
+/// 동시 작성자가 행을 수정·삽입했는지 판정한다.
+pub fn modified_by_concurrent_writer(initial: Option<&CacheEntry>, latest: Option<&CacheEntry>) -> bool {
+    let Some(latest) = latest else {
+        return false;
+    };
+    let Some(initial) = initial else {
+        return true;
+    };
+    initial.updated_at != latest.updated_at
+        || initial.authoritative != latest.authoritative
+        || initial.static_fingerprint != latest.static_fingerprint
+        || initial.dynamic_model_ids != latest.dynamic_model_ids
+        || initial.dynamic_model_provenance != latest.dynamic_model_provenance
+        || initial.discovery_user_agent != latest.discovery_user_agent
+        || js_stringify(&Value::Array(initial.models.clone())) != js_stringify(&Value::Array(latest.models.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +370,32 @@ mod tests {
         assert_eq!((e.models.len(), e.dynamic_model_provenance.as_deref(), e.discovery_user_agent.as_deref(), e.authoritative), (1, Some("prov"), Some("ua-1"), true));
         assert!(read_model_cache("hub", 500, 1400, &db, Some("ua-2")).is_none(), "다른 User-Agent의 행은 무시한다");
         assert_eq!(Db::open(&db).unwrap().table_columns("model_cache").unwrap().last().map(String::as_str), Some("discovery_user_agent"));
+    }
+
+    #[test]
+    fn 동시_작성자_변경_판정은_모든_필드를_비교한다() {
+        let base = CacheEntry {
+            models: vec![json!({"id": "a", "cost": {"input": 3.0}})],
+            fresh: true,
+            authoritative: false,
+            updated_at: 1000,
+            static_fingerprint: "fp1".into(),
+            dynamic_model_ids: Some(vec!["a".into()]),
+            dynamic_model_provenance: Some("prov1".into()),
+            discovery_user_agent: None,
+        };
+        assert!(!modified_by_concurrent_writer(None, None));
+        assert!(modified_by_concurrent_writer(None, Some(&base)));
+        assert!(!modified_by_concurrent_writer(Some(&base), None));
+        assert!(!modified_by_concurrent_writer(Some(&base), Some(&base)));
+        let mut changed = base.clone();
+        changed.authoritative = true;
+        assert!(modified_by_concurrent_writer(Some(&base), Some(&changed)));
+        let mut changed_prov = base.clone();
+        changed_prov.dynamic_model_provenance = Some("prov2".into());
+        assert!(modified_by_concurrent_writer(Some(&base), Some(&changed_prov)));
+        let mut changed_models = base.clone();
+        changed_models.models = vec![json!({"id": "b"})];
+        assert!(modified_by_concurrent_writer(Some(&base), Some(&changed_models)));
     }
 }
