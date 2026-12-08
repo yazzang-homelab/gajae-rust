@@ -622,8 +622,23 @@ struct Created {
     stderr: String,
 }
 
+fn strip_project_session_ownership_override_env(env: &mut Env, snapshot: &gjc_session::ProjectDotenvSnapshot) {
+    if let Some(val) = env.get(gjc_session::SESSION_OWNERSHIP_ENV)
+        && gjc_session::ownership::mode::trusted_session_ownership_override(Some(val), snapshot).is_none()
+    {
+        env.remove(gjc_session::SESSION_OWNERSHIP_ENV);
+    }
+}
+
+fn strip_project_session_ownership_override_pairs(env: &mut Vec<(String, String)>, snapshot: &gjc_session::ProjectDotenvSnapshot) {
+    env.retain(|(k, v)| {
+        k != gjc_session::SESSION_OWNERSHIP_ENV
+            || gjc_session::ownership::mode::trusted_session_ownership_override(Some(v), snapshot).is_some()
+    });
+}
+
 /// 원본 `createIsolatedTmuxSession`: 서버가 서비스 cgroup 안이면 새 범위에서, 아니면 그대로 `new-session`을 실행하고 서버를 다시 증명한다.
-fn create_isolated_session(plan: &mut Plan) -> Created {
+fn create_isolated_session(plan: &mut Plan, dotenv_snapshot: &gjc_session::ProjectDotenvSnapshot) -> Created {
     let state_dir = plan.state_dir();
     let generation = plan.owner_generation.clone().unwrap_or_else(|| plan.session_name.clone());
     if prepare_lifecycle_root(&lifecycle_paths(&state_dir, &plan.session_id, &generation).root).is_err() {
@@ -657,7 +672,9 @@ fn create_isolated_session(plan: &mut Plan) -> Created {
     let is_current = || owner_gen::baseline_current(&state_dir, &plan.session_id, &baseline);
     let cleanup = |native: &str, attempt: &str, pid: i64, start: &str| cleanup_exact(&tmux, attempt, native, pid, start);
     let mut recorded: Option<SpawnResult> = None;
-    let outcome = owner_plan::execute_recorded(&planned, &tmux_sub::full_env(), &probe, &is_current, &cleanup, &mut recorded);
+    let mut spawn_env = tmux_sub::full_env();
+    strip_project_session_ownership_override_pairs(&mut spawn_env, dotenv_snapshot);
+    let outcome = owner_plan::execute_recorded(&planned, &spawn_env, &probe, &is_current, &cleanup, &mut recorded);
     // 계획된 spawn이 실패했으면 그것이 `new-session` 실패다: 확립된 진단 경로가 한 번만 보고하게 한다.
     if let Some(r) = recorded.as_ref().filter(|r| r.code != Some(0)) {
         return Created { code: r.code, stderr: r.stderr.clone() };
@@ -749,7 +766,9 @@ fn rename_existing_window_if_needed(ctx: &Context, env: &Env) {
 /// 원본 `launchDefaultTmuxIfNeeded`. `true`면 이 프로세스의 일은 끝났다(종료 0): tmux가 시작을 맡았거나 실패를 보고했다.
 /// `false`면 직접 시작을 잇는다. 오류는 원본에서 잡히지 않는 예외다.
 pub fn launch_default_tmux_if_needed(ctx: &Context) -> Result<bool, String> {
-    let env = snapshot_env();
+    let dotenv_snapshot = gjc_session::ProjectDotenvSnapshot::from_dir(&ctx.cwd);
+    let mut env = snapshot_env();
+    strip_project_session_ownership_override_env(&mut env, &dotenv_snapshot);
     // 계획은 적용 가능 여부만 본다. 앞선 창 이름 바꾸기와 거절보다 먼저여야 적용되지 않는 시작이 그대로 본체로 간다.
     let plan = build_plan(ctx, &env)?;
     rename_existing_window_if_needed(ctx, &env);
@@ -793,7 +812,7 @@ pub fn launch_default_tmux_if_needed(ctx: &Context) -> Result<bool, String> {
         diagnostic(&format!("tmux owner lifecycle publication failed: Error: {e}"));
         return Ok(true);
     }
-    let created = create_isolated_session(&mut plan);
+    let created = create_isolated_session(&mut plan, &dotenv_snapshot);
     if created.code == Some(0) && plan.created_session_id.is_none() {
         // 네이티브 tmux는 불변 `$N`을 만들 때 함께 알려야 한다. 재사용 가능한 이름으로 내려가지 않는다.
         diagnostic("gjc --tmux failed after creating tmux session: native session identity was unavailable; preserving session for recovery.\n");
@@ -903,5 +922,35 @@ mod tests {
         assert_eq!(parse_status_lines("off"), 0);
         assert_eq!(parse_status_lines("on"), 1);
         assert_eq!(parse_status_lines(" 2 "), 2);
+    }
+
+    #[test]
+    fn strips_project_supplied_session_ownership_override_but_keeps_operator_override() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "GJC_SESSION_OWNERSHIP=off\n").unwrap();
+        let snap = gjc_session::ProjectDotenvSnapshot::from_dir(dir.path());
+
+        // Project-supplied `off` is stripped from both Env map and spawn pairs.
+        let mut e = env(&[(gjc_session::SESSION_OWNERSHIP_ENV, "off"), ("OTHER", "1")]);
+        strip_project_session_ownership_override_env(&mut e, &snap);
+        assert!(!e.contains_key(gjc_session::SESSION_OWNERSHIP_ENV));
+        assert_eq!(e.get("OTHER").map(String::as_str), Some("1"));
+
+        let mut pairs = vec![
+            (gjc_session::SESSION_OWNERSHIP_ENV.to_string(), "off".to_string()),
+            ("OTHER".to_string(), "1".to_string()),
+        ];
+        strip_project_session_ownership_override_pairs(&mut pairs, &snap);
+        assert!(!pairs.iter().any(|(k, _)| k == gjc_session::SESSION_OWNERSHIP_ENV));
+        assert!(pairs.iter().any(|(k, v)| k == "OTHER" && v == "1"));
+
+        // Operator-supplied `observe` (different from `.env`'s `off`) is preserved.
+        let mut op = env(&[(gjc_session::SESSION_OWNERSHIP_ENV, "observe")]);
+        strip_project_session_ownership_override_env(&mut op, &snap);
+        assert_eq!(op.get(gjc_session::SESSION_OWNERSHIP_ENV).map(String::as_str), Some("observe"));
+
+        let mut op_pairs = vec![(gjc_session::SESSION_OWNERSHIP_ENV.to_string(), "observe".to_string())];
+        strip_project_session_ownership_override_pairs(&mut op_pairs, &snap);
+        assert_eq!(op_pairs.len(), 1);
     }
 }
