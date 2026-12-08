@@ -153,11 +153,17 @@ fn claude_export_maps_messages() {
 /// 격리 HOME 아래에서 준비+구체화 왕복: 세션 파일의 엔트리 형태와 요약을 확인한다.
 #[test]
 fn materialize_writes_expected_session_entries() {
+    let _guard = crate::export_html::ownership_test_guard();
     let tmp = tempfile::tempdir().expect("tmpdir");
     let home = tmp.path().join("home");
     let agent = tmp.path().join("agent");
     let cwd = tmp.path().join("work");
+    std::fs::create_dir_all(&home).expect("homedir");
     std::fs::create_dir_all(&cwd).expect("workdir");
+    let _ = gjc_session::ownership::reset_session_ownership_for_tests();
+    gjc_session::ownership::mode::with_test_hooks(|h| {
+        h.home_override = Some(home.clone());
+    });
     let source = tmp.path().join("codex.jsonl");
     std::fs::write(&source, CODEX_FIXTURE).expect("fixture");
     let paths = gjc_session::Paths::from_lookup(|k| {
@@ -197,4 +203,9 @@ fn materialize_writes_expected_session_entries() {
     assert!(summary.starts_with("Imported Codex session (codex-rollout-jsonl) into a new GJC session.\n"));
     assert!(summary.contains("Messages: 4 reconstructed (9 records mapped, 2 quarantined)"));
     assert!(summary.ends_with("The original transcript file was not modified."));
+
+    gjc_session::ownership::mode::with_test_hooks(|h| {
+        h.home_override = None;
+    });
+    let _ = gjc_session::ownership::reset_session_ownership_for_tests();
 }

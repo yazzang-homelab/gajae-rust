@@ -384,6 +384,19 @@ pub fn prepare_import(request: &ImportRequest) -> Result<PreparedImport, Session
     })
 }
 
+fn block_on_import_future<F: std::future::Future>(fut: F) -> Result<F::Output, String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => Ok(tokio::task::block_in_place(|| handle.block_on(fut))),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("Failed to create tokio runtime: {e}"))?;
+            Ok(rt.block_on(fut))
+        }
+    }
+}
+
 /// 원본 `materializeExternalSessionImport` 단계 2: 준비된 import를 새 GJC 세션 파일로
 /// 구체화하고, 다시 열어 이어갈 수 있는 세션인지 확인한다. 호출자의 활성 세션은 건드리지 않는다.
 pub fn materialize_import(prepared: PreparedImport, request: &ImportRequest) -> Result<ImportCompleted, SessionImportError> {
@@ -396,6 +409,30 @@ pub fn materialize_import(prepared: PreparedImport, request: &ImportRequest) -> 
     };
     let mut manager = SessionManager::create(request.paths, request.cwd);
     let target_session_id = manager.session_id().to_string();
+    // The import's claim gate: enforce refuses a failed claim of the new id here, before any write
+    // (upstream `session-import/provider-service.ts`).
+    let ownership = gjc_session::resolve_session_ownership(gjc_session::SessionOwnershipDecision::default());
+    if gjc_session::claims_under(ownership) {
+        manager.set_ownership(ownership);
+        manager.claim_set().bind(&target_session_id);
+        let claim_result = block_on_import_future(async {
+            if let Err(refusal) = manager.claim_set().claim(&target_session_id).await {
+                return Some(refusal);
+            }
+            manager.claim_set().refusal().await
+        });
+        match claim_result {
+            Ok(Some(refusal)) => {
+                manager.claim_set().release_all();
+                return Err(SessionImportError::new("io_failed", "persist", refusal.operator_message().to_string()));
+            }
+            Err(rt_err) => {
+                manager.claim_set().release_all();
+                return Err(SessionImportError::retryable("io_failed", "persist", rt_err));
+            }
+            Ok(None) => {}
+        }
+    }
     let session_file = manager.file().to_path_buf();
     let result = (|| -> Result<String, SessionImportError> {
         let provenance = prepared.provenance.to_json(&target_session_id, &imported_at);
@@ -446,6 +483,7 @@ pub fn materialize_import(prepared: PreparedImport, request: &ImportRequest) -> 
         }
         Ok(title)
     })();
+    manager.claim_set().release_all();
     match result {
         Ok(title) => Ok(ImportCompleted { target_session_id, target_path: session_file, title, prepared }),
         Err(e) => Err(e),
@@ -498,4 +536,77 @@ pub fn format_import_summary(result: &ImportCompleted) -> String {
 pub fn format_import_error(error: &SessionImportError) -> String {
     let retry = if error.retryable { " (retryable)" } else { "" };
     format!("Import failed: {} [{}]{} — {}", error.code, error.phase, retry, error.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gjc_session::Paths;
+
+    fn sample_claude_transcript(dir: &Path) -> PathBuf {
+        let p = dir.join("claude.jsonl");
+        let lines = [
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","sessionId":"src-sess-1","message":{"role":"user","content":"Hello from Claude"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-01-01T00:00:01.000Z","sessionId":"src-sess-1","message":{"role":"assistant","content":[{"type":"text","text":"Hi there!"}]}}"#,
+        ];
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        p
+    }
+
+    #[test]
+    fn materialize_import_enforces_ownership_claim_gate_and_releases_claim() {
+        let _guard = crate::export_html::ownership_test_guard();
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let source = sample_claude_transcript(src_dir.path());
+        let home_str = home.path().to_string_lossy().into_owned();
+        let paths = Paths::from_lookup(|k| if k == "HOME" { Some(home_str.clone()) } else { None }).unwrap();
+
+        let _ = gjc_session::ownership::reset_session_ownership_for_tests();
+        gjc_session::ownership::mode::with_test_hooks(|h| {
+            h.home_override = Some(home.path().to_path_buf());
+            h.mode = Some(gjc_session::SessionOwnershipMode::Enforce);
+        });
+
+        let source_str = source.to_string_lossy().into_owned();
+        let req = ImportRequest { source_path: &source_str, cwd: cwd.path(), paths: &paths, provider: None };
+        let completed = import_provider_session_file(&req).unwrap();
+        assert!(completed.target_path.is_file());
+
+        // Claim must be cleanly released when materialize_import returns.
+        let probed = block_on_import_future(gjc_session::probe_session_owners(&[completed.target_session_id.clone()]))
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                probed.get(&completed.target_session_id),
+                Some(gjc_session::SessionOwnerProbe::Free) | None
+            ),
+            "expected no lingering claim after import, got {probed:?}"
+        );
+
+        // Now block the owners runtime directory by placing a regular file where `.gjc` lives:
+        // enforce must refuse BEFORE writing any session file.
+        let bad_home = tempfile::tempdir().unwrap();
+        std::fs::write(bad_home.path().join(".gjc"), "not-a-dir").unwrap();
+        gjc_session::ownership::mode::with_test_hooks(|h| {
+            h.home_override = Some(bad_home.path().to_path_buf());
+            h.mode = Some(gjc_session::SessionOwnershipMode::Enforce);
+        });
+        let cwd2 = tempfile::tempdir().unwrap();
+        let req2 = ImportRequest { source_path: &source_str, cwd: cwd2.path(), paths: &paths, provider: None };
+        let err = import_provider_session_file(&req2).unwrap_err();
+        assert_eq!(err.code, "io_failed");
+        assert_eq!(err.phase, "persist");
+        assert!(!err.message.is_empty());
+        // No session directory should have been created for cwd2 because the claim gate ran first.
+        assert!(!paths.session_dir(cwd2.path()).exists());
+
+        gjc_session::ownership::mode::with_test_hooks(|h| {
+            h.home_override = None;
+            h.mode = None;
+        });
+        let _ = gjc_session::ownership::reset_session_ownership_for_tests();
+    }
 }

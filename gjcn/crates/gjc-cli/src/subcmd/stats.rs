@@ -283,6 +283,13 @@ fn dashboard_stats(db: &StatsDb) -> Result<Value, String> {
     out.insert("modelPerformanceSeries".into(), performance_series(db, cutoff, HOUR_MS)?);
     out.insert("costSeries".into(), cost_series(db, cutoff)?);
     out.insert("cacheMissAttribution".into(), cache_miss_attribution(db, cutoff)?);
+    // All-time, not the 24h range: a gate reads these over a release, and `firstAt`/`lastAt` give the span.
+    // The key is omitted completely when nothing was recorded so the dashboard JSON is unchanged until then.
+    if let Some(ownership) = db.session_ownership_stats(0)
+        && let Ok(value) = serde_json::to_value(&ownership)
+    {
+        out.insert("sessionOwnership".into(), value);
+    }
     Ok(Value::Object(out))
 }
 
@@ -408,6 +415,15 @@ fn print_summary(io: &mut Io, stats: &Value) {
                 None => change.to_string(),
             };
             io.println(&format!("    {}: {}", sanitize(&label), format_number(num_of(cause, "misses"))));
+        }
+    }
+    if let Some(so_val) = stats.get("sessionOwnership")
+        && let Ok(so) = serde_json::from_value::<gjc_session::ownership_stats::SessionOwnershipStats>(so_val.clone())
+    {
+        let lines = gjc_session::ownership_stats::format_session_ownership_summary(&so);
+        io.println(&chalk::bold("\nSession Ownership (local counters, all time):"));
+        for line in lines.iter().skip(1) {
+            io.println(line);
         }
     }
     io.println("");
@@ -594,5 +610,50 @@ mod tests {
         assert_eq!(stats["overall"]["failedRequests"], json!(1));
         assert_eq!(stats["byFolder"][0]["folder"], json!("/w/p/"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dashboard_stats_and_summary_include_session_ownership_only_when_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = StatsDb::new(dir.path().join("stats.db"));
+        db.init().unwrap();
+
+        let empty = dashboard_stats(&db).unwrap();
+        assert!(empty.get("sessionOwnership").is_none());
+
+        let mut io_empty = Io::default();
+        print_summary(&mut io_empty, &empty);
+        assert!(!io_empty.out.contains("Session Ownership (local counters, all time):"));
+
+        // Record counters from >30 days ago to verify all-time (not 24h range) aggregation.
+        let old_ts = 1_704_067_200_000_i64; // 2024-01-01T00:00:00Z
+        let new_ts = 1_704_412_800_000_i64; // 2024-01-05T00:00:00Z
+        let mut c1 = std::collections::BTreeMap::new();
+        c1.insert("claim_acquired".to_string(), 3);
+        c1.insert("claim_held".to_string(), 1);
+        gjc_session::ownership_stats::record_session_ownership_counts(db.path(), &c1, old_ts, "0.21.0").unwrap();
+        let mut c2 = std::collections::BTreeMap::new();
+        c2.insert("claim_acquired".to_string(), 2);
+        gjc_session::ownership_stats::record_session_ownership_counts(db.path(), &c2, new_ts, "0.21.1").unwrap();
+
+        let with_so = dashboard_stats(&db).unwrap();
+        let so = with_so.get("sessionOwnership").expect("sessionOwnership present");
+        assert_eq!(so["reports"], json!(2));
+        assert_eq!(so["firstAt"], json!(old_ts));
+        assert_eq!(so["lastAt"], json!(new_ts));
+        assert_eq!(so["counters"]["claim_acquired"], json!(5));
+        assert_eq!(so["counters"]["claim_held"], json!(1));
+        assert_eq!(so["byVersion"]["0.21.0"]["reports"], json!(1));
+        assert_eq!(so["byVersion"]["0.21.1"]["reports"], json!(1));
+
+        let mut io_full = Io::default();
+        print_summary(&mut io_full, &with_so);
+        assert!(io_full.out.contains("Session Ownership (local counters, all time):"));
+        assert!(io_full.out.contains("  Recorded: 2024-01-01 to 2024-01-05, 2 process reports"));
+        assert!(io_full.out.contains("  claim_acquired: 5"));
+        assert!(io_full.out.contains("  claim_held: 1"));
+        assert!(io_full.out.contains("  By version:"));
+        assert!(io_full.out.contains("    0.21.0 (1 reports): claim_acquired=3, claim_held=1"));
+        assert!(io_full.out.contains("    0.21.1 (1 reports): claim_acquired=2"));
     }
 }

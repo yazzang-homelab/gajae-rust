@@ -185,56 +185,63 @@ pub async fn collect_session_owners_report(
     })
 }
 
-/// Format byte sizes matching upstream `@gajae-code/utils` `formatBytes`.
-pub fn format_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let kib = bytes as f64 / 1024.0;
-    if kib < 1024.0 {
-        return format!("{kib:.1} KB");
-    }
-    let mib = kib / 1024.0;
-    if mib < 1024.0 {
-        return format!("{mib:.1} MB");
-    }
-    let gib = mib / 1024.0;
-    format!("{gib:.1} GB")
+/// Round to an integer without crossing the next compact suffix boundary (matches JS `Math.round` + `Math.min`).
+fn round_below(n: f64, next_unit: u64) -> u64 {
+    ((n + 0.5).floor() as u64).min(next_unit - 1)
 }
 
-/// Format elapsed milliseconds matching upstream `@gajae-code/utils` `formatDuration`.
+/// Format bytes to 1 decimal, clamping intermediate units (KB/MB) below `1024.0` to `1023.9`
+/// (exact 1:1 port of upstream `packages/utils/src/format.ts` `formatByteUnit`).
+fn format_byte_unit(bytes: u64, unit: u64, clamp_to_next_unit: bool) -> String {
+    let tenths = ((bytes as f64 / unit as f64) * 10.0 + 0.5).floor() as u64;
+    let clamped = if clamp_to_next_unit {
+        tenths.min(1024 * 10 - 1)
+    } else {
+        tenths
+    };
+    format!("{:.1}", clamped as f64 / 10.0)
+}
+
+/// Format byte sizes matching upstream `@gajae-code/utils` `formatBytes` (`packages/utils/src/format.ts:60-68`).
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes}B");
+    }
+    if bytes < 1024 * 1024 {
+        return format!("{}KB", format_byte_unit(bytes, 1024, true));
+    }
+    if bytes < 1024 * 1024 * 1024 {
+        return format!("{}MB", format_byte_unit(bytes, 1024 * 1024, true));
+    }
+    format!("{}GB", format_byte_unit(bytes, 1024 * 1024 * 1024, false))
+}
+
+/// Format elapsed milliseconds matching upstream `@gajae-code/utils` `formatDuration` (`packages/utils/src/format.ts:10-28`).
 pub fn format_duration(ms: u64) -> String {
-    if ms < 1000 {
+    const SEC: u64 = 1_000;
+    const MIN: u64 = 60 * SEC;
+    const HOUR: u64 = 60 * MIN;
+    const DAY: u64 = 24 * HOUR;
+    if ms < SEC {
         return format!("{ms}ms");
     }
-    let total_secs = ms / 1000;
-    let secs = total_secs % 60;
-    let total_mins = total_secs / 60;
-    let mins = total_mins % 60;
-    let total_hours = total_mins / 60;
-    let hours = total_hours % 24;
-    let days = total_hours / 24;
-    if days > 0 {
-        if hours > 0 {
-            format!("{days}d {hours}h")
-        } else {
-            format!("{days}d")
-        }
-    } else if total_hours > 0 {
-        if mins > 0 {
-            format!("{total_hours}h {mins}m")
-        } else {
-            format!("{total_hours}h")
-        }
-    } else if total_mins > 0 {
-        if secs > 0 {
-            format!("{total_mins}m {secs}s")
-        } else {
-            format!("{total_mins}m")
-        }
-    } else {
-        format!("{secs}s")
+    if ms < MIN {
+        let tenths = round_below(ms as f64 / 100.0, 600);
+        return format!("{:.1}s", tenths as f64 / 10.0);
     }
+    if ms < HOUR {
+        let mins = ms / MIN;
+        let secs = (ms % MIN) / SEC;
+        return if secs > 0 { format!("{mins}m{secs}s") } else { format!("{mins}m") };
+    }
+    if ms < DAY {
+        let hours = ms / HOUR;
+        let mins = (ms % HOUR) / MIN;
+        return if mins > 0 { format!("{hours}h{mins}m") } else { format!("{hours}h") };
+    }
+    let days = ms / DAY;
+    let hours = (ms % DAY) / HOUR;
+    if hours > 0 { format!("{days}d{hours}h") } else { format!("{days}d") }
 }
 
 fn owner_line(owner: &SessionOwnerRow) -> String {
@@ -404,10 +411,10 @@ mod tests {
         let lines = render_session_owners_text(&report);
         assert_eq!(
             lines[0],
-            "Sidecars: 2, records: 2, on disk: 512 B, unrecognized entries: 1"
+            "Sidecars: 2, records: 2, on disk: 512B, unrecognized entries: 1"
         );
         assert_eq!(lines[1], "Held by this process tree:");
-        assert!(lines[2].contains("sess-self") && lines[2].contains("terminal") && lines[2].contains("pid 100") && lines[2].contains("held 1m 5s") && lines[2].contains("gjc 0.22.5") && lines[2].contains("this process"));
+        assert!(lines[2].contains("sess-self") && lines[2].contains("terminal") && lines[2].contains("pid 100") && lines[2].contains("held 1m5s") && lines[2].contains("gjc 0.22.5") && lines[2].contains("this process"));
         assert_eq!(lines[3], "Held by other processes:");
         assert!(lines[4].contains("sess-stale") && lines[4].contains("holder pid 99999 is gone (record is stale)"));
 
@@ -416,5 +423,29 @@ mod tests {
         assert_eq!(parsed["sidecars"], 2);
         assert_eq!(parsed["owners"][0]["self"], true);
         assert_eq!(parsed["owners"][0]["processTree"], true);
+    }
+
+    #[test]
+    fn format_bytes_and_duration_match_upstream_utils_format_ts() {
+        assert_eq!(format_bytes(0), "0B");
+        assert_eq!(format_bytes(512), "512B");
+        assert_eq!(format_bytes(8192), "8.0KB");
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1023.9KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024 - 1), "1023.9MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0GB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024 * 1024), "2048.0GB");
+
+        assert_eq!(format_duration(0), "0ms");
+        assert_eq!(format_duration(123), "123ms");
+        assert_eq!(format_duration(1_500), "1.5s");
+        assert_eq!(format_duration(12_340), "12.3s");
+        assert_eq!(format_duration(59_999), "59.9s");
+        assert_eq!(format_duration(60_000), "1m");
+        assert_eq!(format_duration(150_000), "2m30s");
+        assert_eq!(format_duration(3_600_000), "1h");
+        assert_eq!(format_duration(3_900_000), "1h5m");
+        assert_eq!(format_duration(86_400_000), "1d");
+        assert_eq!(format_duration(3 * 86_400_000 + 4 * 3_600_000), "3d4h");
     }
 }

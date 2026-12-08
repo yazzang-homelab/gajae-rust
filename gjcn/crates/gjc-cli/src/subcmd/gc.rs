@@ -24,7 +24,16 @@ use std::path::{Component, Path, PathBuf};
 
 pub(super) type Rec = Map<String, Value>;
 
-pub const STORES: [&str; 5] = ["harness_leases", "file_locks", "tmux_sessions", "registry_entries", "local_roots"];
+pub const STORES: [&str; 8] = [
+    "harness_leases",
+    "file_locks",
+    "tmux_sessions",
+    "registry_entries",
+    "local_roots",
+    "shell_snapshots",
+    "sdk_snapshots",
+    "python_runners",
+];
 
 pub fn def() -> CommandDef {
     let mut d = CommandDef::new("gc", "Garbage-collect stale GJC session/PID records (dry-run by default)");
@@ -512,6 +521,10 @@ fn heading(store: &str) -> &'static str {
         "file_locks" => "Config file-locks",
         "tmux_sessions" => "Tmux sessions",
         "registry_entries" => "Harness-root registry entries",
+        "local_roots" => "Session local roots",
+        "shell_snapshots" => "Shell snapshot roots",
+        "sdk_snapshots" => "SDK snapshot spill roots",
+        "python_runners" => "Python runner roots",
         _ => "Session local roots",
     }
 }
@@ -625,4 +638,33 @@ pub fn build_text(report: &Rec) -> String {
     ));
     lines.push(String::new());
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stores_and_headings_match_upstream_owned_temp_roots() {
+        assert_eq!(
+            STORES,
+            [
+                "harness_leases",
+                "file_locks",
+                "tmux_sessions",
+                "registry_entries",
+                "local_roots",
+                "shell_snapshots",
+                "sdk_snapshots",
+                "python_runners",
+            ]
+        );
+        assert_eq!(heading("shell_snapshots"), "Shell snapshot roots");
+        assert_eq!(heading("sdk_snapshots"), "SDK snapshot spill roots");
+        assert_eq!(heading("python_runners"), "Python runner roots");
+        assert_eq!(
+            gc_stores::adapters().into_iter().map(|a| a.store()).collect::<Vec<_>>(),
+            STORES.to_vec()
+        );
+    }
 }
